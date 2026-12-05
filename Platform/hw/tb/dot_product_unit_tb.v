@@ -230,6 +230,26 @@ module dot_product_unit_tb;
                     9'sd0, 9'sd0, 1'b0, 1'b1);
         check_result(32'd12);
 
+        // standalone acc_clear 緊接在一組 group 後面：那組這時還在 stage 2，clear 也要跟著晚一拍，
+        // 不然 clear 會被 stage 2 的累加蓋掉，partial sum 70 會留下來。
+        @(negedge clk);
+        lhs_data_i    = 32'h04030201;
+        rhs_data_i    = 32'h08070605;
+        lane_valid_i  = 4'b1111;
+        lhs_offset_i  = 9'sd0;
+        rhs_offset_i  = 9'sd0;
+        acc_clear_i   = 1'b1;
+        last_group_i  = 1'b0;
+        group_valid_i = 1'b1;
+        @(negedge clk);
+        group_valid_i = 1'b0;
+        acc_clear_i   = 1'b1;
+        @(negedge clk);
+        acc_clear_i   = 1'b0;
+        drive_group(32'h00000003, 32'h00000004, 4'b0001,
+                    9'sd0, 9'sd0, 1'b0, 1'b1);
+        check_result(32'd12);
+
         // 400 條隨機向量：1–12 組，一半背靠背、一半隨機插 idle。
         repeat (3) @(negedge clk);
         mon_en = 1'b1;
@@ -246,7 +266,7 @@ module dot_product_unit_tb;
         end
 
         if (failures == 0)
-            $display("PASS (5 directed cases + %0d random vectors)", exp_wr);
+            $display("PASS (6 directed cases + %0d random vectors)", exp_wr);
         else
             $display("FAIL: %0d cases", failures);
 

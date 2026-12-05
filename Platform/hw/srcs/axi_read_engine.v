@@ -1,6 +1,7 @@
 `timescale 1ns / 1ps
 
-// 把一條 INT8 向量從 DDR 讀回來，raw beats 依 address 順序交給 vector_aligner。
+// 把一段連續的 bytes 從 DDR 讀回來，raw beats 依 address 順序交給下游。
+// v1 GEMV 用它讀 B（K words）和 A（最多 1024 words = 4096 bytes）。
 // 每個 burst 同時受「最多 256 beats」與「不跨 4 KiB」限制，一次只有一個 burst 在途。
 module axi_read_engine (
     input               clk,
@@ -9,7 +10,7 @@ module axi_read_engine (
     // busy_o = 0 時拉高一個 cycle 開始；busy 時忽略。
     input               start_i,
     input      [31:0]   addr_i,
-    input      [11:0]   k_i,
+    input      [12:0]   k_i,        // 長度（bytes），1–4096
     output              busy_o,
     output              done_o,
     output              err_o,
@@ -44,24 +45,24 @@ module axi_read_engine (
 
     reg [ 2:0] state_r;
     reg [31:0] addr_r;          // 下一個 burst 的 aligned 起始 address
-    reg [10:0] remaining_r;     // 還沒發出 request 的 beats，最多 513
+    reg [11:0] remaining_r;     // 還沒發出 request 的 beats，最多 1025
     reg [ 8:0] burst_left_r;    // 目前 burst 還沒收到的 beats，1–256
     reg        err_r;
 
     // B = ceil((addr[1:0] + K) / 4)，和 vector_aligner 用同一個公式。
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [12:0] beats_sum  = {11'd0, addr_i[1:0]} + {1'b0, k_i} + 13'd3;
+    wire [13:0] beats_sum  = {12'd0, addr_i[1:0]} + {1'b0, k_i} + 14'd3;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [10:0] beats_calc = beats_sum[12:2];
+    wire [11:0] beats_calc = beats_sum[13:2];
 
     // 這個 burst 的長度 = min(remaining, 256, 到 4 KiB boundary 的 beats)。
     // addr_r 已經 aligned，到 boundary 的距離是 1–1024 beats。
-    wire [10:0] beats_to_4k = 11'd1024 - {1'b0, addr_r[11:2]};
-    reg  [10:0] burst_calc;
+    wire [11:0] beats_to_4k = 12'd1024 - {2'b0, addr_r[11:2]};
+    reg  [11:0] burst_calc;
     always @(*) begin
         burst_calc = remaining_r;
-        if (burst_calc > 11'd256)
-            burst_calc = 11'd256;
+        if (burst_calc > 12'd256)
+            burst_calc = 12'd256;
         if (burst_calc > beats_to_4k)
             burst_calc = beats_to_4k;
     end
@@ -87,7 +88,7 @@ module axi_read_engine (
         if (!rst_n) begin
             state_r       <= STATE_IDLE;
             addr_r        <= 32'd0;
-            remaining_r   <= 11'd0;
+            remaining_r   <= 12'd0;
             burst_left_r  <= 9'd0;
             err_r         <= 1'b0;
             M_AXI_ARADDR  <= 32'd0;
@@ -105,14 +106,14 @@ module axi_read_engine (
                 end
 
                 STATE_PLAN: begin
-                    if (remaining_r == 11'd0) begin
+                    if (remaining_r == 12'd0) begin
                         state_r <= STATE_DONE;
                     end else begin
                         M_AXI_ARADDR  <= addr_r;
                         M_AXI_ARLEN   <= burst_calc[7:0] - 8'd1;   // 256 → 8'hFF
                         M_AXI_ARVALID <= 1'b1;
                         burst_left_r  <= burst_calc[8:0];
-                        addr_r        <= addr_r + {19'd0, burst_calc, 2'b00};
+                        addr_r        <= addr_r + {18'd0, burst_calc, 2'b00};
                         remaining_r   <= remaining_r - burst_calc;
                         state_r       <= STATE_READ_ADDR;
                     end
@@ -131,7 +132,7 @@ module axi_read_engine (
                         if (beat_ok) begin
                             burst_left_r <= burst_left_r - 9'd1;
                             if (expected_last)
-                                state_r <= (remaining_r == 11'd0) ? STATE_DONE : STATE_PLAN;
+                                state_r <= (remaining_r == 12'd0) ? STATE_DONE : STATE_PLAN;
                         end else begin
                             // SLVERR/DECERR、提早 RLAST、缺少 RLAST：不再發後面的 bursts。
                             err_r   <= 1'b1;
