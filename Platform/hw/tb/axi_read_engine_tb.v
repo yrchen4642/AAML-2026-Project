@@ -6,7 +6,7 @@ module axi_read_engine_tb;
     reg         rst_n;
     reg         start_i;
     reg  [31:0] addr_i;
-    reg  [11:0] k_i;
+    reg  [12:0] k_i;
     wire        busy_o;
     wire        done_o;
     wire        err_o;
@@ -320,7 +320,7 @@ module axi_read_engine_tb;
                 if (timeout == 3 && busy_o) begin
                     start_i = 1'b1;
                     addr_i  = 32'hBAD0_0000;
-                    k_i     = 12'd17;
+                    k_i     = 13'd17;
                 end else begin
                     start_i = 1'b0;
                 end
@@ -371,7 +371,8 @@ module axi_read_engine_tb;
                 7:  k_list = 512;
                 8:  k_list = 1021;
                 9:  k_list = 1024;
-                default: k_list = 2048;
+                10: k_list = 2048;
+                default: k_list = 4096;   // v1 GEMV 的 A 最多 1024 words
             endcase
         end
     endfunction
@@ -399,7 +400,7 @@ module axi_read_engine_tb;
         rst_n        = 1'b0;
         start_i      = 1'b0;
         addr_i       = 32'd0;
-        k_i          = 12'd0;
+        k_i          = 13'd0;
         beat_ready_i = 1'b1;
         ARREADY      = 1'b0;
         RVALID       = 1'b0;
@@ -417,7 +418,7 @@ module axi_read_engine_tb;
         // 1. 正常讀取：4 種 4 KiB 位置 × 4 種 offset × 11 種 K × 全速 / 全隨機
         for (m = 0; m < 2; m = m + 1)
             for (b_idx = 0; b_idx < 4; b_idx = b_idx + 1)
-                for (k_idx = 0; k_idx < 11; k_idx = k_idx + 1)
+                for (k_idx = 0; k_idx < 12; k_idx = k_idx + 1)
                     for (off = 0; off < 4; off = off + 1)
                         run_case(base_list(b_idx) + off, k_list(k_idx), (m == 0) ? 0 : 7,
                                  FAULT_NONE, 0);

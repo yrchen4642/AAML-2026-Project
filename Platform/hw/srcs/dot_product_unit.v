@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 
 // 4-lane signed INT8 SIMD MAC，兩級 pipeline：
-//   stage 1：offset 加法 + multiplier，結果存在 DSP 的 MREG
+//   stage 1：offset 加法 + multiplier，結果存在 DSP 內部的 register
 //   stage 2：adder tree + INT32 accumulator
 // result_valid_o 在 last group 進來之後第 2 個 cycle 出現（原本是第 1 個）。
 // 輸入每個 cycle 都可以送新的一組，throughput 不變。
@@ -44,9 +44,10 @@ module dot_product_unit (
     wire signed [8:0] rhs_adjusted2 = {rhs_lane2[7], rhs_lane2} + rhs_offset_i;
     wire signed [8:0] rhs_adjusted3 = {rhs_lane3[7], rhs_lane3} + rhs_offset_i;
 
-    // Stage 1：multiplier 的結果直接存進 DSP48E1 的 M register（MREG），
+    // Stage 1：multiplier 的結果直接存進 DSP48E1 內部的 register，
     // 把「BRAM → offset → multiplier」和「adder tree → accumulator」切成兩個 cycles。
-    // tail mask 用 synchronous reset 做（對應 DSP 的 RSTM），無效 lane 的 product 存成 0。
+    // Vivado 2024.1 的 post-route 結果是放在 PREG（不是 MREG），DSP 數量不變、沒有多用 fabric FFs。
+    // tail mask 寫成 synchronous reset 的形式，無效 lane 的 product 存成 0。
     // 這組 register 不能接 async reset，否則 Vivado 沒辦法把它放進 DSP；
     // reset 後的內容不重要，因為 stage 2 只在 group_valid_s1 時使用。
     (* use_dsp = "yes" *) reg signed [17:0] product0;
