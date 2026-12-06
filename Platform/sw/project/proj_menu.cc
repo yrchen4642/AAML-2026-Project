@@ -2,6 +2,7 @@
 
 #include "platform_test.h"
 #include "menu.h"
+#include "lab2_npu.h"
 
 #ifdef TFLM_MODEL_ENABLED
 #include <stdint.h>
@@ -92,6 +93,8 @@ void profile_one_sample(void) {
 
 const MenuItem kLabItems[] = {
     MENU_ITEM('a', "Basic platform tests", platform_test),
+    MENU_ITEM('b', "Lab 2 baseline micro-benchmark", lab2_bench),
+    MENU_ITEM('r', "Toggle Lab 2 mode (RUN_AB / LOAD_A+MAC)", lab2_toggle_mode),
 #ifdef TFLM_MODEL_ENABLED
     MENU_ITEM('p', "Profile one sample (per-op cycles)", profile_one_sample),
 #endif
