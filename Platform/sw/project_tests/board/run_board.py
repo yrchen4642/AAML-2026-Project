@@ -76,11 +76,15 @@ PROFILE_OP = re.compile(r'^  #(\d+)\s+(\S+)\s+(\d+)\s+(\d+)\.(\d)%', re.M)
 PROFILE_TYPE = re.compile(r'^  ([A-Z_0-9]+)\s+(\d+)\s+(\d+)\s+(\d+)\.(\d)%', re.M)
 
 
-def save_profile(text, stem):
-    """Write the [PROFILE] tables of the last profile in `text` as two CSVs."""
-    start = text.rfind('[PROFILE] per operator (')
-    if start < 0:
-        return
+def save_profiles(text, stem):
+    """Save every profile in `text`: <stem>_ops.csv, then <stem>_2_ops.csv..."""
+    starts = [m.start() for m in re.finditer(re.escape('[PROFILE] per operator ('), text)]
+    for n, start in enumerate(starts):
+        save_profile(text, start, stem if n == 0 else f'{stem}_{n + 1}')
+
+
+def save_profile(text, start, stem):
+    """Write the [PROFILE] tables that begin at `start` as two CSVs."""
     split = text.find('[PROFILE] per operator type', start)
     end = text.find('[PROFILE] ', split + 1)
     ops = PROFILE_OP.findall(text[start:split])
@@ -204,11 +208,14 @@ def main():
             ser.write(key.encode())
             ser.flush()
             if i + 1 < len(args.keys):
-                pos = uart.wait_for(PROMPT, pos, 60, f'the menu after "{key}"')
+                # An item such as a profile can run for minutes before its
+                # prompt comes back, so use the full timeout here too.
+                pos = uart.wait_for(PROMPT, pos, args.timeout * 60,
+                                    f'the menu after "{key}"')
         done = uart.wait_for(ITEM_DONE, pos, args.timeout * 60, f'"{args.keys[-1]}" to finish')
         uart.wait_for(PROMPT, done, 10, 'the menu prompt')
 
-    save_profile(uart.text, os.path.join(PLATFORM, 'build', 'profiles',
+    save_profiles(uart.text, os.path.join(PLATFORM, 'build', 'profiles',
                                          os.path.basename(log_path)[:-4]))
     rows = parse_samples(uart.text)
     new_file = not os.path.exists(args.csv)
