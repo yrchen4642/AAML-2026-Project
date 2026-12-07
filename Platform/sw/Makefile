@@ -250,6 +250,7 @@ $(TFLM_OBJ_DIR)/%.o: %.cc
 
 ifeq ($(TFLM_MODEL_ENABLED),1)
 $(TFLM_OBJ_DIR)/$(APP_SRC_DIR)/tflm_runner.o: $(GEN_DIR)/model_data.h
+$(TFLM_OBJ_DIR)/$(PROJECT_SRC_DIR)/proj_menu.o: $(GEN_DIR)/model_data.h
 endif
 
 $(SYSCALLS_OBJ): $(SYSCALLS_SRC)
