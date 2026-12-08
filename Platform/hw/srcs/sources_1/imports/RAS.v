@@ -15,15 +15,16 @@
 //
 // en/clear are the SAME EX_en/EX_clear Exec.v's own PipelineRegisters use --
 // reusing them (rather than re-deriving a departure condition) guarantees
-// the stack only mutates, and predict_valid_o only pulses, on the exact
-// cycle ID's content is genuinely captured into EX: never repeated across a
-// stall cycle (en=0 holds), and never fired for a wrong-path instruction
-// about to be squashed (redirect_flush forces clear=1, which also blocks
-// mem-busy-blocked admission via the same EX_clear expression -- see
-// PipelineCtrl.v). This is also what keeps predict_valid_o mutually
-// exclusive with the same-cycle EX-side redirect_flush in Backend_top.v: a
-// real redirect_flush this cycle implies clear=1, which forces
-// predict_valid_o=0 here regardless of what ID currently holds.
+// the stack only mutates on the exact cycle ID's content is genuinely
+// captured into EX: never repeated across a stall cycle (en=0 holds), and
+// never fired for a wrong-path instruction about to be squashed
+// (redirect_flush forces clear=1, which also blocks mem-busy-blocked
+// admission via the same EX_clear expression -- see PipelineCtrl.v).
+//
+// predict_valid_o 用 hold（clear 去掉 redirect_flush），所以可能和 redirect_flush
+// 同時是 1。這時 Backend_top 的 redirect_valid_o、ID_clear 本來就是 1，EX 也會把
+// ras_predicted 清掉，結果和以前一樣；好處是 redirect_flush 不用繞進 RAS 才到
+// icache（timing）。
 module RAS #(
     parameter DEPTH = 8
 )(
@@ -31,6 +32,7 @@ module RAS #(
     input  wire        rst_n,
     input  wire        en,
     input  wire        clear,
+    input  wire        hold,      // clear 去掉 redirect_flush，只給 predict_valid_o 用
 
     input  wire        id_valid,
     input  wire [31:0] id_inst,
@@ -57,7 +59,7 @@ wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
 wire fire = en & ~clear;
 
-assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
+assign predict_valid_o = en & ~hold & is_return & (sp != {PTR_W{1'b0}});
 assign predict_pc_o    = stack[sp - 1'b1];
 
 always @(posedge clk or negedge rst_n) begin

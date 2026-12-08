@@ -10,7 +10,7 @@
 | Baseline（v1） | interface v1：一次 RUN 一個 token 的 GEMV tile，一個 cycle 4 個 MAC | 6.37G | 2.96G | 3.42G | 上板 5/5 PASS |
 | 參考：Lab 2 mode 1 | Lab 2 的 NPU，`LOAD_A` + `MAC` | 5.71G | 2.29G | 3.42G | 上板 5/5 PASS |
 | Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.163 ns |
-| Opt 2 | P = 32：一個 cycle 32 個 MAC | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS -0.085 ns，timing 沒過 |
+| Opt 2 | P = 32：一個 cycle 32 個 MAC | 尚待上板 | 尚待上板 | – | simulation 通過。完整 SoC post-route WNS -0.085 ns 沒過，修了 CPU 的 RAS，尚待重跑 |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -143,7 +143,18 @@ BERT 的 tile，N = 125，memory model 和 Opt 1 一樣：
 - 沒過的 path 全部在 CPU 裡面，都是同一種：`m_WB` 的 `r_rd` → forwarding → branch 比較 → RAS → redirect → icache 的 `cpu_inst_o` 的 CE，17 層 logic，15.03 ns 裡 80% 是 routing。這條 path 沒有經過 NPU。
 - Opt 1 時最慢的是另一條 CPU path，還有 +0.163 ns。目前推測是 NPU 的 BRAM 從 16.5 個 tile 變成 36 個、DSP 從 6 個變成 39 個之後，placement 跟著改變，拉長了 CPU 的 routing。
 - NPU 用 1,579 LUT、1,074 FF、32 RAMB36 + 8 RAMB18、39 DSP，和 standalone 差不多。整個 SoC 是 30,310 LUT（48%）、55 個 BRAM tile（41%）、43 個 DSP。
-- 怎麼修還沒決定。
+
+**修 timing：改 CPU 的 RAS（2026-12-08）：** TA 說可以改 CPU 的微架構（2026-12-03 Discord）。
+
+- 沒過的 path 在 `redirect_flush` 之後，會先繞進 RAS（`ras_clear` → `fire` → `predict_valid_o`），才到 `redirect_valid_o` 和 icache。
+- 可是 `redirect_flush = 1` 的時候，`ras_predict_valid` 是多少都沒差：`redirect_valid_o`、`ID_clear` 都是和 `redirect_flush` OR 起來，`redirect_pc_o` 讓 `redirect_flush` 優先，EX 的 `ras_predicted` 會被 `EX_clear` 清掉。
+- 所以 RAS 的 `predict_valid_o` 改用 `hold`（`ras_clear` 去掉 `redirect_flush`），RAS 自己 push、pop 還是用原本的 `clear`。改了 `RAS.v`、`PipelineCtrl.v`、`Backend_top.v`，大約 20 行。
+- 沒有加 register，每個 cycle 的行為和原本一樣，cycle 數不會變。
+- 照 timing 報表，`redirect_flush` 到 `ras_predict_valid` 這段約 2.5 ns，改完剩一個 OR。目前推測這條 path 會多出約 2 ns，但 CPU 還有別的 path 很緊，要重跑才知道。
+- 驗證（`bash tb/run_ras_eq.sh`）：改之前和改之後的 `Backend_top` 一起跑，吃同樣的隨機指令（branch、jal、call、ret、load、store、`cbo`、`fence.i`、CUSTOM-0、M extension）和隨機的 bus 回應，每個 cycle 比對所有輸出和 RAS 的 sp，每 1,000 cycles 比對 register file。8 個 seed、每個 300,000 cycles，全部一樣。CPU 一共吃了 304,923 條指令，`redirect_flush` 59,281 次，RAS 預測 14,279 次，其中 1,518 次和 `redirect_flush` 在同一個 cycle，也就是唯一行為有改的情況。隨機指令偶爾會讓 CPU 一直等，例如打到沒有 slave 的位址，tb 遇到 3,000 cycles 沒吃新指令就兩邊一起 reset，8 個 seed 共 reset 12 次。
+- 3 個故意改錯的版本都抓到：RAS 在 flush 的 cycle 也 push/pop、`predict_valid_o` 不看 `hold`、`redirect_pc_o` 讓 RAS 優先（這個只在兩個同時發生時才會錯，抓到 28 個 cycle）。
+- Verilator lint：`Backend_top` 改之前、改之後都是同樣 96 個 warning，都是 CPU 原本就有的。
+- 完整 SoC 的 post-route 尚待重跑。
 
 **上板：** 和 Opt 1 一樣要等 software 的 v2 driver。
 
@@ -153,6 +164,7 @@ BERT 的 tile，N = 125，memory model 和 Opt 1 一樣：
 
 ```bash
 cd Platform/hw && bash tb/run_v2_sim.sh                              # 所有 v2 testbench 和 lint
+cd Platform/hw && bash tb/run_ras_eq.sh                              # CPU 的 RAS 修改，和改之前的等價檢查
 cd Platform/sw && bash npu_v2_draft/run_host_test_v2.sh             # C model 測試和理想 cycle 估計（P = 32）
 cd Platform/sw && NPU_EMU_P=4 bash npu_v2_draft/run_host_test_v2.sh  # 同上，P = 4（Opt 1）
 ```
