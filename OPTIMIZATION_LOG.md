@@ -10,7 +10,7 @@
 | Baseline（v1） | interface v1：一次 RUN 一個 token 的 GEMV tile，一個 cycle 4 個 MAC | 6.37G | 2.96G | 3.42G | 上板 5/5 PASS |
 | 參考：Lab 2 mode 1 | Lab 2 的 NPU，`LOAD_A` + `MAC` | 5.71G | 2.29G | 3.42G | 上板 5/5 PASS |
 | Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.163 ns |
-| Opt 2 | P = 32：一個 cycle 32 個 MAC | 尚待上板 | 尚待上板 | – | simulation 通過，standalone synthesis WNS +4.525 ns |
+| Opt 2 | P = 32：一個 cycle 32 個 MAC | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS -0.085 ns，timing 沒過 |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -136,7 +136,14 @@ BERT 的 tile，N = 125，memory model 和 Opt 1 一樣：
 - 比 Opt 1 多出來的 LUT 主要在 `dot_array`（100 → 240）和兩個 buffer（A 45 → 266、B 33 → 266）。`dot_array` 的 DSP 從 4 個變 37 個。
 - BRAM：Opt 1 的完整 SoC 用了 35.5 個 BRAM tile，其中 NPU 佔 16.5 個。Opt 2 的 NPU 要 36 個，整個 SoC 估計約 55 / 135。
 - DRC 和 Opt 1 是同樣幾類 warning，沒有 error。`DPIP`、`DPOP` 變多是因為 DSP 變多。
-- 還沒跑完整 SoC 的 post-route。Opt 1 的 SoC WNS 只有 +0.163 ns，worst path 在 CPU，Opt 2 的 NPU 更大，要跑過才知道會不會影響。
+
+**完整 SoC 的 post-route（2026-12-08，`make prog`）：timing 沒過。**
+
+- WNS = -0.085 ns（TNS = -1.290 ns，21 個 endpoint 沒過），WHS = +0.013 ns。
+- 沒過的 path 全部在 CPU 裡面，都是同一種：`m_WB` 的 `r_rd` → forwarding → branch 比較 → RAS → redirect → icache 的 `cpu_inst_o` 的 CE，17 層 logic，15.03 ns 裡 80% 是 routing。這條 path 沒有經過 NPU。
+- Opt 1 時最慢的是另一條 CPU path，還有 +0.163 ns。目前推測是 NPU 的 BRAM 從 16.5 個 tile 變成 36 個、DSP 從 6 個變成 39 個之後，placement 跟著改變，拉長了 CPU 的 routing。
+- NPU 用 1,579 LUT、1,074 FF、32 RAMB36 + 8 RAMB18、39 DSP，和 standalone 差不多。整個 SoC 是 30,310 LUT（48%）、55 個 BRAM tile（41%）、43 個 DSP。
+- 怎麼修還沒決定。
 
 **上板：** 和 Opt 1 一樣要等 software 的 v2 driver。
 
