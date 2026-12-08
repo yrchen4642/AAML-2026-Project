@@ -1,6 +1,7 @@
 # NPU 軟體端說明（Interface v2 草稿）
 
-> 狀態：2026-12-07 的草稿，hardware 端提出，給 software 端 review。還沒有 RTL，也還沒接進韌體。
+> 狀態：2026-12-07 的草稿，hardware 端提出，給 software 端 review。還沒接進韌體。
+> 2026-12-08 更新：funct3 = 7 改成 `READ_CNT`，讀 4 個 phase cycle counter（第 2.1 節）。RTL 在 `hw-v2` branch 開發中，simulation 通過，還沒上板。
 > 這個資料夾 `sw/npu_v2_draft/` 不在 `app/`、`project/` 底下，Makefile 不會編譯它，不影響目前的 v1 build。
 > 確認之後，`npu_cmd_v2.h` 取代 `project/npu_cmd.h`，本文件取代 `project/NPU_README.md`，C model 搬進 `npu_api.cc`。
 
@@ -45,7 +46,7 @@ Bias 和 requantize 還是 software 做。
 | 4 | `RUN` | – | – | status |
 | 5 | `SET_NL` | N（向量數） | ldc（C 的 row stride，單位 word） | 0 |
 | 6 | `SET_OFS` | a_off（signed） | b_off（signed） | 0 |
-| 7 | 保留 | – | – | 0，不做任何事 |
+| 7 | `READ_CNT` | counter 編號（第 2.1 節） | – | counter 的值 |
 
 - **SET_\***：和 v1 一樣只存進 register，順序不限，RUN 之後值保留。所以同一個 FC 切成好幾塊 tile 時，`SET_NL`、`SET_OFS` 其實只要送一次。
 - **RUN 是 blocking**：N 個向量的 C 都寫回、收到最後一個 write response 才返回。
@@ -58,6 +59,44 @@ Bias 和 requantize 還是 software 做。
 | 2 `NPU_STATUS_PARAM_ERR` | 違反第 3 節的限制。不會發任何 AXI request，C 不會被改到 |
 
 v1 的參數錯誤也回 1。v2 分開成 2，debug 時比較好查；software 只要看是不是 0。
+
+### 2.1 Phase cycle counter（`READ_CNT`）
+
+NPU 裡有 4 個 32-bit counter，分別記 NPU 花在每個 phase 的 cycle 數，用來看一次 RUN 的時間花在哪裡，也用來分開每一項 optimization 的效果（例如加 lane 應該只有 COMPUTE 會變少）。
+
+| rs1 | 名稱 | 記的是 |
+|---|---|---|
+| 0 | `NPU_CNT_LOAD_A` | 把 A tile 讀進 NPU，每次 RUN 一次 |
+| 1 | `NPU_CNT_LOAD_B` | 讀一個 B 向量，每次 RUN N 次 |
+| 2 | `NPU_CNT_COMPUTE` | 一個 B 向量和 M 列 A 做內積 |
+| 3 | `NPU_CNT_WRITE_C` | 把一個向量的 M 個結果寫回 C |
+| 其他 | – | 讀到 0，rs1 用完整 32 bits 判斷 |
+
+- **一直累加**：每個 counter 只在 NPU 處於那個 phase 時加 1，所有 RUN 一直加上去。只有 board reset 會清成 0，`SET_*`、`RUN`、`READ_CNT` 都不會清。
+- **不算在內的 cycle**：每次 RUN 開頭的參數檢查和結尾回傳 status 的幾個 cycle。回傳 `PARAM_ERR` 的 RUN 不會進任何 phase，counter 不變。AXI error 的 RUN 記到出錯為止。
+- **讀的時機**：RUN 是 blocking，CPU 只會在兩次 RUN 之間讀到 counter，讀的時候值不會變。`READ_CNT` 不影響 `SET_*` 存的值。
+- **會繞回去**：65 MHz 下 2³² cycles 大約 66 秒。要在每個 op（例如一次 `npu_fc_int8`）前後各讀一次，用 `uint32_t` 相減，再加進 `uint64_t` 的總數。不要整筆 inference 只讀頭尾。
+
+```c
+static uint64_t g_fc_cnt[NPU_NUM_CNT];
+
+npu_cnt_t t0, t1;
+npu_read_cnts(&t0);
+// ... 一次 FC 呼叫的所有 RUN ...
+npu_read_cnts(&t1);
+for (int i = 0; i < NPU_NUM_CNT; ++i) g_fc_cnt[i] += (uint32_t)(t1.c[i] - t0.c[i]);
+```
+
+C model 沒有 clock，每次成功的 RUN 加上 RTL 的理想 cycle 數，讓 host 上也能測累加的程式：
+
+| counter | 每次 RUN 加 |
+|---|---|
+| LOAD_A | M × K4 / 4（一個 cycle 一個 32-bit AXI beat） |
+| LOAD_B | N × K4 / 4 |
+| COMPUTE | N × M × ceil(K / P)（P 個 lane 一個 cycle 做一步） |
+| WRITE_C | N × M |
+
+P 是 hardware 的 lane 數，C model 用 `-DNPU_EMU_P=` 指定，預設 32。實際 hardware 還會多 AXI latency 和每個向量幾個 cycle 的 pipeline 延遲。RTL simulation 裡 BERT 的 tile（N = 125）比理想值多 1~6%。實際的數字以上板量到的為準。
 
 ---
 
@@ -226,9 +265,21 @@ bash npu_v2_draft/run_host_test_v2.sh
 
 - **C model 本身**：K % 4 的每一種情況，而且 pad bytes 放亂數，確認有遮掉；ldc > M 時 C 列與列之間的 words 不會被改到；最壞情況 (-256)² × 2048 = 2²⁷；每個限制的邊界兩側，不合法時回 status 2 而且 C 完全沒被改到。
 - **範例流程對照 TFLM reference**：BERT 的 5 種 FC 和 2 種 BMM，加上 K = 1~2048、M = 1~1000 的邊界組合、tensor 沒有對齊、K > 2048 走 fallback。輸出每個 byte 都和 TFLM 的 reference 迴圈比對。
-- **目前結果**：410 / 410 通過，ASan/UBSan 沒有錯誤。
-- **測試本身會抓錯**：故意放 5 種錯誤到 C model 裡（不遮 pad、忽略 ldc、對調兩個 offset、不檢查 offset 範圍、M 上限多 1），5 種都會被抓到。
+- **READ_CNT**：每種 K % 4、K % P 的理想值，兩次 RUN 會累加，`PARAM_ERR` 的 RUN 不改 counter，讀兩次值一樣，編號 4、0x80000000、0xFFFFFFFF 等讀到 0。
+- **目前結果**：420 / 420 通過，ASan/UBSan 沒有錯誤。
+- **測試本身會抓錯**：故意放 7 種錯誤到 C model 裡（不遮 pad、忽略 ldc、對調兩個 offset、不檢查 offset 範圍、M 上限多 1、被擋下的 RUN 也加 counter、counter 編號只看低 2 bits），7 種都會被抓到。
 - 測試也印出每筆 inference 的 RUN 數：FC 389 + BMM 128 = 517。
+- 另外印出 C model counter 加起來的每筆 inference 理想 cycle 數。`NPU_EMU_P=4 bash npu_v2_draft/run_host_test_v2.sh` 可以看 P = 4 的情況：
+
+| phase | FC，P = 4 | BMM，P = 4 | FC，P = 32 | BMM，P = 32 |
+|---|---|---|---|---|
+| LOAD_A | 6,357,248 | 259,072 | 6,357,248 | 259,072 |
+| LOAD_B | 12,288,640 | 384,000 | 12,288,640 | 384,000 |
+| COMPUTE | 786,497,792 | 32,384,000 | 98,312,224 | 4,048,000 |
+| WRITE_C | 4,608,514 | 1,512,000 | 4,608,514 | 1,512,000 |
+| 合計 | 809,752,194 | 34,539,072 | 121,566,626 | 6,203,072 |
+
+這只是 NPU 執行 RUN 的時間，不含 software 的 `cbo`、padded 複製和 requantize。對照 v1 上板量到的 FC + BMM 是 2.96G cycles（含 software，見 repo 根目錄的 `BASELINE_LAB2.md`）。
 
 ---
 
@@ -251,4 +302,4 @@ bash npu_v2_draft/run_host_test_v2.sh
 - TFLM arena 裡 FC 的 filter / input tensor 是否都 word 對齊。不對齊時這份流程會複製一份，FFN 那麼大的 tensor 複製成本不小，最好先確認。
 - `g_C` 1 MB 加上 `cbo.inval` 的成本，以及 requantize 一個輸出實際要幾個 cycles。
 - 單次 RUN 最長約 27 萬 cycles（約 4 ms），CPU 停在 blocking 的 CUSTOM-0 上，要上板確認沒有問題。
-- 非 blocking RUN（`funct3 = 7`）先不做。等 requantize 變成主要成本，再讓 software 在 NPU 算下一塊 tile 時 requantize 上一塊。
+- 非 blocking RUN 先不做。`funct3 = 7` 已經給 `READ_CNT` 用了，之後要做的話改用 funct7 區分（例如 RUN 帶 funct7 = 1）。等 requantize 變成主要成本，再讓 software 在 NPU 算下一塊 tile 時 requantize 上一塊。

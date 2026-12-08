@@ -2,11 +2,13 @@
 // host_test_v2.cc  —  host test of the interface v2 C model (DRAFT)
 // =============================================================================
 // Part 1: the C model itself (masking of K..K4-1, C layout with ldc, every
-//         limit on both sides of its boundary, worst-case accumulation).
+//         limit on both sides of its boundary, worst-case accumulation,
+//         READ_CNT phase counters).
 // Part 2: an EXAMPLE software flow on top of v2 (example_fc / example_bmm)
 //         against verbatim copies of the TFLM reference loops. It only shows
 //         that the v2 semantics are enough for bit-exact FC/BMM; the real
-//         npu_api.cc is up to the SW owner.
+//         npu_api.cc is up to the SW owner. It also prints the C model's
+//         ideal phase cycles per BERT-Medium inference.
 // Build/run: bash npu_v2_draft/run_host_test_v2.sh   (from Platform/sw)
 // =============================================================================
 #include <cstdio>
@@ -167,6 +169,84 @@ static void test_model() {
   limit_case("C misaligned", 3, 8, 2, 3, 0, 0, false, 3);
 }
 
+// READ_CNT: ideal counts per OK RUN, nothing for a rejected RUN, reads have
+// no side effect, an unknown index reads 0. Counters are not 0 here (earlier
+// RUNs counted), so every check uses deltas.
+static npu_cnt_t cnt_delta(const npu_cnt_t& t0, const npu_cnt_t& t1) {
+  npu_cnt_t d;
+  for (int i = 0; i < NPU_NUM_CNT; ++i) d.c[i] = t1.c[i] - t0.c[i];
+  return d;
+}
+
+static void cnt_case(int M, int K, int N, int ldc) {
+  const int K4 = npu_k4(K);
+  const uint32_t E = (uint32_t)(K + NPU_EMU_P - 1) / NPU_EMU_P;
+  Buf8 A((size_t)M * K4), B((size_t)N * K4);
+  std::vector<int32_t> C((size_t)N * ldc);
+  npu_cnt_t t0, t1;
+  npu_read_cnts(&t0);
+  const uint32_t st = run(A.p(), B.p(), C.data(), M, K, N, ldc, 0, 0);
+  npu_read_cnts(&t1);
+  const npu_cnt_t d = cnt_delta(t0, t1);
+  const bool ok = st == NPU_STATUS_OK && d.c[NPU_CNT_LOAD_A] == (uint32_t)(M * K4 / 4) &&
+                  d.c[NPU_CNT_LOAD_B] == (uint32_t)(N * K4 / 4) &&
+                  d.c[NPU_CNT_COMPUTE] == (uint32_t)(N * M) * E &&
+                  d.c[NPU_CNT_WRITE_C] == (uint32_t)(N * M);
+  char msg[128];
+  snprintf(msg, sizeof msg, "cnt M=%d K=%d N=%d: %lu %lu %lu %lu", M, K, N,
+           (unsigned long)d.c[0], (unsigned long)d.c[1], (unsigned long)d.c[2],
+           (unsigned long)d.c[3]);
+  check(ok, msg);
+}
+
+static void test_counters() {
+  npu_cnt_t t0, t1;
+  npu_read_cnts(&t0);
+  npu_read_cnts(&t1);
+  check(memcmp(&t0, &t1, sizeof t0) == 0, "cnt reading twice gives the same values");
+  check(t0.c[NPU_CNT_LOAD_A] != 0, "cnt LOAD_A counted the earlier RUNs");
+
+  // every K % 4 and K % P, M != N so LOAD_B, WRITE_C and LOAD_A all differ
+  cnt_case(7, 37, 5, 9);
+  cnt_case(3, 1, 11, 3);
+  cnt_case(13, NPU_EMU_P, 2, 13);
+  cnt_case(13, NPU_EMU_P + 1, 2, 20);
+  cnt_case(32, 2048, 3, 32);
+
+  // two RUNs add up
+  {
+    Buf8 A(5 * 12), B(4 * 12);
+    std::vector<int32_t> C(4 * 5);
+    npu_read_cnts(&t0);
+    run(A.p(), B.p(), C.data(), 5, 9, 4, 5, 0, 0);
+    run(A.p(), B.p(), C.data(), 5, 9, 4, 5, 0, 0);
+    npu_read_cnts(&t1);
+    const npu_cnt_t d = cnt_delta(t0, t1);
+    const uint32_t E = (9 + NPU_EMU_P - 1) / NPU_EMU_P;
+    check(d.c[0] == 2 * 5 * 3 && d.c[1] == 2 * 4 * 3 && d.c[2] == 2 * 4 * 5 * E &&
+              d.c[3] == 2 * 4 * 5,
+          "cnt two RUNs add up");
+  }
+
+  // a rejected RUN changes no counter (K = 0, so no buffer is touched even
+  // when a mutant gets the limit check wrong)
+  {
+    Buf8 A(64), B(64);
+    std::vector<int32_t> C(64);
+    npu_read_cnts(&t0);
+    const uint32_t st = run(A.p(), B.p(), C.data(), 4, 0, 1, 4, 0, 0);
+    npu_read_cnts(&t1);
+    check(st == NPU_STATUS_PARAM_ERR && memcmp(&t0, &t1, sizeof t0) == 0,
+          "cnt PARAM_ERR RUN leaves the counters unchanged");
+  }
+
+  // unknown index reads 0, checked on the full 32 bits
+  const uint32_t bad_idx[] = {4, 5, 7, 8, 0x80000000u, 0xFFFFFFFFu, 0x100u};
+  bool all_zero = true;
+  for (uint32_t i : bad_idx) all_zero = all_zero && npu_read_cnt(i) == 0;
+  check(all_zero, "cnt unknown index reads 0");
+}
+
 // ---------------------------------------------------------------------------
 // Part 2: example SW flow on v2 vs. TFLM reference loops
 // ---------------------------------------------------------------------------
@@ -277,8 +357,8 @@ static Quant rand_quant(bool w_zero) {
   return q;
 }
 
-static void test_fc(int B, int K, int M, bool w_zero, bool with_bias, bool expect_npu = true,
-                    int byte_off = 0) {
+static npu_cnt_t test_fc(int B, int K, int M, bool w_zero, bool with_bias,
+                         bool expect_npu = true, int byte_off = 0) {
   const Quant q = rand_quant(w_zero);
   Buf8 in((size_t)B * K + 4), w((size_t)M * K + 4);
   int8_t* pin = in.p() + byte_off;   // byte_off != 0: unaligned tensor
@@ -289,8 +369,11 @@ static void test_fc(int B, int K, int M, bool w_zero, bool with_bias, bool expec
   std::vector<int8_t> o1((size_t)B * M), o2((size_t)B * M);
   orig_fc(q, B, K, M, pin, w.p(), with_bias ? bias.data() : nullptr, o1.data());
   const int r0 = g_runs;
+  npu_cnt_t t0, t1;
+  npu_read_cnts(&t0);
   const bool used = example_matrix_times_vectors(w.p(), with_bias ? bias.data() : nullptr, M, K,
                                                  pin, B, o2.data(), q);
+  npu_read_cnts(&t1);
   if (!used) orig_fc(q, B, K, M, pin, w.p(), with_bias ? bias.data() : nullptr, o2.data());
   const bool ok = used == expect_npu && o1 == o2;
   char msg[160];
@@ -298,9 +381,10 @@ static void test_fc(int B, int K, int M, bool w_zero, bool with_bias, bool expec
            M, K, w_zero, with_bias, byte_off, used ? "npu" : "fallback", g_runs - r0);
   check(ok, msg);
   if (ok && (B == 125 || B == 1) && (K == 512 || K == 2048)) printf("  pass: %s\n", msg);
+  return cnt_delta(t0, t1);
 }
 
-static void test_bmm(int lhs_rows, int rhs_cols, int K) {
+static npu_cnt_t test_bmm(int lhs_rows, int rhs_cols, int K) {
   const Quant q = rand_quant(false);
   Buf8 l((size_t)lhs_rows * K), r((size_t)rhs_cols * K);
   fill_i8(l.p(), (size_t)lhs_rows * K);
@@ -308,26 +392,54 @@ static void test_bmm(int lhs_rows, int rhs_cols, int K) {
   std::vector<int8_t> o1((size_t)lhs_rows * rhs_cols), o2(o1.size());
   orig_bmm(q, lhs_rows, rhs_cols, K, l.p(), r.p(), o1.data());
   const int r0 = g_runs;
+  npu_cnt_t t0, t1;
+  npu_read_cnts(&t0);
   const bool used = example_matrix_times_vectors(l.p(), nullptr, lhs_rows, K, r.p(), rhs_cols,
                                                  o2.data(), q);
+  npu_read_cnts(&t1);
   const bool ok = used && o1 == o2;
   char msg[160];
   snprintf(msg, sizeof msg, "BMM lhs[%d,%d] rhs[%d,%d] (%d RUNs)", lhs_rows, K, rhs_cols, K,
            g_runs - r0);
   check(ok, msg);
   if (ok && rhs_cols == 125) printf("  pass: %s\n", msg);
+  return cnt_delta(t0, t1);
+}
+
+// Ideal NPU cycles per BERT-Medium inference from the C model counters:
+// 8 layers x (Q/K/V/O + FFN up + FFN down) + pooler + classifier, and
+// 8 layers x 8 heads of each BMM.
+static void print_bert_cycles(const npu_cnt_t& qkvo, const npu_cnt_t& up, const npu_cnt_t& down,
+                              const npu_cnt_t& pool, const npu_cnt_t& cls, const npu_cnt_t& sc,
+                              const npu_cnt_t& ctx) {
+  static const char* name[NPU_NUM_CNT] = {"LOAD_A", "LOAD_B", "COMPUTE", "WRITE_C"};
+  uint64_t fc[NPU_NUM_CNT], bmm[NPU_NUM_CNT], fc_sum = 0, bmm_sum = 0;
+  for (int i = 0; i < NPU_NUM_CNT; ++i) {
+    fc[i] = 8 * (4 * (uint64_t)qkvo.c[i] + up.c[i] + down.c[i]) + pool.c[i] + cls.c[i];
+    bmm[i] = 64 * ((uint64_t)sc.c[i] + ctx.c[i]);
+    fc_sum += fc[i];
+    bmm_sum += bmm[i];
+  }
+  printf("== Ideal NPU cycles per inference (C model, P = %d, RUN time only):\n", NPU_EMU_P);
+  printf("   %-8s %12s %12s\n", "phase", "FC", "BMM");
+  for (int i = 0; i < NPU_NUM_CNT; ++i)
+    printf("   %-8s %12llu %12llu\n", name[i], (unsigned long long)fc[i],
+           (unsigned long long)bmm[i]);
+  printf("   %-8s %12llu %12llu\n", "total", (unsigned long long)fc_sum,
+         (unsigned long long)bmm_sum);
 }
 
 static void test_flow() {
   printf("== Part 2: example SW flow vs TFLM reference loops\n");
   // BERT-Medium shapes (seq 125, hidden 512, FFN 2048, head dim 64)
-  test_fc(125, 512, 512, true, true);
-  test_fc(125, 512, 2048, true, true);
-  test_fc(125, 2048, 512, true, true);
-  test_fc(1, 512, 512, true, true);
-  test_fc(1, 512, 2, true, true);
-  test_bmm(125, 125, 64);   // scores: lhs [125][64], rhs [125][64]
-  test_bmm(64, 125, 125);   // context: K = 125 -> padded copy
+  const npu_cnt_t qkvo = test_fc(125, 512, 512, true, true);
+  const npu_cnt_t up   = test_fc(125, 512, 2048, true, true);
+  const npu_cnt_t down = test_fc(125, 2048, 512, true, true);
+  const npu_cnt_t pool = test_fc(1, 512, 512, true, true);
+  const npu_cnt_t cls  = test_fc(1, 512, 2, true, true);
+  const npu_cnt_t sc   = test_bmm(125, 125, 64);   // scores: lhs [125][64], rhs [125][64]
+  const npu_cnt_t ctx  = test_bmm(64, 125, 125);   // context: K = 125 -> padded copy
+  print_bert_cycles(qkvo, up, down, pool, cls, sc, ctx);
   // edges: K % 4, Mc boundaries, M > 256, ldc tiling, tiny shapes
   const int Ks[] = {1, 2, 3, 4, 5, 127, 128, 255, 256, 257, 509, 512, 513, 1023, 2047, 2048};
   const int Ms[] = {1, 2, 3, 31, 32, 33, 255, 256, 257, 513, 1000};
@@ -358,6 +470,7 @@ static void count_bert_runs() {
 
 int main() {
   test_model();
+  test_counters();
   test_flow();
   count_bert_runs();
   printf("\n%d / %d passed\n", tests - fails, tests);
