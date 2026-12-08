@@ -10,7 +10,7 @@
 | Baseline（v1） | interface v1：一次 RUN 一個 token 的 GEMV tile，一個 cycle 4 個 MAC | 6.37G | 2.96G | 3.42G | 上板 5/5 PASS |
 | 參考：Lab 2 mode 1 | Lab 2 的 NPU，`LOAD_A` + `MAC` | 5.71G | 2.29G | 3.42G | 上板 5/5 PASS |
 | Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.163 ns |
-| Opt 2 | P = 32 | – | – | – | 還沒做 |
+| Opt 2 | P = 32：一個 cycle 32 個 MAC | 尚待上板 | 尚待上板 | – | simulation 通過，standalone synthesis WNS +4.525 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -97,10 +97,48 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 
 ---
 
-## Opt 2：P = 32（還沒做）
+## Opt 2：P = 32
 
-- 只改 `NPU.v` 的 `NPU_P`，4 → 32。
-- 預期只有 COMPUTE 會變少。同一份 RTL 把 `NPU_P` 改成 32 跑過 simulation：FC tile 的 COMPUTE 從 2,048,875 降到 257,000 cycles，LOAD_A、LOAD_B、WRITE_C 和 P = 4 完全一樣。C model 估的每筆 inference 從 0.84G 降到 0.13G cycles。
+**改了什麼：** `NPU.v` 的 `NPU_P` 從 4 改成 32，一個 cycle 做 32 個 MAC，其他 RTL 都沒動。A buffer 變成 8 塊 32-bit RAM 並排、深度 2,304，B buffer 8 塊、深度 64。
+
+**為什麼：** Opt 1 的 phase counter 顯示 COMPUTE 佔 RUN 的 92–98%。A 已經在 BRAM 裡，一個 cycle 可以讀 8 塊 RAM 並排的 256 bits，lane 數不再被 32-bit AXI 限制。
+
+**Simulation（2026-12-08，`bash tb/run_v2_sim.sh`）：**
+
+- `NPU_tb.v`：196 次 RUN、2,936 條 CUSTOM-0（其中 1,570 條 `READ_CNT`），全部 PASS，counter 的檢查和 Opt 1 一樣。COMPUTE 每個 token 剛好 M·⌈K/32⌉ + 8 cycles（`dot_array` latency 6，加 2）。
+- `dot_array_tb`（P = 4、32、64）、`axi_read_engine_tb`、`axi_write_engine_tb` 都 PASS，Verilator `--lint-only -Wall` 沒有 warning。
+- Mutation：43 個 mutants 抓到 41 個，和 Opt 1 記的 P = 32 結果一樣。沒抓到的 2 個是等價的那個（拿掉「B 要寫滿 1 列」），和只改到 P = 4 路徑的那個。
+
+BERT 的 tile，N = 125，memory model 和 Opt 1 一樣：
+
+| Tile | M × K | Opt 1（P = 4） | Opt 2（P = 32） | 少了 | COMPUTE：P = 4 → 32 | P = 32 理想值 |
+|---|---|---|---|---|---|---|
+| Q/K/V/O、FFN up | 128 × 512 | 2,099,461 | 307,586 | 85.3% | 2,048,875 → 257,000 | 304,384 |
+| FFN down | 32 × 2048 | 2,136,086 | 344,211 | 83.9% | 2,048,875 → 257,000 | 340,384 |
+| BMM QKᵀ | 125 × 64 | 272,497 | 53,872 | 80.2% | 250,875 → 32,250 | 50,875 |
+| BMM AV | 64 × 125 | 272,845 | 48,970 | 82.1% | 256,875 → 33,000 | 46,048 |
+
+- LOAD_A、LOAD_B、WRITE_C 和 Opt 1 完全一樣，少掉的 cycles 全部來自 COMPUTE。
+- P = 32 之後搬資料的比例變大：BMM QKᵀ 的 WRITE_C 佔 31%（16,575 / 53,872），FFN down 的 LOAD_B 佔 19%（65,625 / 344,211）。之後要不要做 B 的 double buffer、C 寫回和計算重疊，等上板看 counter 再決定。
+
+**C model 估的每筆 inference：** FC 121,566,626 + BMM 6,203,072，約 0.13G cycles（在 `Platform/sw` 執行 `bash npu_v2_draft/run_host_test_v2.sh`，預設 P = 32）。Opt 1 是 0.84G。
+
+**Synthesis（2026-12-08）：** 和 Opt 1 同一個 script，報表在 `Platform/build/unit_synth/npu_v2_opt2/`。WNS = +4.525 ns。
+
+| 資源 | Opt 1（P = 4） | Opt 2（P = 32） | 參考：P = 32、還沒加 counter |
+|---|---|---|---|
+| LUT | 1,074（LUTRAM 176） | 1,601（LUTRAM 176） | 1,541（LUTRAM 176） |
+| FF | 1,042 | 1,075 | 917 |
+| BRAM | 16 RAMB36 + 1 RAMB18 | 32 RAMB36 + 8 RAMB18 | 32 RAMB36 + 8 RAMB18 |
+| DSP | 6 | 39 | 39 |
+
+- 最慢的 path 和 Opt 1 一樣是 `NPU.v` 的參數檢查（`k_r` → DSP → `NPU_done`），10.7 ns、8 層 logic。`dot_array` 的 32 個乘法不在最慢的 path 上。
+- 比 Opt 1 多出來的 LUT 主要在 `dot_array`（100 → 240）和兩個 buffer（A 45 → 266、B 33 → 266）。`dot_array` 的 DSP 從 4 個變 37 個。
+- BRAM：Opt 1 的完整 SoC 用了 35.5 個 BRAM tile，其中 NPU 佔 16.5 個。Opt 2 的 NPU 要 36 個，整個 SoC 估計約 55 / 135。
+- DRC 和 Opt 1 是同樣幾類 warning，沒有 error。`DPIP`、`DPOP` 變多是因為 DSP 變多。
+- 還沒跑完整 SoC 的 post-route。Opt 1 的 SoC WNS 只有 +0.163 ns，worst path 在 CPU，Opt 2 的 NPU 更大，要跑過才知道會不會影響。
+
+**上板：** 和 Opt 1 一樣要等 software 的 v2 driver。
 
 ---
 
@@ -108,5 +146,6 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 
 ```bash
 cd Platform/hw && bash tb/run_v2_sim.sh                              # 所有 v2 testbench 和 lint
-cd Platform/sw && NPU_EMU_P=4 bash npu_v2_draft/run_host_test_v2.sh  # C model 測試和理想 cycle 估計
+cd Platform/sw && bash npu_v2_draft/run_host_test_v2.sh             # C model 測試和理想 cycle 估計（P = 32）
+cd Platform/sw && NPU_EMU_P=4 bash npu_v2_draft/run_host_test_v2.sh  # 同上，P = 4（Opt 1）
 ```

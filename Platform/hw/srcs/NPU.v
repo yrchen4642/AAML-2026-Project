@@ -158,8 +158,8 @@ module NPU (
     wire        params_ok  = m_ok && k_ok && a_bytes_ok && n_ok && ldc_ok && a_off_ok && b_off_ok && aligned;
 
     // ---------------- gemm_engine ----------------
-    // dot_array 的 lanes。Opt 1：4，一個 cycle 4 個 MAC，和 v1 一樣；Opt 2 改成 32。
-    localparam NPU_P = 4;
+    // dot_array 的 lanes。Opt 1 用 4（一個 cycle 4 個 MAC，和 v1 一樣），Opt 2 改成 32。
+    localparam NPU_P = 32;
 
     wire       cmd_ready;
     wire       rsp_valid;
