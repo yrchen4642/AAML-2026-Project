@@ -9,7 +9,7 @@
 |---|---|---|---|---|---|
 | Baseline（v1） | interface v1：一次 RUN 一個 token 的 GEMV tile，一個 cycle 4 個 MAC | 6.37G | 2.96G | 3.42G | 上板 5/5 PASS |
 | 參考：Lab 2 mode 1 | Lab 2 的 NPU，`LOAD_A` + `MAC` | 5.71G | 2.29G | 3.42G | 上板 5/5 PASS |
-| Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，standalone synthesis WNS +4.776 ns |
+| Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.163 ns |
 | Opt 2 | P = 32 | – | – | – | 還沒做 |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
@@ -85,7 +85,13 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - 4 個 counter 讓 `NPU.v` 這一層多了約 160 個 FF、50 個 LUT。
 - A buffer 剛好 16 個 RAMB36。P = 4 時深度是 16,384，是 2 的次方，沒有 P = 32 時 2,304 深的浪費。
 - DRC 和 P = 32 時是同樣幾類 warning，沒有 error。
-- 還沒跑完整 SoC 的 post-route。
+
+**完整 SoC 的 post-route（2026-12-08，`make prog`）：**
+
+- WNS = +0.163 ns、WHS = +0.009 ns，timing 有過。v1 是 +0.331 / +0.014 ns。
+- 最慢的 10 條 setup path 都在 CPU 裡面（`m_EX_MEM` 的 `r_mem_addr` → instruction buffer 的 PC queue，20 層 logic），hold 最小的在 smartconnect，都不是 NPU 的 path。
+- NPU 用 1,075 LUT、1,056 FF、16 RAMB36 + 1 RAMB18、6 DSP，和 standalone 差不多。整個 SoC 是 29,802 LUT（47%）、35.5 個 BRAM tile（26%）、10 個 DSP；v1 是 29,325 LUT、19.5 個 BRAM tile、12 個 DSP。
+- WNS 比 v1 少 0.17 ns，但 worst path 是 CPU 的。目前推測是 NPU 變大之後 placement 跟著改變，拉長了 CPU 的 path。
 
 **上板：** 要等 software 的 v2 driver。要量每筆 inference 的 total cycles、FC/BMM 的 per-op cycles，以及每次 FC/BMM 呼叫前後 4 個 counter 的差。
 
