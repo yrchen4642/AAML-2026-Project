@@ -10,7 +10,7 @@
 | Baseline（v1） | interface v1：一次 RUN 一個 token 的 GEMV tile，一個 cycle 4 個 MAC | 6.37G | 2.96G | 3.42G | 上板 5/5 PASS |
 | 參考：Lab 2 mode 1 | Lab 2 的 NPU，`LOAD_A` + `MAC` | 5.71G | 2.29G | 3.42G | 上板 5/5 PASS |
 | Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.163 ns |
-| Opt 2 | P = 32：一個 cycle 32 個 MAC | 尚待上板 | 尚待上板 | – | simulation 通過。完整 SoC post-route WNS -0.085 ns 沒過，修了 CPU 的 RAS，尚待重跑 |
+| Opt 2 | P = 32：一個 cycle 32 個 MAC | 尚待上板 | 尚待上板 | – | simulation 通過。修了 CPU 的 RAS 之後，完整 SoC post-route WNS +0.173 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -154,7 +154,14 @@ BERT 的 tile，N = 125，memory model 和 Opt 1 一樣：
 - 驗證（`bash tb/run_ras_eq.sh`）：改之前和改之後的 `Backend_top` 一起跑，吃同樣的隨機指令（branch、jal、call、ret、load、store、`cbo`、`fence.i`、CUSTOM-0、M extension）和隨機的 bus 回應，每個 cycle 比對所有輸出和 RAS 的 sp，每 1,000 cycles 比對 register file。8 個 seed、每個 300,000 cycles，全部一樣。CPU 一共吃了 304,923 條指令，`redirect_flush` 59,281 次，RAS 預測 14,279 次，其中 1,518 次和 `redirect_flush` 在同一個 cycle，也就是唯一行為有改的情況。隨機指令偶爾會讓 CPU 一直等，例如打到沒有 slave 的位址，tb 遇到 3,000 cycles 沒吃新指令就兩邊一起 reset，8 個 seed 共 reset 12 次。
 - 3 個故意改錯的版本都抓到：RAS 在 flush 的 cycle 也 push/pop、`predict_valid_o` 不看 `hold`、`redirect_pc_o` 讓 RAS 優先（這個只在兩個同時發生時才會錯，抓到 28 個 cycle）。
 - Verilator lint：`Backend_top` 改之前、改之後都是同樣 96 個 warning，都是 CPU 原本就有的。
-- 完整 SoC 的 post-route 尚待重跑。
+
+**改完 RAS 之後的完整 SoC post-route（2026-12-08，`make prog`，commit `d047faa`）：timing 過了。**
+
+- WNS = +0.173 ns、WHS = +0.013 ns，沒有 endpoint 不過。Synthesis log 確認用的是改過的 `RAS.v`。
+- 原本沒過的 RAS path 不在最慢的 path 裡了。
+- 現在最慢的是 reset：`cpu_psr`（processor system reset）→ NPU `gemm_engine` 的 `c_idx_r` 的 async clear，+0.173 ns，0 層 logic，14.3 ns 都是 routing。第二慢是 CPU 的 `m_EX_MEM` → PC queue 的 CE，+0.199 ns，和 Opt 1 時最慢的是同一類。
+- NPU 用 1,581 LUT、1,074 FF、32 RAMB36 + 8 RAMB18、39 DSP。整個 SoC 是 30,280 LUT（48%）、55 個 BRAM tile（41%）、43 個 DSP。
+- Slack 還是很小。之後 NPU 再變大，reset 到 NPU 的 routing 和 CPU 的 path 都可能先不過。
 
 **上板：** 和 Opt 1 一樣要等 software 的 v2 driver。
 
