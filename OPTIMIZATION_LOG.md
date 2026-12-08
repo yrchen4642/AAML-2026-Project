@@ -1,0 +1,106 @@
+# Optimization 紀錄
+
+每一項 optimization 一個 commit，commit 之後打 tag（`opt1`、`opt2`…）。這份文件記錄每一項改了什麼、怎麼量、量到的數字。
+除非另外寫，cycle 數都是 65 MHz、sample 0 的 `Invoke` cycles。
+
+## 總表
+
+| 版本 | 改了什麼 | 每筆 inference | FC + BMM | 其他 op | 狀態 |
+|---|---|---|---|---|---|
+| Baseline（v1） | interface v1：一次 RUN 一個 token 的 GEMV tile，一個 cycle 4 個 MAC | 6.37G | 2.96G | 3.42G | 上板 5/5 PASS |
+| 參考：Lab 2 mode 1 | Lab 2 的 NPU，`LOAD_A` + `MAC` | 5.71G | 2.29G | 3.42G | 上板 5/5 PASS |
+| Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，standalone synthesis WNS +4.776 ns |
+| Opt 2 | P = 32 | – | – | – | 還沒做 |
+
+Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
+
+---
+
+## Baseline：v1
+
+- 一次 RUN 只算一個 token 的一塊 GEMV：M ≤ 252 列、K ≤ 254。
+- A 要 software 打包（一個 word 放 4 列），K > 254 要切段再由 software 加總，zero-point offset 用 row sum 摺疊。
+- 每筆 inference 941,081 次 RUN。FC 42.2%、BMM 4.3%、其他 op 53.5%（2026-12-05 上板）。
+
+---
+
+## Opt 1：interface v2，P = 4
+
+**改了什麼：**
+
+- 一次 RUN 做一塊 A（M ≤ 256 列、K ≤ 2048）對 N 個 token。A 讀進 NPU 之後給 N 個 token 重複用，每筆 inference 的 RUN 從 941,081 次降到 517 次（照 `NPU_README_v2.md` 第 7 節的 tiling 算）。
+- K 一次做完，software 不用切段再加總。
+- A、B 直接用 TFLM 原本的 row-major，不用打包。
+- Zero-point offset 在 hardware 乘之前加上去。
+- 一個 cycle 還是 4 個 MAC（P = 4），和 v1 一樣。加 lane 的效果留到 Opt 2 再算。
+- 加上 4 個 phase cycle counter（`READ_CNT`），之後每一項都用它看時間花在哪個 phase。規格見 `Platform/sw/npu_v2_draft/NPU_README_v2.md` 第 2.1 節。
+
+**沒辦法再拆的部分：** 前四點都綁在新的 interface 上，hardware 沒辦法一項一項關掉。Software 改成 v2 之後，可以用兩個 ablation 拆開：每次 RUN 只給 N = 1，看 A 重複用的效果；offset 傳 0、改回 software 摺疊，看 offset 放 hardware 的效果。
+
+**RTL（`Platform/hw/srcs/`）：**
+
+| File | 內容 |
+|---|---|
+| `NPU.v` | interface v2 的指令和參數檢查、4 個 phase counter、`NPU_P = 4` |
+| `gemm_engine.v` | LOAD_A，接著每個 token 做 LOAD_B → COMPUTE → WRITE_C 的 controller；`phase_o` 給 counter 用 |
+| `dot_array.v` | P lanes：加 offset、乘、adder tree、累加，最後一個 entry 遮掉 k ≥ K |
+| `tile_buffer.v` | A、B buffer，P/4 塊 32-bit RAM 並排，P = 4 時只有一塊 |
+| `axi_read_engine.v` | 長度改成 17 bits，LOAD_A 一次最多讀 64 KB |
+| `axi_write_engine.v` | 只改註解 |
+
+v1 的 `gemv_engine`、`gemv_mac_unit`、`lhs_buffer`、`c_buffer`、`vector_aligner`、`dot_product_*` 和它們的 testbench 都刪掉了，v1 在 `main` 還找得到。
+
+**Simulation（2026-12-08，在 `Platform/hw` 執行 `bash tb/run_v2_sim.sh`）：**
+
+- `NPU_tb.v`：196 次 RUN、2,936 條 CUSTOM-0（其中 1,570 條 `READ_CNT`），全部 PASS。59 個 C model case 的 C bit-exact，31 個不合法的 case 回 status 2。
+- Counter 的檢查：每次 RUN 前後各讀一次 4 個 counter，要等於 tb 從 `gemm_engine` 的 state 自己數的值；4 個加起來 + 4 = RUN 的 latency；COMPUTE 每個 token 剛好 M·⌈K/P⌉ + 7 cycles（`dot_array` latency 5，加 2）；`PARAM_ERR` 的 RUN 不改 counter；編號 4 以上讀到 0；counter 繞過 2³² 之後差值還是對。
+- `dot_array_tb`（P = 4、32、64）、`axi_read_engine_tb`、`axi_write_engine_tb` 都 PASS，Verilator `--lint-only -Wall` 沒有 warning。
+- Mutation：43 個 mutants，P = 4 抓到 40 個，P = 32（把 `NPU_P` 改成 32）抓到 41 個。兩種 P 都沒抓到的只有 1 個，是之前就知道的等價 mutant（拿掉「B 要寫滿 1 列」這個條件，結果剛好一樣）。P = 4 漏掉的 2 個只改到 P > 4 才會用的 slot 邏輯，P = 32 漏掉的 1 個只改到 P = 4 才會用的路徑。
+
+BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
+
+| Tile | M × K | 理想值 | Simulation | LOAD_A | LOAD_B | COMPUTE | WRITE_C |
+|---|---|---|---|---|---|---|---|
+| Q/K/V/O、FFN up | 128 × 512 | 2,096,384 | 2,099,461 | 16,707 | 17,000 | 2,048,875 | 16,875 |
+| FFN down | 32 × 2048 | 2,132,384 | 2,136,086 | 16,707 | 65,625 | 2,048,875 | 4,875 |
+| BMM QKᵀ | 125 × 64 | 269,625 | 272,497 | 2,043 | 3,000 | 250,875 | 16,575 |
+| BMM AV | 64 × 125 | 270,048 | 272,845 | 2,091 | 5,000 | 256,875 | 8,875 |
+
+- 理想值是每個 beat、每個 entry 都只算 1 cycle。Simulation 的 RUN cycles = 4 個 phase 加上 4 cycles。
+- Simulation 比理想值多 0.1–1.1%。
+- COMPUTE 佔 92–98%。一個 cycle 只做 4 個 MAC，計算比搬資料慢很多，Opt 2 就是要處理這個。
+
+**C model 估的每筆 inference：** FC 809,752,194 + BMM 34,539,072，約 0.84G cycles（在 `Platform/sw` 執行 `NPU_EMU_P=4 bash npu_v2_draft/run_host_test_v2.sh`）。這只有 NPU 執行 RUN 的時間，不含 software 的 `cbo`、padded 複製和 requantize。對照 v1 上板的 FC + BMM 是 2.96G（含 software）。
+
+**Synthesis（2026-12-08）：** 用 `Platform/hw/tb/synth_standalone.tcl` 只合成 `NPU`，clock 15.385 ns（65 MHz），part xc7a100tcsg324-1。WNS = +4.776 ns，報表在 `Platform/build/unit_synth/npu_v2_opt1/`。
+
+| 資源 | Opt 1（P = 4） | 參考：P = 32、還沒加 counter | 參考：v1（完整 SoC post-route） |
+|---|---|---|---|
+| LUT | 1,074（LUTRAM 176） | 1,541（LUTRAM 176） | 628（LUTRAM 172） |
+| FF | 1,042 | 917 | 815 |
+| BRAM | 16 RAMB36 + 1 RAMB18 | 32 RAMB36 + 8 RAMB18 | 1 RAMB18 |
+| DSP | 6 | 39 | 8 |
+
+- 最慢的 path 和 P = 32 時一樣，是 `NPU.v` 的參數檢查：`k_r` → M·K4 的乘法（DSP）→ 和 65536 比較 → `NPU_done`，10.5 ns、8 層 logic。
+- 4 個 counter 讓 `NPU.v` 這一層多了約 160 個 FF、50 個 LUT。
+- A buffer 剛好 16 個 RAMB36。P = 4 時深度是 16,384，是 2 的次方，沒有 P = 32 時 2,304 深的浪費。
+- DRC 和 P = 32 時是同樣幾類 warning，沒有 error。
+- 還沒跑完整 SoC 的 post-route。
+
+**上板：** 要等 software 的 v2 driver。要量每筆 inference 的 total cycles、FC/BMM 的 per-op cycles，以及每次 FC/BMM 呼叫前後 4 個 counter 的差。
+
+---
+
+## Opt 2：P = 32（還沒做）
+
+- 只改 `NPU.v` 的 `NPU_P`，4 → 32。
+- 預期只有 COMPUTE 會變少。同一份 RTL 把 `NPU_P` 改成 32 跑過 simulation：FC tile 的 COMPUTE 從 2,048,875 降到 257,000 cycles，LOAD_A、LOAD_B、WRITE_C 和 P = 4 完全一樣。C model 估的每筆 inference 從 0.84G 降到 0.13G cycles。
+
+---
+
+## 怎麼重現
+
+```bash
+cd Platform/hw && bash tb/run_v2_sim.sh                              # 所有 v2 testbench 和 lint
+cd Platform/sw && NPU_EMU_P=4 bash npu_v2_draft/run_host_test_v2.sh  # C model 測試和理想 cycle 估計
+```

@@ -1,6 +1,6 @@
 `timescale 1ns / 1ps
 
-// 把一段連續的 32-bit words 寫回 DDR。v1 GEMV 用它把 C（M words）寫回 SET_C 的位址。
+// 把一段連續的 32-bit words 寫回 DDR。gemm_engine 用它把每個 token 的 C（M words）寫到 C + n·ldc·4。
 // 規則和 axi_read_engine 對稱：每個 burst 最多 256 beats、不跨 4 KiB，一次只有一個 burst 在途。
 // 每個 burst 的順序固定是 AW handshake → W beats（最後一拍 WLAST）→ 等 B response，
 // 收到 B 才發下一個 burst。最後一個 B 收到後才 done，所以 done 時資料一定已經被 slave 接受。
