@@ -186,9 +186,11 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
   // stderr, so --random output stays comparable with builds without the NPU.
   fprintf(stderr,
           "invoke %u npu: fc %u calls %u fallbacks, bmm %u calls %u fallbacks, "
-          "gemv %u runs %u errors\n",
-          id, npu_stats.fc_calls, npu_stats.fc_fallbacks, npu_stats.bmm_calls,
-          npu_stats.bmm_fallbacks, npu_stats.gemv_runs, npu_stats.gemv_errors);
+          "runs %u errors %u, copies fc %u/%u bmm %u/%u\n",
+          id, npu_stats.fc.calls, npu_stats.fc.fallbacks, npu_stats.bmm.calls,
+          npu_stats.bmm.fallbacks, npu_stats.fc.runs + npu_stats.bmm.runs,
+          npu_stats.fc.run_errors + npu_stats.bmm.run_errors, npu_stats.fc.a_copies,
+          npu_stats.fc.b_copies, npu_stats.bmm.a_copies, npu_stats.bmm.b_copies);
 #endif
   TfLiteTensor* out = interp.output(0);
   if (out == nullptr || out->type != kTfLiteFloat32 ||
