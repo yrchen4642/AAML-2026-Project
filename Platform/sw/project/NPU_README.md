@@ -1,310 +1,451 @@
-# NPU 軟體端說明（Interface v1，basic 版）
+# NPU 軟體端說明（Interface v2）
 
-本文件是 NPU 軟硬體介面的完整規格，也是軟體端目前的實作說明。
-`npu_cmd.h` 只保留指令、限制與呼叫用的 wrapper；介面若有更動，請同時更新本文件和 `npu_cmd.h`，並把 `NPU_IF_VERSION` 加一。
+> 2026-12-07 hardware 端提出 v2 草稿，2026-12-08 加上 `READ_CNT`（第 2.1 節）。RTL 在 `hw-v2` branch，simulation 通過，還沒上板。
+> 2026-12-09 software 端接進韌體：`project/npu_cmd.h`、`npu_api.cc`、`npu_emu.cc` 都是 v2，v1 的 packed 格式已經拿掉。
+> 本文件取代 v1 的 `NPU_README.md`。
 
 ---
 
-## 1. 概覽
+## 1. 概覽：v1 到 v2 改了什麼
 
-BERT-Medium 推論時間主要花在兩種 int8 運算：**FullyConnected（FC）** 和 **BatchMatMul（BMM）**。
-軟體把這兩種運算都改寫成「一個矩陣 A × 多個向量 B」，再把每個向量切成 NPU 一次做得完的 GEMV，交給 NPU 計算。
+v1 一次 RUN 只算一個 token 的一小塊 GEMV tile，一筆 inference 要 941,081 次 RUN。上板 profiling 顯示 FC 平均每次 RUN 約 2,970 cycles（含 software），其中一半以上是 CPU 在打包 A/B、送 CUSTOM-0、`cbo`、加總 K 段。v2 把一次 RUN 擴大成「一塊 A × N 個 token」：
 
-| 運算 | 矩陣 A（打包一次） | 向量 B（逐一送進 NPU） | 輸出 |
-|---|---|---|---|
-| FC | filter `[M][K]` | input 的每一列（每個 token）`[K]` | `output[b][m]` |
-| BMM（每個 2-D slice） | lhs `[rows][K]` | rhs 的每一列 `[K]` | `out[j][i]` |
+| | v1 | v2 |
+|---|---|---|
+| 一次 RUN | M ≤ 252 列 × K ≤ 254 × 1 個向量 | M ≤ 256 列 × K ≤ 2048 × N 個向量 |
+| A、B 的格式 | software 打包：A 一個 word 放 4 列，B 一個 word 放 1 個元素 | TFLM 原本的 row-major，不用打包 |
+| K > 254 | 切段，software 加總 | K 一次做完 |
+| Zero-point offset | software 用 row sum 摺疊 | hardware 在乘之前加上去 |
+| C | `int32[M]` | `int32[N][ldc]`，和 TFLM 輸出的排列一樣 |
+| 每筆 inference 的 RUN 數 | 941,081 | 517 |
 
-分工原則：**NPU 只做純 int8 內積**，zero-point、bias、requantize 全部由軟體處理，以確保跟 TFLM reference 完全 bit-exact。
+Bias 和 requantize 還是 software 做。
 
 ### 檔案
 
 | 檔案 | 內容 |
 |---|---|
-| `project/npu_cmd.h` | 指令編碼、RUN status、硬體限制、呼叫 NPU 的 wrapper |
-| `project/npu_api.h` | 對外函式：`npu_fc_int8`、`npu_bmm_int8`、統計資料 |
-| `project/npu_api.cc` | tiling、打包、offset 折算、requantize、cache 同步、NPU C model |
-| `tflm_patches/tensorflow/lite/kernels/internal/reference/batch_matmul.h` | BMM 接上 NPU |
-| `tflm_patches/tensorflow/lite/kernels/internal/reference/integer_ops/fully_connected.h` | int8 FC 接上 NPU |
-| `project_tests/` | host 端 bit-exact 測試（不會被編進韌體） |
-
-`project/*.cc` 會被 Makefile 自動編譯，`project/` 也在 include path 上，不需要改 Makefile。
+| `project/npu_cmd.h` | 指令編碼、status、限制、呼叫 NPU 的 wrapper |
+| `project/npu_api.h` / `npu_api.cc` | `npu_fc_int8`、`npu_bmm_int8`：tiling、padded 複製、cbo、requantize、統計 |
+| `project/fast_math.h` | bit-exact、不用分支的 `MultiplyByQuantizedMultiplier`（npu_api 和 fast_ops 共用） |
+| `project/fast_ops.h` / `fast_ops.cc` | NPU 以外的 int8 CPU op 快速版：ADD、SUB、MUL、SQUARED_DIFFERENCE、SOFTMAX、MEAN（第 10 節） |
+| `project/npu_emu.cc` | bit-exact C model，`-DNPU_SW_EMU` 時取代 hardware（沒定義時是空檔） |
+| `project/platform_test.cc` | 板子選單 `a`：CPU load/store 和 NPU v2 自我測試 |
+| `project_tests/npu_model_test.cc` | host 端測 C model 本身 |
+| `project_tests/host_test.cc` | host 端測 patch 後的 TFLM kernel → `npu_api.cc` → C model，對照原本的 reference 迴圈 |
+| `project_tests/fast_ops_test.cc` | host 端測 `fast_ops.cc`，對照沒改過的 TFLM reference kernel |
+| `project_tests/run_host_test.sh` | 編譯並執行上面三個測試，另外跑 ASan/UBSan 和 7 個故意放錯的 mutant |
 
 ---
 
-## 2. CFU 指令介面
+## 2. CFU 指令
 
-呼叫方式：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`。funct7 在 v1 一律送 0，硬體不看。
+呼叫方式不變：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`，funct7 一律送 0。
 
 | funct3 | 名稱 | rs1 | rs2 | rd |
 |---|---|---|---|---|
-| 0 | `SET_A` | packed A 的 byte 位址 | – | 0 |
-| 1 | `SET_B` | packed B 的 byte 位址 | – | 0 |
-| 2 | `SET_C` | C（`int32[M]`）的 byte 位址 | – | 0 |
+| 0 | `SET_A` | A tile 第 0 列的 byte address | – | 0 |
+| 1 | `SET_B` | 第 0 個向量的 byte address | – | 0 |
+| 2 | `SET_C` | `C[0][0]` 的 byte address | – | 0 |
 | 3 | `SET_MK` | M（列數） | K（深度） | 0 |
 | 4 | `RUN` | – | – | status |
-| 5–7 | 保留 | – | – | 0，不做任何事 |
+| 5 | `SET_NL` | N（向量數） | ldc（C 的 row stride，單位 word） | 0 |
+| 6 | `SET_OFS` | a_off（signed） | b_off（signed） | 0 |
+| 7 | `READ_CNT` | counter 編號（第 2.1 節） | – | counter 的值 |
 
-- **SET_\***：只是把值存進暫存器，送出順序不限，而且 RUN 之後值仍然保留。
-- **RUN 是 blocking**：`cfu_raw_op` 返回時，C 已經寫回記憶體。所以 v1 不需要另外查詢 busy / done。
-- **結果不經過 rd**：結果在 C 指向的記憶體裡，rd 只用來回傳 status。
+- **SET_\***：和 v1 一樣只存進 register，順序不限，RUN 之後值保留。所以同一個 FC 切成好幾塊 tile 時，`SET_NL`、`SET_OFS` 其實只要送一次。
+- **RUN 是 blocking**：N 個向量的 C 都寫回、收到最後一個 write response 才返回。
+- `NPU_IF_VERSION` = 2。v1 的 packed 格式不保留。
 
 | status | 意義 |
 |---|---|
 | 0 `NPU_STATUS_OK` | 成功 |
 | 1 `NPU_STATUS_AXI_ERR` | AXI 回應錯誤，或 burst 長度不符 |
+| 2 `NPU_STATUS_PARAM_ERR` | 違反第 3 節的限制。不會發任何 AXI request，C 不會被改到 |
 
-軟體只透過 `npu_cmd.h` 裡的 `npu_set_a / npu_set_b / npu_set_c / npu_set_mk / npu_run` 操作 NPU。
+v1 的參數錯誤也回 1。v2 分開成 2，debug 時比較好查；software 只要看是不是 0。
+
+### 2.1 Phase cycle counter（`READ_CNT`）
+
+NPU 裡有 4 個 32-bit counter，分別記 NPU 花在每個 phase 的 cycle 數，用來看一次 RUN 的時間花在哪裡，也用來分開每一項 optimization 的效果（例如加 lane 應該只有 COMPUTE 會變少）。
+
+| rs1 | 名稱 | 記的是 |
+|---|---|---|
+| 0 | `NPU_CNT_LOAD_A` | 把 A tile 讀進 NPU，每次 RUN 一次 |
+| 1 | `NPU_CNT_LOAD_B` | 讀一個 B 向量，每次 RUN N 次 |
+| 2 | `NPU_CNT_COMPUTE` | 一個 B 向量和 M 列 A 做內積 |
+| 3 | `NPU_CNT_WRITE_C` | 把一個向量的 M 個結果寫回 C |
+| 其他 | – | 讀到 0，rs1 用完整 32 bits 判斷 |
+
+- **一直累加**：每個 counter 只在 NPU 處於那個 phase 時加 1，所有 RUN 一直加上去。只有 board reset 會清成 0，`SET_*`、`RUN`、`READ_CNT` 都不會清。
+- **不算在內的 cycle**：每次 RUN 開頭的參數檢查和結尾回傳 status 的幾個 cycle。回傳 `PARAM_ERR` 的 RUN 不會進任何 phase，counter 不變。AXI error 的 RUN 記到出錯為止。
+- **讀的時機**：RUN 是 blocking，CPU 只會在兩次 RUN 之間讀到 counter，讀的時候值不會變。`READ_CNT` 不影響 `SET_*` 存的值。
+- **會繞回去**：65 MHz 下 2³² cycles 大約 66 秒。要在每個 op（例如一次 `npu_fc_int8`）前後各讀一次，用 `uint32_t` 相減，再加進 `uint64_t` 的總數。不要整筆 inference 只讀頭尾。
+
+```c
+static uint64_t g_fc_cnt[NPU_NUM_CNT];
+
+npu_cnt_t t0, t1;
+npu_read_cnts(&t0);
+// ... 一次 FC 呼叫的所有 RUN ...
+npu_read_cnts(&t1);
+for (int i = 0; i < NPU_NUM_CNT; ++i) g_fc_cnt[i] += (uint32_t)(t1.c[i] - t0.c[i]);
+```
+
+C model 沒有 clock，每次成功的 RUN 加上 RTL 的理想 cycle 數，讓 host 上也能測累加的程式：
+
+| counter | 每次 RUN 加 |
+|---|---|
+| LOAD_A | M × K4 / 4（一個 cycle 一個 32-bit AXI beat） |
+| LOAD_B | N × K4 / 4 |
+| COMPUTE | N × M × ceil(K / P)（P 個 lane 一個 cycle 做一步） |
+| WRITE_C | N × M |
+
+P 是 hardware 的 lane 數，C model 用 `-DNPU_EMU_P=` 指定，預設 32。實際 hardware 還會多 AXI latency 和每個向量幾個 cycle 的 pipeline 延遲。RTL simulation 裡 BERT 的 tile（N = 125）比理想值多 1~6%。實際的數字以上板量到的為準。
 
 ---
 
-## 3. 單次 RUN 的硬體限制
+## 3. 單次 RUN 的限制
 
-一次 RUN 就是一個 GEMV tile：**M × K × N，其中 N = 1**。
+K4 = K 往上取到 4 的倍數。每個值都用完整 32 bits 比較，例如 M = 0x80000001 不會被當成 1。
 
 | 限制 | 值 | 原因 |
 |---|---|---|
-| M | 1 ~ 252 | C buffer 有 256 格，M 欄位 8 bit；軟體取 4 的倍數 252 當上限 |
-| K | 1 ~ 254 | B buffer 有 256 格，K 欄位 8 bit |
-| ⌈M/4⌉ × K | ≤ 1024 | A buffer 有 1024 words |
-| 對齊 | word（4 byte） | 軟體另外把 buffer 對齊到 32 byte（cache line） |
+| M | 1 ~ 256 | 每個向量的 M 個 C 先暫存在 NPU 裡再 burst 寫回 |
+| K | 1 ~ 2048 | B buffer 2 KB，BERT 最大的 K 是 2048 |
+| M × K4 | ≤ 65536 | A buffer 64 KB |
+| N | 1 ~ 4096 | counter 寬度，BERT 最多用到 125 |
+| ldc | M ~ 4096 | C 一列至少要放得下 M 個結果 |
+| a_off、b_off | -128 ~ 128 | TFLM 的 offset 是 `-zero_point`，範圍 [-127, 128]，加上 int8 之後還是 9-bit signed |
+| 對齊 | A、B、C 的 address 都是 word 對齊 | |
 
-每次 RUN 最多做 4 × 1024 = 4096 個 MAC。
-AXI 的 burst 切法由硬體決定，軟體只保證位址是 word 對齊，不需要知道 burst 長度。
+AXI burst 的切法由 hardware 決定，software 不用管。
 
 ---
 
 ## 4. 資料格式
 
-記憶體是 little endian。下面的 bit 位置指的是 32-bit word 裡的位置：bits[31:24] 是位址 +3 的 byte，bits[7:0] 是位址 +0 的 byte。
-
-### A：矩陣，M × K，signed int8，每個 word 放 4 列
+### A：M × K，signed int8，row-major，row stride = K4 bytes
 
 ```
-group g = 第 4g ~ 4g+3 列,   word 索引 = g*K + k
-bits[31:24] = A[4g+0][k]    bits[23:16] = A[4g+1][k]
-bits[15: 8] = A[4g+2][k]    bits[ 7: 0] = A[4g+3][k]
-總 word 數 = ceil(M/4) * K
+A[m][k] 在 address  A_base + m*K4 + k
 ```
 
-- 最後一組不滿 4 列時，缺的列填 0。**padding 由軟體做**，硬體從不 padding。
-- K 不需要 padding，任何 1 ≤ K ≤ 254 都可以。
-
-### B：向量，K × 1，signed int8，每個 word 放 1 個元素
+### B：N 個向量，每個 K 個 signed int8，row stride = K4 bytes
 
 ```
-word k 的 bits[31:24] = B[k]   （bits[23:0] 硬體不看，軟體寫 0）
-總 word 數 = K
+B[n][k] 在 address  B_base + n*K4 + k
 ```
 
-### C：結果，M × 1，int32
+- K 是 4 的倍數時（BERT 的 FC：K = 512、2048），K4 = K，**直接把 TFLM 的 filter / input 指標交給 NPU**，不用複製。
+- K 不是 4 的倍數時（BERT 的 BMM context：K = 125），software 要先把 A 和 B 複製成 stride = K4 的版本。每列最後 K4 − K 個 bytes 的內容**不影響結果**，hardware 會把 k ≥ K 的部分遮掉。不能只靠補 0，因為加上 offset 之後 (0 + a_off)(0 + b_off) 不是 0。
+- hardware 會讀到每列完整的 K4 bytes，所以 buffer 要涵蓋到最後一列的第 K4 個 byte。
+
+### C：int32，row stride = ldc words
 
 ```
-word m = C[m]
+C[n][m] 在 address  C_base + (n*ldc + m)*4,   0 ≤ m < M,  0 ≤ n < N
 ```
 
-### 原始 tensor 的排列
+- 只會寫 m < M 的位置，同一列 m ≥ M 的 words 不會被改到。
+- 一個 FC 的 M 比 tile 大時，每次 RUN 把 `C_base` 往後移 m0 個 words，`ldc` 填整個 FC 的 M，結果就會拼成完整的 `[N][M]` 矩陣。
+- 這個排列和 TFLM 的輸出一樣：FC 是 `output[b*M + m]`，BMM 是 `out[j*lhs_rows + i]`。
 
-TFLM 裡的 tensor 維持原本的 row-major（`[M][K]`，K 連續），**軟體在執行時才打包成上面的格式**。
-v1 沒有改模型的 memory layout，所以不需要另外繳交自訂的 `.tflite` / `.h`，README 也不用註明。
+### BMM 的轉置
 
-### BMM 的轉置（adj_x / adj_y）
-
-轉置**完全由軟體處理**，硬體不做。micro kernel（`tflm_patches/.../micro/kernels/batch_matmul.cc`）已經先把需要轉置的運算元轉好放在 scratch buffer。所以到了 reference `BatchMatMul` 裡，兩個運算元的 K 維都是連續的：lhs `[rows][K]` 當 A，rhs 的每一列 `[K]` 當 B。
+和 v1 一樣，micro kernel 已經把需要轉置的運算元放進 scratch buffer，reference `BatchMatMul` 裡兩個運算元的 K 維都是連續的：lhs `[rows][K]` 當 A，rhs `[cols][K]` 當 B。
 
 ---
 
 ## 5. RUN 的語意與量化分工
 
-### 硬體做的事
+### Hardware 做的事
 
 ```
-for m in 0..M-1:
-    C[m] = Σ_{k=0}^{K-1} (int8)A[m][k] × (int8)B[k]      // int32 累加
+for n in 0..N-1:
+  for m in 0..M-1:
+    C[n][m] = Σ_{k=0}^{K-1} (A[m][k] + a_off) × (B[n][k] + b_off)      // int32
 ```
 
-單次 RUN 不會溢位：|C| ≤ 254 × 128 × 128 = 4,161,536。
+不會溢位：|(A + a_off)(B + b_off)| ≤ 256 × 256，K ≤ 2048，所以 |C| ≤ 2²⁷。
 
-### 軟體做的事
+### Software 做的事
 
-TFLM 兩個 kernel 的數學都是：
+C 就是 TFLM reference 內層迴圈的 `acc`，software 只剩：
 
 ```
-acc = Σ_k (A[m][k] + a_off) × (B[k] + b_off)  (+ bias[m])
+out = clamp( MultiplyByQuantizedMultiplier(C[n][m] + bias[m], multiplier, shift) + output_offset,
+             act_min, act_max )
 ```
 
 | | FC | BMM |
 |---|---|---|
-| A | filter | lhs |
-| B | input 的一列 | rhs 的一列 |
-| `a_off` | `weights_offset` | `weights_offset` |
-| `b_off` | `input_offset` | `input_offset` |
+| A | filter `[M][K]` | lhs `[rows][K]` |
+| B | input `[batches][K]` | rhs `[cols][K]` |
+| N | batches | rhs_cols |
+| ldc | M | lhs_rows |
+| a_off | `weights_offset` | `weights_offset` |
+| b_off | `input_offset` | `input_offset` |
 | bias | 有（可能是 nullptr） | 無 |
 
-> 注意：micro 的 `batch_matmul.cc` 呼叫 reference 時是**先傳 RHS**，所以在 reference 裡，lhs 加的是 `weights_offset`、rhs 加的是 `input_offset`。我們完全照 reference 的寫法。
-
-軟體把 offset 拆開，改用 row sum 補回：
-
-```
-acc = Σ A·B                          ← NPU 算（K 超過 254 時，軟體把各段 K 的結果加總）
-    + b_off × Σ_k A[m][k]            ← 每列一個常數，打包 A 時順便算好
-    + K × a_off × b_off              ← 常數
-    + bias[m]
-    + a_off × Σ_k B[k]               ← 每個向量一個常數，打包 B 時順便算好
-
-out = clamp( MultiplyByQuantizedMultiplier(acc, multiplier, shift) + output_offset,
-             act_min, act_max )
-```
-
-- Requantize 直接呼叫 TFLM 自己的 `tflite::MultiplyByQuantizedMultiplier`，所以 rounding 一定 bit-exact。
-- 累加用 int32，跟 TFLM reference 的 accumulator 寬度相同。
-- **參數粒度**：BERT 的 FC 與 BMM 都是 per-tensor（每個 op 一組 multiplier / shift）。micro 的 FC kernel 不會走 per-channel 路徑。
+v1 的 `g_term`（A 的列和）、`pack_B_sum`（B 的和）、`K × a_off × b_off` 都不用算了。
 
 ---
 
 ## 6. Cache coherence
 
-NPU 透過 AXI 直接讀寫 DDR，不經過 CPU 的 D-cache，所以**由軟體負責同步**，用 Zicbom 指令（`app/cbo.h`），cache line 是 32 byte。
+和 v1 一樣由 software 用 Zicbom 負責，cache line 32 bytes。
 
 | 時機 | 動作 | 範圍 |
 |---|---|---|
-| 打包完整個矩陣 A 後 | `cbo.clean` | 整個 packed A（每次呼叫只做一次） |
-| 打包完一個向量 B 後 | `cbo.clean` | 這個向量的 K words |
-| 每次 RUN 結束後 | `cbo.inval` | C 的 M words |
+| 每次呼叫一開始 | `cbo.clean` | A 的 M × K4 bytes（FC 是 filter tensor 本身） |
+| 每次呼叫一開始 | `cbo.clean` | B 的 N × K4 bytes（FC 是 input tensor 本身） |
+| 所有 RUN 結束後 | `cbo.inval` | 整個 C 矩陣 |
 
-- 所有 NPU buffer 都對齊到 32 byte，大小也是 cache line 的整數倍，所以 `cbo.inval` 不會清掉不相關的資料。
-- 如果之後硬體自己做 cache maintenance，在 `project.mk` 加 `APP_DEFINES += -DNPU_HW_COHERENCE`，軟體就會跳過所有 cbo 指令。
+- `cbo.clean` 只把 dirty line 寫回，不會丟資料，所以 A、B 的範圍不用對齊 cache line。
+- `cbo.inval` 會丟掉整條 line，所以 C 一定要是 software 自己的 static buffer，對齊 32 bytes、大小是 32 bytes 的倍數。
+- 複製出來的 padded A/B 寫完之後也要 `cbo.clean`。
 
 ---
 
-## 7. 軟體流程
+## 7. 軟體流程（`npu_api.cc`）
 
 ### 7.1 Tiling
 
-給定矩陣 M × K：
+只切 M，K 不切；N 通常一次做完：
 
 ```
-nk = ceil(K / 254)              # K 切成幾段
-Kc = ceil(K / nk)               # 每段 K（盡量平均）
-Mc = min(4 × floor(1024 / Kc), 252, M)   # 每段 M（4 的倍數）
-nm = ceil(M / Mc)
+K4 = round_up(K, 4)
+Mc = min(M, 256, floor(65536 / K4))                 每次 RUN 的列數
+Nc = min(N, 4096, floor(g_C 的 words / M))           一個 N chunk 的向量數
+     B 要複製時再 min(Nc, floor(g_Bpad 的 bytes / K4))
 ```
 
-A 的第 (mt, kt) 塊在 packed buffer 裡的起點：`mt × (Mc/4) × K + ceil(mc/4) × (kt × Kc)`。整個矩陣會一塊一塊連續放好。
-
-以 BERT-Medium 的預期尺寸估算（seq 125、hidden 512、FFN 2048、head dim 64，請以 Netron 確認）：
-
-| 層 | M × K | nk × Kc | Mc | 每個向量要 RUN 幾次 |
+| 層 | M × K | Mc | 一次呼叫幾次 RUN | 每筆 inference |
 |---|---|---|---|---|
-| FC Q/K/V/O | 512 × 512 | 3 × 171 | 20 | 78 |
-| FC FFN up | 2048 × 512 | 3 × 171 | 20 | 309 |
-| FC FFN down | 512 × 2048 | 9 × 228 | 16 | 288 |
-| BMM scores | 125 × 64 | 1 × 64 | 64 | 2 |
-| BMM context | 64 × 125 | 1 × 125 | 32 | 2 |
+| FC Q/K/V/O | 512 × 512 | 128 | 4 | 4 × 4 × 8 = 128 |
+| FC FFN up | 2048 × 512 | 128 | 16 | 128 |
+| FC FFN down | 512 × 2048 | 32 | 16 | 128 |
+| Pooler / classifier | 512 × 512、2 × 512 | 128、2 | 4、1 | 5 |
+| BMM scores | 125 × 64 | 125 | 1 | 64 |
+| BMM context | 64 × 125 | 64 | 1 | 64 |
+| 合計 | | | | 517 |
+
+BERT 的形狀都是一個 N chunk。`host_test.cc` 會檢查每種形狀的 RUN 數和這張表一樣。
 
 ### 7.2 一次呼叫的流程
 
 ```
 npu_fc_int8 / npu_bmm_int8:
-  1. 檢查尺寸放不放得進 buffer，放不下就 return false
-  2. 把整個 A 打包進 g_A，cbo.clean
-  3. 算出每列的常數項 g_term[m] = b_off·ΣA[m] + K·a_off·b_off + bias[m]
-  4. 對每個向量 v:
-       a. 打包 B 進 g_B，同時算 ΣB；cbo.clean
-       b. 對每個 (mt, kt): SET_A/B/C/MK → RUN → cbo.inval C → 加進 g_acc
-       c. out[v][m] = requant(g_acc[m] + g_term[m] + a_off·ΣB)
-  5. 任何一次 RUN 回傳錯誤 → return false
+  1. 檢查：1 ≤ K ≤ 2048、1 ≤ M ≤ 4096、N ≥ 1、offset 在 [-128, 128]，不符合就 return false
+  2. copy_a = K % 4 != 0 或 A 沒有 word 對齊；copy_b 同理看 B
+     不用複製的直接用 TFLM 的指標，先 cbo.clean 整個 A（M × K4）/ B（N × K4）
+     （在 .rodata 裡的常數 filter 只有第一次用到時 clean，見第 7.5 節）
+  3. SET_OFS(a_off, b_off)
+  4. 每個 N chunk（n0, nc）：
+       copy_b → 把 nc 個向量複製到 g_Bpad（stride K4），cbo.clean
+       SET_B、SET_NL(nc, M)
+       每個 M tile（m0, mc）：
+         copy_a → 把 mc 列複製到 g_Apad（stride K4），cbo.clean
+         SET_A、SET_C(g_C + m0)、SET_MK(mc, K)、RUN；非 0 → return false
+       cbo.inval g_C 的 nc × M words
+       out[(n0 + n)*M + m] = requant(g_C[n*M + m] + bias[m])
 ```
 
-### 7.3 Fallback
+- 回傳 false 時，patch 後的 kernel 跑原本的 reference 迴圈（第 9 節）。`npu_fc_int8` / `npu_bmm_int8` 的 signature 和 v1 一樣，`tflm_patches/` 沒改。
+- A 是一個 tile 一個 tile 複製，所以 g_Apad 只要 64 KB，M 再大都可以。N 分好幾個 chunk 又要複製 A 時，A 會被重複複製，BERT 不會遇到。
+- pad bytes（每列 K..K4-1）不會清 0，hardware 會遮掉。
 
-`npu_fc_int8` 或 `npu_bmm_int8` 回傳 false 時，patch 後的 kernel 會接著跑**原本的 reference 迴圈**，把輸出整個重算一次。所以就算 NPU 出錯或某層太大，結果仍然正確，只是會變慢。統計資料裡的 `fallbacks` 會記錄次數。
-
-### 7.4 靜態 buffer（`.bss`，在 DDR）
+### 7.3 靜態 buffer（`.bss`，在 DDR）
 
 | buffer | 大小 | 用途 |
 |---|---|---|
-| `g_A` | 270,336 words（約 1.03 MB） | packed 矩陣，夠放 2048 × 512 |
-| `g_B` | 4,096 words | packed 向量，K ≤ 4096 |
-| `g_C` | 256 words | 單次 RUN 的結果 |
-| `g_acc`、`g_term` | 各 4,096 個 int32 | 累加值、每列常數 |
+| `g_C` | 2¹⁸ int32 = 1 MB | 一個 N chunk 的 int32 結果 `[nc][M]`，夠放 FFN up 的 125 × 2048 |
+| `g_Apad` | 64 KB | 一個 A tile 的 stride-K4 複本 |
+| `g_Bpad` | 256 KB | 一個 N chunk 的 stride-K4 複本，夠放 125 × 2048 |
 
-超過這些大小的層會自動 fallback。
+都對齊 32 bytes、大小是 32 bytes 的倍數。v1 的 `g_A`（約 1 MB）、`g_B`、`g_acc`、`g_term` 都拿掉了。
+
+### 7.4 統計（`npu_stats`）
+
+`npu_stats.fc`、`npu_stats.bmm` 各一份，`npu_print_stats()` 印出：
+
+```
+[NPU] fc  calls=.. fallbacks=.. runs=.. errors=.. copies_a=.. copies_b=..
+[NPU] fc  cycles=.. run=.. requant=.. clean_lines=.. inval_lines=..
+[NPU] fc  phase load_a=.. load_b=.. compute=.. write_c=..
+```
+
+| 欄位 | 意義 |
+|---|---|
+| `calls` / `fallbacks` | 呼叫次數、回傳 false（走 reference）的次數 |
+| `runs` / `errors` | RUN 次數、回傳非 0 的次數 |
+| `copies_a` / `copies_b` | 有幾次呼叫需要把 A / B 複製成 stride K4 |
+| `cycles` | 整個呼叫的 mcycle |
+| `run` | 其中停在 RUN 上的 mcycle |
+| `requant` | 其中 bias + requantize 的 mcycle；剩下的是檢查、複製和 cbo |
+| `clean_lines` / `inval_lines` | 送出的 `cbo.clean` / `cbo.inval` 個數 |
+| `phase` | 每次呼叫前後 `READ_CNT` 的差，加總成 64 bits（第 2.1 節） |
+
+host 上 mcycle 讀到 0，`phase` 是 C model 的理想值。
+
+### 7.5 Software 端的優化
+
+每筆 inference，NPU 以外 software 要做的事大約是：requantize 6.1M 個輸出（FC 4.6M、BMM 1.5M）、`cbo.clean` 約 0.93M 條 line、`cbo.inval` 約 0.77M 條、BMM context 的 padded 複製約 1.5 MB。requantize 是最大的一塊，其次是 cbo。
+
+**Requantize（`npu_requantize`）**：和 TFLM 的 `MultiplyByQuantizedMultiplier`（double rounding 版本，`TFLITE_SINGLE_ROUNDING` 沒開）bit-exact，但不用分支：
+
+- multiplier ≥ 0 時（TFLM 的 DCHECK 保證），gemmlowp 的 `SaturatingRoundingDoublingHighMul` 剛好等於 `floor((x × mult + 2³⁰) / 2³¹)`：乘積 ≥ 0 時它加 2³⁰ 再截斷，乘積 < 0 時加 1 − 2³⁰ 再往 0 截斷，兩種都化成同一個 floor；它唯一會飽和的 x = mult = INT32_MIN 需要 mult < 0。所以不用判斷正負，也不用檢查 overflow。
+- `RoundingDivideByPOT` 的 mask、threshold 每次呼叫算一次。
+- clamp 用一次 unsigned 比較，只有超出範圍時才分兩邊。
+- 迴圈依「有沒有 bias」「shift 是否 > 0」分成 4 個版本，展開 4 次。
+- multiplier < 0 或 shift 超出 [-31, 31] 這種 TFLM 不會給的參數，直接呼叫 TFLM 的函式。
+
+rv32im `-O3` 編出來，每個輸出從約 30 道指令（還有一個看正負號、猜不準的分支）降到約 22 道，每筆 inference 少大約 5,000 萬道指令。`host_test` 拿 210 萬組（acc 的各種邊界值、multiplier、shift −31~10、不同 clamp 範圍）和 TFLM 逐一比對。
+
+**常數 filter 只 clean 一次**：FC 的 filter 在 model 的 `.rodata` 裡，CPU 不會寫，第一次 `cbo.clean` 之後就一直是乾淨的。`clean_operand` 記住已經 clean 過的 `.rodata` 範圍（最多 64 個，BERT 有 50 個 filter），之後直接跳過。每筆 inference 少約 786k 個 `cbo.clean`（第一筆照樣 clean）。activation（arena 裡的 input、BMM 的兩個運算元）每次都 clean。只在板子上（`__riscv`）生效，host 上沒有 `_srodata`，cbo 本來就是空的。
+
+**沒做的**：
+
+- BMM context 的 padded 複製用 newlib 的 `memcpy`，來源沒對齊時是逐 byte 複製。每筆 inference 約 1.5 MB，估計最多省 5M 道指令，要做快得處理越界讀取，先不做。
+- 讀 g_C 前的 `cbo.inval` 和之後的 cache miss（每筆 inference 約 24 MB）是 C 經過 DDR 一定要付的，software 這邊省不掉。
 
 ---
 
-## 8. TFLM 修改點
+## 8. 測試
 
-兩處修改都是「先試 NPU，失敗就跑原本的迴圈」，原本的程式碼完全沒動。
+### 8.1 Host 端（不需要板子）
 
-### `reference/batch_matmul.h`
+```bash
+cd Platform/sw
+bash project_tests/run_host_test.sh          # -v 印出每一個 case
+NPU_EMU_P=4 bash project_tests/run_host_test.sh   # 看 P = 4 的理想 cycle
+```
 
-- 新增 `batch_matmul::NpuSlice<T>`：一般版本直接回傳 false，`int8_t` 特化版才呼叫 `npu_bmm_int8`。專案用 `-std=c++11`，不能用 `if constexpr`，所以改用 template 特化。
-- 在三層 batch 迴圈裡、算完 `out_ptr` 之後呼叫它，成功就 `continue` 跳過原本的 j / i / k 迴圈。broadcast 仍由原本的外層迴圈處理。
+- **`npu_model_test`（C model 本身）**：K % 4 的每一種情況，而且 pad bytes 放亂數，確認有遮掉；ldc > M 時 C 列與列之間的 words 不會被改到；最壞情況 (-256)² × 2048 = 2²⁷；每個限制的邊界兩側，不合法時回 status 2 而且 C 完全沒被改到；`READ_CNT` 的理想值、兩次 RUN 會累加、`PARAM_ERR` 不改 counter、未知編號讀到 0。
+- **`host_test` 的 requantize 測試**：`npu_requantize` 對照 TFLM 的 `MultiplyByQuantizedMultiplier`，210 萬組，包含 INT32_MIN/MAX、±2^k±1、multiplier 0 / 1 / 2³⁰ / INT32_MAX、shift −31~10、shift > 0、不同 clamp 範圍、multiplier < 0（走 TFLM 函式）。
+- **`host_test`（patch 後的 TFLM kernel → `npu_api.cc` → C model）**：輸出每個 byte 都和原本的 reference 迴圈比對，同時從 `npu_stats` 檢查 RUN 數、複製次數、fallback：
+  - BERT 的 5 種 FC 和 2 種 BMM（RUN 數和第 7.1 節一樣，合計 517；只有 BMM context 會複製）
+  - BMM broadcast
+  - K = 1~2048（每種 K % 4、Mc 的邊界）× M = 1~1000 的組合
+  - input / filter 沒有 word 對齊（複製後仍然走 NPU）
+  - N 分成多個 chunk（g_Bpad 放不下、g_C 放不下兩種）
+  - fallback：K > 2048、M > 4096、offset 超出 [-128, 128]
+- **目前結果**：model test 58 / 58、host test 737 / 737 通過，ASan/UBSan 沒有錯誤，7 種 C model mutant 都會被抓到。
+- 測試也印出每筆 inference 的理想 NPU cycle 數（只有 RUN 的時間，不含 software 的 `cbo`、複製和 requantize）：
 
-### `reference/integer_ops/fully_connected.h`
+| phase | FC，P = 4 | BMM，P = 4 | FC，P = 32 | BMM，P = 32 |
+|---|---|---|---|---|
+| LOAD_A | 6,357,248 | 259,072 | 6,357,248 | 259,072 |
+| LOAD_B | 12,288,640 | 384,000 | 12,288,640 | 384,000 |
+| COMPUTE | 786,497,792 | 32,384,000 | 98,312,224 | 4,048,000 |
+| WRITE_C | 4,608,514 | 1,512,000 | 4,608,514 | 1,512,000 |
+| 合計 | 809,752,194 | 34,539,072 | 121,566,626 | 6,203,072 |
 
-- 在 int8 `FullyConnected` 算完 `batches / output_depth / accum_depth` 之後呼叫 `npu_fc_int8`，成功就 `return`。
+對照 v1 上板量到的 FC + BMM 是 2.96G cycles（含 software，見 repo 根目錄的 `BASELINE_LAB2.md`）。
 
-### 關於作業指定的 `reference/fully_connected.h`
+整個 BERT 在 host 上跑（`project_tests/host_model`，見那裡的 README）：
 
-BERT 的 int8 FC 由 `micro/kernels/fully_connected.cc` 呼叫 `reference_integer_ops::FullyConnected`，定義在 `reference/integer_ops/fully_connected.h`。`reference/fully_connected.h` 只有 float / uint8 版本，BERT 不會用到。作業列的是後者，**需要跟助教確認改前者是否可以**。
+```bash
+make -C project_tests/host_model -j4 HOST_DEFINES=-DNPU_SW_EMU=1
+make -C project_tests/host_model golden
+```
+
+每次 invoke 會在 stderr 印出 calls、fallbacks、runs、errors 和 copies。第一次要編整個 TFLM，WSL 記憶體不多時 `-j` 不要開太大。
+
+### 8.2 上板
+
+1. **只驗證軟體**（hardware 還沒好時）：`project.mk` 加 `APP_DEFINES += -DNPU_SW_EMU`，只跑一筆測試輸入，確認 golden PASS。C model 跑在 CPU 上，會很慢。
+2. **NPU 自我測試**：拿掉 `-DNPU_SW_EMU`，選單 `a`。除了 CPU load/store，還會跑 4 個 RUN（K % 4 ≠ 0 且 ldc > M、FC 大小、a_off ≠ b_off、2²⁷ 最壞情況）對照 CPU 算的結果，加上 `PARAM_ERR` 不會改 C 和 counter、`READ_CNT` 讀兩次一樣、未知編號讀到 0。每個 RUN 也印出 mcycle 和 4 個 phase counter 的差。
+3. **跑模型**：`make prog && make run`，跑完 5 筆 golden test。
+4. **確認 NPU 路徑有效、看時間花在哪**：選單 `p` 會在 per-op profile 前印出 `npu_print_stats()`。`fallbacks` 和 `errors` 都要是 0。**交作業前**不要讓評分用的路徑印這些。
 
 ---
 
-## 9. 編譯選項
+## 9. TFLM 修改點與編譯選項
 
-在 `project.mk` 用 `APP_DEFINES += ...` 設定，只會影響 `app/`、`project/` 的程式。
+`tflm_patches/` 和 v1 一樣，沒有改：
+
+- `reference/batch_matmul.h`：`batch_matmul::NpuSlice<T>` 一般版本回傳 false，`int8_t` 特化版呼叫 `npu_bmm_int8`。成功就跳過原本的 j / i / k 迴圈，broadcast 仍由原本的外層迴圈處理。
+- `reference/integer_ops/fully_connected.h`：int8 `FullyConnected` 算完 `batches / output_depth / accum_depth` 之後呼叫 `npu_fc_int8`，成功就 `return`。
+
+在 `project.mk` 用 `APP_DEFINES += ...` 設定，只會影響 `app/`、`project/` 的程式：
 
 | 選項 | 作用 | 交作業時 |
 |---|---|---|
-| `-DNPU_SW_EMU` | NPU 指令改跑 `npu_api.cc` 裡的 C model，同時檢查每次 RUN 是否違反硬體限制 | **一定要拿掉** |
-| `-DNPU_HW_COHERENCE` | 跳過 cbo 指令（硬體自己做 coherence 時才用） | 看硬體設計 |
+| `-DNPU_SW_EMU` | NPU 指令改跑 `npu_emu.cc` 的 C model，同時檢查每次 RUN 是否違反限制 | **一定要拿掉** |
+| `-DNPU_EMU_P=4` | C model 的 lane 數，只影響理想 COMPUTE counter（預設 32） | 無關 |
+| `-DNPU_HW_COHERENCE` | 跳過 cbo 指令（hardware 自己做 coherence 時才用） | 看 hardware 設計 |
 | `USE_SOFTWARE_CFU=1` | 軟體 CFU 不懂 NPU 指令，所以會自動改用 C model | 不要用 |
 
 ---
 
-## 10. 驗證與上板
+## 10. NPU 以外的 CPU op 優化（`fast_ops.cc`）
 
-### Host 端測試（不需要板子）
+### 10.1 為什麼要做
 
-```bash
-cd Platform/sw
-bash project_tests/run_host_test.sh
-```
+Lab 2 baseline 上板量到，FC 和 BMM 以外的 op 每筆 inference 就要 3.42G cycles（`BASELINE_LAB2.md`）：LayerNorm 1.58G、Softmax 0.95G、attention score 的 MUL / ADD mask / ADD 0.68G、residual ADD 0.15G。v2 NPU 把 FC + BMM 壓到約 0.3G 之後，這些 op 佔了總時間的九成左右，排名主要看它們。
 
-- 測試用真的 TFLM header 加上我們的 patch，跑在 C model 上，跟原始 reference 迴圈逐 byte 比對。
-- 涵蓋：BERT 尺寸、BMM broadcast、tile 邊界（K = 1~777、M = 1~1023）、有無 bias、`weights_offset` 為 0 或非 0、超大尺寸的 fallback。
-- 目前結果：**209 / 209 通過**，ASan / UBSan 也沒有錯誤。
-- 測試本身會抓錯：故意把 BMM 的兩個 offset 對調，只剩 143 / 209 通過。
+原因是 TFLM 的 int8 reference kernel 很慢：broadcast 版本每個元素都算兩次 4-D index，每個元素呼叫好幾次有分支的 `MultiplyByQuantizedMultiplier`，Softmax 每個元素算兩次 fixed-point `exp`，MEAN 用通用的 `Reduce` 每個元素算多維 index。
 
-### 上板步驟
+作業規定可以改「和這個 model 有關的 TFLM operation 檔」，所以照 FC / BMM 的做法：`tflm_patches/` 裡的 micro kernel 先呼叫 `fast_ops.cc`，不支援的情況回傳 false，跑原本的 reference。
 
-1. **只驗證軟體**（硬體還沒好時）：加 `-DNPU_SW_EMU`，只跑一筆測試輸入，確認 golden PASS。C model 跑在 CPU 上，會很慢。
-2. **接真 NPU**：拿掉 `-DNPU_SW_EMU`，`make prog && make run`，跑完 5 筆 golden test。
-3. **確認 NPU 路徑有效**：debug 時可以暫時在 `models/bert_stream_fe_profile.cc` 的 `print_profile_summary()` 呼叫 `npu_print_stats()`（要 `#include "npu_api.h"`）：
-   ```
-   [NPU] fc  calls=... fallbacks=0 cycles=...
-   [NPU] bmm calls=... fallbacks=0 cycles=...
-   [NPU] gemv runs=... errors=0
-   ```
-   `fallbacks` 和 `errors` 都要是 0。`cycles` 可以拿來做簡報。**交作業前要把這行拿掉**，免得干擾評分腳本。
+### 10.2 改了哪些檔
+
+| `tflm_patches/tensorflow/lite/micro/kernels/` | 呼叫 | 取代的 reference |
+|---|---|---|
+| `add.cc` | `fast_add_int8` | `reference_integer_ops::Add` / `BroadcastAdd4DSlow` |
+| `sub.cc` | `fast_sub_int8` | `reference_ops::Sub` / `BroadcastQuantSubSlow` |
+| `mul_common.cc` | `fast_mul_int8` | `reference_integer_ops::Mul` / `BroadcastMul4DSlow` |
+| `squared_difference.cc` | `fast_squared_difference_int8` | `ElementWise` / `BroadcastBinaryFunction4DSlow` + `SquaredDifference` |
+| `softmax.cc` | `fast_softmax_int8` | `reference_ops::Softmax<int8_t, int8_t>` |
+| `reduce_common.cc` | `fast_mean_int8` | `QuantizedMeanOrSum`（MEAN，只 reduce 最後一維時） |
+
+每個檔都是從原本的 TFLM 複製過來，只在 int8 的地方多 8～12 行。reference header 一個都沒改。`project.mk` 加 `APP_DEFINES += -DAAML_NO_FAST_OPS` 可以全部關掉，比較用。
+
+### 10.3 為什麼結果一模一樣
+
+全部 bit-exact，不靠 0.01% 的容忍度：
+
+- **ADD / SUB / SQUARED_DIFFERENCE**：reference 每個元素先把兩個輸入各自縮放（`s1` 只跟 x 有關、`s2` 只跟 y 有關），再相加 / 相減 / 相減平方，最後 requantize。`s1`、`s2` 改成查 256 格的表，表用 TFLM 自己的函式建；最後一次 requantize 用 `fast_math.h`。有一邊是純量時（例如 `+ 3.9e-9`），整個 op 只跟另一邊的 int8 有關，直接查一張 256 格的 int8 表，表全部用 TFLM 的函式算。
+- **MUL**：`(x + off1)(y + off2)` 之後的 requantize 用 `fast_math.h`；broadcast 改成一次處理最後一維的一整段，不用每個元素算 4-D index。純量那邊一樣查表。
+- **SOFTMAX**：每個元素用到的只有 `d = max − x`，只有 0～255 共 256 種。`exp_on_negative_values` 和它的 `Rescale<12>` 用同樣的 gemmlowp 呼叫建表，每列的倒數用 TFLM 的 `GetReciprocal`，最後 `scale × exp` 是兩個非負數的 `SaturatingRoundingDoublingHighMul`，用 `fast_math.h`。
+- **MEAN**：int32 加總順序不影響結果；每個輸出的 float 運算照抄 `QuantizedMeanOrSum`。
+- `fast_math.h` 的推導見檔頭（和第 7.5 節相同）。
+
+### 10.4 測試
+
+`project_tests/fast_ops_test.cc`（`run_host_test.sh` 會跑）拿**沒改過的** TFLM reference 函式當標準答案，參數照各 kernel 的 Prepare 算：
+
+- BERT 每一種被取代的 op：從 `bert_medium_int8.tflite` 讀出的 shape 和 scale / zero point（例如 `[1,8,125,125] + [1,1,1,125]`、`[1,125,1] × [512]`、Softmax 的 input scale 39.3），各跑 3 次隨機輸入。
+- 4,000 個隨機的二元 op：rank 0～4、各種 broadcast、scale 1e-5～50、有無 ReLU。
+- 600 個隨機的 Softmax / MEAN。
+- rank 5 要回傳 false、輸出不動。
+
+目前 4,664 / 4,664 通過，每個輸出 byte 都一樣，ASan/UBSan 沒有錯誤。
+
+### 10.5 預估效果
+
+依 rv32im 編出來的內層迴圈估計（每個元素：ADD / SUB / SQUARED_DIFFERENCE 約 30 道指令、MUL 約 25、Softmax 約 35、MEAN 約 4、純量查表約 5）：
+
+| | baseline（上板量測） | 估計 |
+|---|---|---|
+| LayerNorm（17 組） | 1.58G | 約 0.19G |
+| Softmax（8 個） | 0.95G | 約 0.04G |
+| attention score 的 MUL / ADD / ADD | 0.68G | 約 0.04G |
+| residual ADD | 0.15G | 約 0.03G |
+
+只是指令數，沒算 cache miss。實際數字以選單 `p` 的 per-op profile 為準。
 
 ---
 
-## 11. v1 的效能限制與下一步
+## 11. 尚待確認
 
-v1 的目標是先求正確、確保拿到 BASIC。目前的瓶頸：
+- TFLM arena 裡 FC 的 filter / input tensor 是否都 word 對齊。不對齊時這份流程會複製一份，FFN 那麼大的 tensor 複製成本不小，最好先確認。
+- `g_C` 1 MB 加上 `cbo.inval` 的成本，以及 requantize 一個輸出實際要幾個 cycles。
+- 單次 RUN 最長約 27 萬 cycles（約 4 ms），CPU 停在 blocking 的 CUSTOM-0 上，要上板確認沒有問題。
+- 非 blocking RUN 先不做。`funct3 = 7` 已經給 `READ_CNT` 用了，之後要做的話改用 funct7 區分（例如 RUN 帶 funct7 = 1）。等 requantize 變成主要成本，再讓 software 在 NPU 算下一塊 tile 時 requantize 上一塊。
 
-- **沒有 on-chip 重用**：每次 RUN 都從 DDR 重新載入 A 和 B。迴圈是向量在外、tile 在內，所以每個 token 都會把整層 weight 重讀一次。
-- **不能重疊**：RUN 是 blocking，軟體打包下一個向量時，NPU 是閒著的。
-- **CPU 負擔**：每次 RUN 後要做 cbo.inval、累加各段 K、requantize。
+- 作業要求改 `reference/fully_connected.h`，但 BERT 的 int8 FC 走的是 `reference/integer_ops/fully_connected.h`（`reference/fully_connected.h` 只有 float / uint8），我們改的是後者。**需要跟助教確認。**
 
-v2 規劃（funct3 5–7 保留給這些功能）：
-
-| 提案 | 內容 | 效果 |
-|---|---|---|
-| `SET_FLAGS` · KEEP_A | RUN 時跳過載入 A，沿用 A buffer | 迴圈改成 weight 塊在外、125 個 token 在內，A 只要載一次 |
-| `SET_FLAGS` · ACCUM | C buffer 改成累加，而不是覆寫 | 各段 K 的加總交給硬體，CPU 少做加法和 cbo |
-| `READ_INFO` | 讀介面版本、上一次 RUN 的 cycle 數 | debug 和分析效能用 |
-| 非 blocking 的 START + STATUS | 送出後立刻返回，之後再查狀態 | 軟體打包和 NPU 計算可以重疊 |
+`npu_stats` 可以直接回答其中幾項：`copies_a` / `copies_b` 是對齊的問題（BERT 的 FC 應該都是 0），`requant` 和 `cycles − run − requant` 是 software 的成本，`run` 和 `phase` 的差是 AXI latency 和 pipeline 延遲。

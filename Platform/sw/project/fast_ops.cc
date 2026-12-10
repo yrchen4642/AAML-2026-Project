@@ -1,0 +1,445 @@
+// =============================================================================
+// fast_ops.cc  —  AAML 2026 Final Project: fast int8 CPU kernels for BERT
+// =============================================================================
+// See fast_ops.h. Why each one is bit-exact with the TFLM reference:
+//
+// ADD / SUB / SQUARED_DIFFERENCE: the reference computes, per element,
+//     s1 = MBQM_small((x + off1) << ls, m1, sh1)      depends on x only
+//     s2 = MBQM_small((y + off2) << ls, m2, sh2)      depends on y only
+//     raw = s1 + s2  |  s1 - s2  |  (s1 - s2)^2
+//     out = clamp(MBQM_small(raw, mo, sho) + out_off)
+//   s1 and s2 are taken from 256-entry tables built with TFLM's own function;
+//   the last MBQM uses fast_math.h. With a scalar input the whole op is a
+//   256-entry int8 table, built with TFLM's functions only.
+// MUL: out = clamp(out_off + MBQM((x + off1) * (y + off2), mo, sho)); the
+//   MBQM is fast_math.h's, the loops walk the 4-D broadcast row by row instead
+//   of computing two 4-D indices per element.
+// SOFTMAX (int8 -> int8): every term depends only on d = max_in_row - x, which
+//   is 0..255. exp_on_negative_values and its Rescale<12> come from a table
+//   built with the same gemmlowp calls; the per-row reciprocal is TFLM's
+//   GetReciprocal; (scale * exp) is SaturatingRoundingDoublingHighMul of two
+//   non-negative numbers, done by fast_math.h.
+// MEAN (last axis only): the int32 row sums are exact in any order; the
+//   per-output float code is a verbatim copy of QuantizedMeanOrSum's.
+// =============================================================================
+#include "fast_ops.h"
+
+#include <stddef.h>
+
+#include "fast_math.h"
+#include "tensorflow/lite/kernels/internal/common.h"
+#include "tensorflow/lite/kernels/internal/cppmath.h"
+#include "tensorflow/lite/kernels/internal/max.h"
+#include "tensorflow/lite/kernels/internal/min.h"
+#include "tensorflow/lite/kernels/internal/types.h"
+
+using tflite::ArithmeticParams;
+using tflite::NdArrayDesc;
+using tflite::RuntimeShape;
+
+namespace {
+
+#ifdef AAML_NO_FAST_OPS
+const bool kFastOpsEnabled = false;
+#else
+const bool kFastOpsEnabled = true;
+#endif
+
+// ---------------------------------------------------------------------------
+// Output stage: clamp(MBQM(raw) + offset)
+// ---------------------------------------------------------------------------
+struct OutStage {
+  FastMbqm q;
+  int32_t ofs, lo, hi;
+  uint32_t range;
+};
+
+// smaller_than_one: the op uses MultiplyByQuantizedMultiplierSmallerThanOneExp,
+// which is only the same function for shift <= 0.
+bool out_init(OutStage* o, int32_t mult, int shift, int32_t ofs, int32_t lo, int32_t hi,
+              bool smaller_than_one) {
+  if (smaller_than_one && shift > 0) return false;
+  if (lo > hi || !fast_mbqm_init(&o->q, mult, shift)) return false;
+  o->ofs = ofs;
+  o->lo = lo;
+  o->hi = hi;
+  o->range = (uint32_t)(hi - lo);
+  return true;
+}
+
+template <bool kLeft>
+inline int8_t out8(int32_t raw, const OutStage& o) {
+  return (int8_t)fast_clamp(wrap_add(fast_mbqm<kLeft>(raw, o.q), o.ofs), o.lo, o.hi, o.range);
+}
+
+// ---------------------------------------------------------------------------
+// Broadcast walk: body(a, sa, b, sb, out, n) for every run of n outputs along
+// the last dimension; sa / sb are the input strides along it (0 or 1). Same
+// element order and index math as the reference 4-D loops.
+// ---------------------------------------------------------------------------
+template <class Body>
+bool walk(const RuntimeShape& s1, const int8_t* d1, const RuntimeShape& s2, const int8_t* d2,
+          const RuntimeShape& so, int8_t* out, Body& body) {
+  if (s1.DimensionsCount() > 4 || s2.DimensionsCount() > 4 || so.DimensionsCount() > 4)
+    return false;
+  if (s1 == s2) {
+    const int n = so.FlatSize();
+    if (s1.FlatSize() != n) return false;
+    body(d1, 1, d2, 1, out, n);
+    return true;
+  }
+  NdArrayDesc<4> a, b;
+  tflite::NdArrayDescsForElementwiseBroadcast(s1, s2, &a, &b);
+  const RuntimeShape eo = RuntimeShape::ExtendedShape(4, so);
+  const int D0 = eo.Dims(0), D1 = eo.Dims(1), D2 = eo.Dims(2), D3 = eo.Dims(3);
+  for (int i0 = 0; i0 < D0; ++i0)
+    for (int i1 = 0; i1 < D1; ++i1)
+      for (int i2 = 0; i2 < D2; ++i2) {
+        const int ia = i0 * a.strides[0] + i1 * a.strides[1] + i2 * a.strides[2];
+        const int ib = i0 * b.strides[0] + i1 * b.strides[1] + i2 * b.strides[2];
+        body(d1 + ia, a.strides[3], d2 + ib, b.strides[3], out, D3);
+        out += D3;
+      }
+  return true;
+}
+
+// One input is a single element and the other has the output's shape:
+// out[i] = lut[other[i]]. Returns false when that is not the case.
+bool scalar_lut_apply(const RuntimeShape& s1, const int8_t* d1, const RuntimeShape& s2,
+                      const int8_t* d2, const RuntimeShape& so, int8_t* out,
+                      const int8_t* lut /* indexed by x + 128 */) {
+  const int n = so.FlatSize();
+  const int8_t* x = s2.FlatSize() == 1 ? d1 : d2;
+  for (int i = 0; i < n; ++i) out[i] = lut[x[i] + 128];
+  (void)s1;
+  return true;
+}
+
+// 0: input2 is the scalar, 1: input1 is, -1: neither (or shapes don't allow it).
+int scalar_side(const RuntimeShape& s1, const RuntimeShape& s2, const RuntimeShape& so) {
+  if (s1.DimensionsCount() > 4 || s2.DimensionsCount() > 4 || so.DimensionsCount() > 4)
+    return -1;
+  const int n = so.FlatSize();
+  if (s2.FlatSize() == 1 && s1.FlatSize() == n) return 0;
+  if (s1.FlatSize() == 1 && s2.FlatSize() == n) return 1;
+  return -1;
+}
+
+// ---------------------------------------------------------------------------
+// ADD / SUB / SQUARED_DIFFERENCE
+// ---------------------------------------------------------------------------
+enum AddKind { kAdd, kSub, kSqDiff };
+
+// s1 / s2 of the reference, for every int8 value (index x + 128).
+void build_scaled_table(int32_t* t, int32_t offset, int left_shift, int32_t mult, int shift) {
+  for (int x = -128; x <= 127; ++x) {
+    const int32_t val = offset + x;
+    const int32_t shifted = val * (1 << left_shift);
+    t[x + 128] = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(shifted, mult, shift);
+  }
+}
+
+template <int kKind>
+inline int32_t combine(int32_t s1, int32_t s2) {
+  if (kKind == kAdd) return s1 + s2;
+  if (kKind == kSub) return s1 - s2;
+  const int32_t d = s1 - s2;
+  return d * d;
+}
+
+template <int kKind>
+struct AddLikeBody {
+  const int32_t* t1;  // indexed by x + 128
+  const int32_t* t2;
+  OutStage o;
+
+  template <int SA, int SB>
+  void run(const int8_t* a, const int8_t* b, int8_t* out, int n) const {
+    const int32_t* t1c = t1 + 128;
+    const int32_t* t2c = t2 + 128;
+    if (SB == 0) {
+      const int32_t s2 = t2c[b[0]];
+      for (int i = 0; i < n; ++i) out[i] = out8<false>(combine<kKind>(t1c[a[SA * i]], s2), o);
+    } else if (SA == 0) {
+      const int32_t s1 = t1c[a[0]];
+      for (int i = 0; i < n; ++i) out[i] = out8<false>(combine<kKind>(s1, t2c[b[SB * i]]), o);
+    } else {
+      for (int i = 0; i < n; ++i)
+        out[i] = out8<false>(combine<kKind>(t1c[a[i]], t2c[b[i]]), o);
+    }
+  }
+  void operator()(const int8_t* a, int sa, const int8_t* b, int sb, int8_t* out, int n) const {
+    if (sa == 1 && sb == 1) run<1, 1>(a, b, out, n);
+    else if (sa == 1)       run<1, 0>(a, b, out, n);
+    else if (sb == 1)       run<0, 1>(a, b, out, n);
+    else                    run<0, 0>(a, b, out, n);
+  }
+};
+
+template <int kKind>
+bool add_like(const ArithmeticParams& p, const RuntimeShape& s1, const int8_t* d1,
+              const RuntimeShape& s2, const int8_t* d2, const RuntimeShape& so, int8_t* out) {
+  if (!kFastOpsEnabled) return false;
+  AddLikeBody<kKind> body;
+  if (!out_init(&body.o, p.output_multiplier, p.output_shift, p.output_offset,
+                p.quantized_activation_min, p.quantized_activation_max, true))
+    return false;
+  int32_t t1[256], t2[256];
+  build_scaled_table(t1, p.input1_offset, p.left_shift, p.input1_multiplier, p.input1_shift);
+  build_scaled_table(t2, p.input2_offset, p.left_shift, p.input2_multiplier, p.input2_shift);
+  body.t1 = t1;
+  body.t2 = t2;
+
+  const int side = scalar_side(s1, s2, so);
+  if (side >= 0) {
+    // Whole op = one int8 table over the non-scalar input, built with TFLM's
+    // own MBQM so it is exact by construction.
+    int8_t lut[256];
+    const int8_t sc = side == 0 ? d2[0] : d1[0];
+    for (int x = -128; x <= 127; ++x) {
+      const int32_t raw = side == 0 ? combine<kKind>(t1[x + 128], t2[sc + 128])
+                                    : combine<kKind>(t1[sc + 128], t2[x + 128]);
+      int32_t v = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+                      raw, p.output_multiplier, p.output_shift) + p.output_offset;
+      v = v < p.quantized_activation_min ? p.quantized_activation_min : v;
+      v = v > p.quantized_activation_max ? p.quantized_activation_max : v;
+      lut[x + 128] = (int8_t)v;
+    }
+    return scalar_lut_apply(s1, d1, s2, d2, so, out, lut);
+  }
+  return walk(s1, d1, s2, d2, so, out, body);
+}
+
+// ---------------------------------------------------------------------------
+// MUL
+// ---------------------------------------------------------------------------
+template <bool kLeft>
+struct MulBody {
+  int32_t off1, off2;
+  OutStage o;
+
+  template <int SA, int SB>
+  void run(const int8_t* a, const int8_t* b, int8_t* out, int n) const {
+    if (SB == 0) {
+      const int32_t v2 = off2 + b[0];
+      for (int i = 0; i < n; ++i) out[i] = out8<kLeft>((off1 + a[SA * i]) * v2, o);
+    } else if (SA == 0) {
+      const int32_t v1 = off1 + a[0];
+      for (int i = 0; i < n; ++i) out[i] = out8<kLeft>(v1 * (off2 + b[SB * i]), o);
+    } else {
+      for (int i = 0; i < n; ++i) out[i] = out8<kLeft>((off1 + a[i]) * (off2 + b[i]), o);
+    }
+  }
+  void operator()(const int8_t* a, int sa, const int8_t* b, int sb, int8_t* out, int n) const {
+    if (sa == 1 && sb == 1) run<1, 1>(a, b, out, n);
+    else if (sa == 1)       run<1, 0>(a, b, out, n);
+    else if (sb == 1)       run<0, 1>(a, b, out, n);
+    else                    run<0, 0>(a, b, out, n);
+  }
+};
+
+}  // namespace
+
+bool fast_add_int8(const ArithmeticParams& params, const RuntimeShape& input1_shape,
+                   const int8_t* input1_data, const RuntimeShape& input2_shape,
+                   const int8_t* input2_data, const RuntimeShape& output_shape,
+                   int8_t* output_data) {
+  return add_like<kAdd>(params, input1_shape, input1_data, input2_shape, input2_data,
+                        output_shape, output_data);
+}
+
+bool fast_sub_int8(const ArithmeticParams& params, const RuntimeShape& input1_shape,
+                   const int8_t* input1_data, const RuntimeShape& input2_shape,
+                   const int8_t* input2_data, const RuntimeShape& output_shape,
+                   int8_t* output_data) {
+  return add_like<kSub>(params, input1_shape, input1_data, input2_shape, input2_data,
+                        output_shape, output_data);
+}
+
+bool fast_squared_difference_int8(const ArithmeticParams& params,
+                                  const RuntimeShape& input1_shape, const int8_t* input1_data,
+                                  const RuntimeShape& input2_shape, const int8_t* input2_data,
+                                  const RuntimeShape& output_shape, int8_t* output_data) {
+  return add_like<kSqDiff>(params, input1_shape, input1_data, input2_shape, input2_data,
+                           output_shape, output_data);
+}
+
+bool fast_mul_int8(const ArithmeticParams& p, const RuntimeShape& s1, const int8_t* d1,
+                   const RuntimeShape& s2, const int8_t* d2, const RuntimeShape& so,
+                   int8_t* out) {
+  if (!kFastOpsEnabled) return false;
+  const int side = scalar_side(s1, s2, so);
+  if (side >= 0) {
+    // One int8 table, built with TFLM's own MultiplyByQuantizedMultiplier.
+    int8_t lut[256];
+    const int32_t vs = side == 0 ? p.input2_offset + d2[0] : p.input1_offset + d1[0];
+    for (int x = -128; x <= 127; ++x) {
+      const int32_t vx = (side == 0 ? p.input1_offset : p.input2_offset) + x;
+      const int32_t prod = side == 0 ? vx * vs : vs * vx;
+      int32_t v = p.output_offset +
+                  tflite::MultiplyByQuantizedMultiplier(prod, p.output_multiplier, p.output_shift);
+      v = v < p.quantized_activation_min ? p.quantized_activation_min : v;
+      v = v > p.quantized_activation_max ? p.quantized_activation_max : v;
+      lut[x + 128] = (int8_t)v;
+    }
+    return scalar_lut_apply(s1, d1, s2, d2, so, out, lut);
+  }
+  OutStage o;
+  if (!out_init(&o, p.output_multiplier, p.output_shift, p.output_offset,
+                p.quantized_activation_min, p.quantized_activation_max, false))
+    return false;
+  if (o.q.left) {
+    MulBody<true> body = {p.input1_offset, p.input2_offset, o};
+    return walk(s1, d1, s2, d2, so, out, body);
+  }
+  MulBody<false> body = {p.input1_offset, p.input2_offset, o};
+  return walk(s1, d1, s2, d2, so, out, body);
+}
+
+// ---------------------------------------------------------------------------
+// SOFTMAX int8 -> int8
+// ---------------------------------------------------------------------------
+namespace {
+
+const int kScaledDiffIntegerBits = 5;
+const int kAccumulationIntegerBits = 12;
+typedef gemmlowp::FixedPoint<int32_t, kScaledDiffIntegerBits> FixedPointScaledDiff;
+typedef gemmlowp::FixedPoint<int32_t, kAccumulationIntegerBits> FixedPointAccum;
+typedef gemmlowp::FixedPoint<int32_t, 0> FixedPoint0;
+
+// Indexed by d = max_in_row - x (0..255). exp0 < 0 marks d below diff_min.
+struct SoftmaxTable {
+  bool built;
+  int32_t mult;
+  int left_shift, diff_min;
+  int32_t exp0[256];  // exp_on_negative_values(...).raw()
+  int32_t acc[256];   // Rescale<12>(exp).raw(), 0 when skipped
+};
+SoftmaxTable g_sm;
+
+const SoftmaxTable& softmax_table(int32_t mult, int left_shift, int diff_min) {
+  if (g_sm.built && g_sm.mult == mult && g_sm.left_shift == left_shift &&
+      g_sm.diff_min == diff_min)
+    return g_sm;
+  for (int d = 0; d < 256; ++d) {
+    const int32_t input_diff = -d;
+    if (input_diff >= diff_min) {
+      const int32_t input_diff_rescaled =
+          tflite::MultiplyByQuantizedMultiplierGreaterThanOne(input_diff, mult, left_shift);
+      const FixedPointScaledDiff scaled_diff_f8 =
+          FixedPointScaledDiff::FromRaw(input_diff_rescaled);
+      const FixedPoint0 e = gemmlowp::exp_on_negative_values(scaled_diff_f8);
+      g_sm.exp0[d] = e.raw();
+      g_sm.acc[d] = gemmlowp::Rescale<kAccumulationIntegerBits>(e).raw();
+    } else {
+      g_sm.exp0[d] = -1;
+      g_sm.acc[d] = 0;
+    }
+  }
+  g_sm.mult = mult;
+  g_sm.left_shift = left_shift;
+  g_sm.diff_min = diff_min;
+  g_sm.built = true;
+  return g_sm;
+}
+
+}  // namespace
+
+bool fast_softmax_int8(const tflite::SoftmaxParams& params, const RuntimeShape& input_shape,
+                       const int8_t* input_data, const RuntimeShape& output_shape,
+                       int8_t* output_data) {
+  if (!kFastOpsEnabled) return false;
+  const int trailing_dim = input_shape.DimensionsCount() - 1;
+  if (trailing_dim < 0) return false;
+  const int outer_size =
+      tflite::MatchingFlatSizeSkipDim(input_shape, trailing_dim, output_shape);
+  const int depth = tflite::MatchingDim(input_shape, trailing_dim, output_shape, trailing_dim);
+  // exp_on_negative_values(0) is 1.0 > 0, so exp0 >= 0 marks the used entries.
+  const SoftmaxTable& t =
+      softmax_table(params.input_multiplier, params.input_left_shift, params.diff_min);
+
+  for (int i = 0; i < outer_size; ++i) {
+    const int8_t* in = input_data + (size_t)i * depth;
+    int8_t* out = output_data + (size_t)i * depth;
+    int32_t max_in_row = -128;
+    for (int c = 0; c < depth; ++c) max_in_row = in[c] > max_in_row ? in[c] : max_in_row;
+
+    int32_t sum = 0;  // FixedPointAccum raw: gemmlowp's + is a plain add
+    for (int c = 0; c < depth; ++c) sum += t.acc[max_in_row - in[c]];
+
+    int num_bits_over_unit;
+    const int32_t shifted_scale =
+        tflite::GetReciprocal(sum, kAccumulationIntegerBits, &num_bits_over_unit);
+    const int e = num_bits_over_unit + 31 - 8;
+    if (e >= 0 && e <= 31) {
+      const int32_t mask = (int32_t)((1ll << e) - 1), half = mask >> 1;
+      for (int c = 0; c < depth; ++c) {
+        const int32_t ex = t.exp0[max_in_row - in[c]];
+        if (ex < 0) {
+          out[c] = -128;
+          continue;
+        }
+        const int32_t unsat = fast_rdbpot(fast_srdhm(shifted_scale, ex), e, mask, half);
+        int32_t v = unsat - 128;
+        v = v > 127 ? 127 : v;
+        v = v < -128 ? -128 : v;
+        out[c] = (int8_t)v;
+      }
+    } else {
+      for (int c = 0; c < depth; ++c) {
+        const int32_t ex = t.exp0[max_in_row - in[c]];
+        if (ex < 0) {
+          out[c] = -128;
+          continue;
+        }
+        const int32_t unsat = gemmlowp::RoundingDivideByPOT(
+            (FixedPoint0::FromRaw(shifted_scale) * FixedPoint0::FromRaw(ex)).raw(), e);
+        int32_t v = unsat - 128;
+        v = v > 127 ? 127 : v;
+        v = v < -128 ? -128 : v;
+        out[c] = (int8_t)v;
+      }
+    }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// MEAN over the last axis, int8
+// ---------------------------------------------------------------------------
+bool fast_mean_int8(const int8_t* input_data, int32_t input_zero_point, float input_scale,
+                    const int* input_dims, int input_num_dims, int8_t* output_data,
+                    int32_t output_zero_point, float output_scale, const int* output_dims,
+                    int output_num_dims, const int* axis, int num_axis) {
+  if (!kFastOpsEnabled) return false;
+  if (num_axis != 1 || input_num_dims < 1) return false;
+  const int a = axis[0] < 0 ? axis[0] + input_num_dims : axis[0];
+  if (a != input_num_dims - 1) return false;
+  const int depth = input_dims[input_num_dims - 1];
+  if (depth <= 0) return false;
+  size_t rows = 1;
+  for (int i = 0; i < input_num_dims - 1; ++i) {
+    if (input_dims[i] <= 0) return false;
+    rows *= (size_t)input_dims[i];
+  }
+  size_t num_outputs = 1;
+  for (int i = 0; i < output_num_dims; ++i) num_outputs *= (size_t)output_dims[i];
+  if (num_outputs != rows) return false;
+
+  // Verbatim from reference_ops::QuantizedMeanOrSum (compute_sum == false).
+  const size_t num_elements_in_axis = (size_t)depth;
+  const float scale = input_scale / output_scale;
+  const float bias = -input_zero_point * scale;
+  for (size_t idx = 0; idx < num_outputs; ++idx) {
+    const int8_t* in = input_data + idx * num_elements_in_axis;
+    int32_t sum = 0;
+    for (int k = 0; k < depth; ++k) sum += in[k];
+    float float_mean = static_cast<float>(sum) / static_cast<float>(num_elements_in_axis);
+    float result = tflite::TfLiteMin(
+        tflite::TfLiteRound(float_mean * scale + bias) + output_zero_point,
+        static_cast<float>(std::numeric_limits<int8_t>::max()));
+    result = tflite::TfLiteMax(result, static_cast<float>(std::numeric_limits<int8_t>::min()));
+    output_data[idx] = static_cast<int8_t>(result);
+  }
+  return true;
+}

@@ -1,11 +1,11 @@
 // =============================================================================
-// npu_emu_v2.cc  —  bit-exact C model of NPU interface v2 (DRAFT)
+// npu_emu.cc  —  bit-exact C model of NPU interface v2
 // =============================================================================
-// Same role as the NPU_SW_EMU block at the end of project/npu_api.cc in v1:
-// the SW can run the whole flow without hardware, and every RUN is checked
-// against the HW limits. The RTL testbench uses the same rules as golden.
+// Built only with -DNPU_SW_EMU (empty otherwise): the SW runs the whole flow
+// without hardware, and every RUN is checked against the HW limits. The RTL
+// testbench uses the same rules as golden.
 //
-// Semantics (NPU_README_v2.md section 5):
+// Semantics (NPU_README.md section 5):
 //   K4 = round_up(K, 4)
 //   for n < N, m < M:
 //     C[n*ldc + m] = sum_{k<K} (A[m*K4 + k] + a_off) * (B[n*K4 + k] + b_off)
@@ -15,13 +15,14 @@
 // counts of the RTL: one 32-bit AXI beat per cycle for A, B and C, and one
 // step of the P-lane dot product per cycle. The RTL adds AXI latency and a
 // few cycles per vector on top. Real numbers come from the board.
-// NPU_EMU_P (npu_cmd_v2.h) = number of lanes P of the hardware being modeled.
+// NPU_EMU_P (npu_cmd.h) = number of lanes P of the hardware being modeled.
 //
-// MUT_* macros inject deliberate bugs; run_host_test_v2.sh builds each one to
+// MUT_* macros inject deliberate bugs; project_tests/run_host_test.sh builds each one to
 // make sure the host test catches it. Never define them in a real build.
 // =============================================================================
-#include "npu_cmd_v2.h"
+#include "npu_cmd.h"
 
+#ifdef NPU_SW_EMU
 #include <stdint.h>
 #include <stdio.h>
 
@@ -124,3 +125,4 @@ uint32_t npu_emu_run(void) {
   }
   return NPU_STATUS_OK;
 }
+#endif  // NPU_SW_EMU
