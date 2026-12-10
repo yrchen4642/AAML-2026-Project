@@ -196,7 +196,7 @@ RUN 的 4 個 phase，和 C model 的理想值比：
 - 4 個 phase 加起來和 `run` 只差 1–5k cycles（每次 RUN 約 10–13 cycles），counter 量到的就是 RUN 的全部時間。
 - COMPUTE 只比理想值多 0.4%（FC）和 3.2%（BMM），多出來的主要在搬資料。用 burst 數換算，每個 read burst 約多 52–62 cycles，每個 token 的 C 寫回約多 41 cycles，目前推測就是 DDR 的 read latency 和等 BRESP 的時間。RUN 一共比理想值多 9.3M cycles（7.3%）。
 - **CPU requantize 是 NPU RUN 的 1.84 倍：** FC 每個 output 約 42.9 cycles（4,608,514 個），BMM 約 36.2 cycles（1,512,000 個）。
-- `clean_lines` 的 938,762 條裡，約 795k 條是 50 個 FC filter。五筆 sample 的 cycles 幾乎一樣，表示 filter 每筆都重新 clean 了，`clean_operand` 只 clean 一次的設計沒有生效。原因是 `g_clean_once_n` 被編進 `.sbss`，位址在 `__bss_end` 後面，crt0 開機時不會清零（`linker.ld` 的 `.bss` 只收 `.bss`、`.bss.*`、`COMMON`）。開機時它是 DDR 裡剩下的值，還沒修。
+- `clean_lines` 的 938,762 條裡，約 795k 條是 50 個 FC filter。五筆 sample 的 cycles 幾乎一樣，表示 filter 每筆都重新 clean 了，`clean_operand` 只 clean 一次的設計沒有生效。原因是 `g_clean_once_n` 被編進 `.sbss`，位址在 `__bss_end` 後面，crt0 開機時不會清零（`linker.ld` 的 `.bss` 只收 `.bss`、`.bss.*`、`COMMON`）。開機時它是 DDR 裡剩下的值。2026-12-10 修正：把 count 和 64 個 slot 放進同一個 struct（516 bytes），compiler 改放 `.bss`，開機會清零；重編之後 `g_clean_once` 在 `0x62cb3d10`，`__bss_end` 後面已經沒有 `npu_api.cc` 的變數。修正後還沒上板確認。
 
 其他 op（sample 0 的 per-op profile，照 model 裡的位置分）：
 

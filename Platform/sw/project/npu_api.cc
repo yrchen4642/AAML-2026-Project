@@ -122,21 +122,25 @@ static inline uint32_t cache_inval(const void* p, uint32_t bytes) {
 #if defined(__riscv) && !defined(NPU_HW_COHERENCE)
 extern "C" const char _srodata[], _erodata[];
 #define NPU_CLEAN_ONCE_SLOTS 64   // BERT-Medium has 50 FC filters
-static struct { uintptr_t p; uint32_t bytes; } g_clean_once[NPU_CLEAN_ONCE_SLOTS];
-static int g_clean_once_n;
+// The count lives in the same struct as the slots: an int on its own goes to
+// .sbss, which crt0 does not zero (linker.ld clears .bss/.bss.*/COMMON only).
+static struct {
+  int n;
+  struct { uintptr_t p; uint32_t bytes; } slot[NPU_CLEAN_ONCE_SLOTS];
+} g_clean_once;
 
 static uint32_t clean_operand(const void* p, uint32_t bytes) {
   const uintptr_t a = (uintptr_t)p;
   const bool rodata = a >= (uintptr_t)_srodata && a + bytes <= (uintptr_t)_erodata;
   if (rodata) {
-    for (int i = 0; i < g_clean_once_n; ++i)
-      if (g_clean_once[i].p == a && g_clean_once[i].bytes >= bytes) return 0;
+    for (int i = 0; i < g_clean_once.n; ++i)
+      if (g_clean_once.slot[i].p == a && g_clean_once.slot[i].bytes >= bytes) return 0;
   }
   const uint32_t lines = cache_clean(p, bytes);
-  if (rodata && g_clean_once_n < NPU_CLEAN_ONCE_SLOTS) {
-    g_clean_once[g_clean_once_n].p = a;
-    g_clean_once[g_clean_once_n].bytes = bytes;
-    ++g_clean_once_n;
+  if (rodata && g_clean_once.n < NPU_CLEAN_ONCE_SLOTS) {
+    g_clean_once.slot[g_clean_once.n].p = a;
+    g_clean_once.slot[g_clean_once.n].bytes = bytes;
+    ++g_clean_once.n;
   }
   return lines;
 }
