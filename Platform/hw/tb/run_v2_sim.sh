@@ -1,16 +1,16 @@
 #!/bin/bash
 # v2 NPU 的 simulation，在 Platform/hw 執行：bash tb/run_v2_sim.sh
-#   1. 用 software 的 C model（sw/npu_v2_draft/npu_emu_v2.cc）產生 NPU_tb 的測資
+#   1. 用 software 的 C model（sw/project/npu_emu.cc）產生 NPU_tb 的測資
 #   2. dot_array_tb（P = 32、64、4）、axi_read_engine_tb、axi_write_engine_tb
 #   3. NPU_tb（v2 interface，含 C model 測資）
 # 產生的檔案放在 $OUT（預設 /tmp/npu_v2_sim），不會留在 repo 裡。
 set -e
 OUT=${OUT:-/tmp/npu_v2_sim}
-SW=../sw/npu_v2_draft
+SW=../sw/project
 V2="srcs/NPU.v srcs/gemm_engine.v srcs/dot_array.v srcs/tile_buffer.v srcs/axi_read_engine.v srcs/axi_write_engine.v"
 mkdir -p "$OUT"
 
-g++ -std=c++11 -O2 -Wall -Wextra -DNPU_SW_EMU -I$SW tb/gen_v2_vectors.cc $SW/npu_emu_v2.cc -o "$OUT/gen_v2_vectors"
+g++ -std=c++11 -O2 -Wall -Wextra -DNPU_SW_EMU -I$SW tb/gen_v2_vectors.cc $SW/npu_emu.cc -o "$OUT/gen_v2_vectors"
 "$OUT/gen_v2_vectors" "$OUT/npu_v2_vectors.txt" | grep -v "^\[NPU EMU\]"
 
 check() {

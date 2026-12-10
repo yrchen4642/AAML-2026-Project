@@ -1,6 +1,6 @@
 `timescale 1ns / 1ps
 
-// NPU top-level：software interface v2（見 Platform/sw/npu_v2_draft/NPU_README_v2.md、npu_cmd_v2.h）。
+// NPU top-level：software interface v2（見 Platform/sw/project/NPU_README.md、npu_cmd.h）。
 //
 //   funct3 = 0  SET_A    rs1 = A tile 第 0 列的 byte address               rd = 0
 //   funct3 = 1  SET_B    rs1 = B 第 0 列的 byte address                    rd = 0
@@ -16,7 +16,7 @@
 // 4 個 32-bit phase cycle counter：0 LOAD_A、1 LOAD_B、2 COMPUTE、3 WRITE_C。
 // gemm_engine 在哪個 phase 就加哪一個，跨 RUN 一直累加，只有 rst_n 會清 0，software 取前後的差。
 //
-// RUN 先用完整 32 bits 檢查參數，規則和 npu_emu_v2.cc 的 params_ok 一樣：
+// RUN 先用完整 32 bits 檢查參數，規則和 npu_emu.cc 的 params_ok 一樣：
 //   1 ≤ M ≤ 256、1 ≤ K ≤ 2048、M·K4 ≤ 65536、1 ≤ N ≤ 4096、M ≤ ldc ≤ 4096、
 //   -128 ≤ a_off、b_off ≤ 128、A/B/C 都 word aligned。
 // 不符合就回 status 2，不發任何 AXI request，C 不會被改到。

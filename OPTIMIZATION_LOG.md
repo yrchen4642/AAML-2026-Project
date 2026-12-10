@@ -28,12 +28,12 @@ Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
 **改了什麼：**
 
-- 一次 RUN 做一塊 A（M ≤ 256 列、K ≤ 2048）對 N 個 token。A 讀進 NPU 之後給 N 個 token 重複用，每筆 inference 的 RUN 從 941,081 次降到 517 次（照 `NPU_README_v2.md` 第 7 節的 tiling 算）。
+- 一次 RUN 做一塊 A（M ≤ 256 列、K ≤ 2048）對 N 個 token。A 讀進 NPU 之後給 N 個 token 重複用，每筆 inference 的 RUN 從 941,081 次降到 517 次（照 `Platform/sw/project/NPU_README.md` 第 7 節的 tiling 算）。
 - K 一次做完，software 不用切段再加總。
 - A、B 直接用 TFLM 原本的 row-major，不用打包。
 - Zero-point offset 在 hardware 乘之前加上去。
 - 一個 cycle 還是 4 個 MAC（P = 4），和 v1 一樣。加 lane 的效果留到 Opt 2 再算。
-- 加上 4 個 phase cycle counter（`READ_CNT`），之後每一項都用它看時間花在哪個 phase。規格見 `Platform/sw/npu_v2_draft/NPU_README_v2.md` 第 2.1 節。
+- 加上 4 個 phase cycle counter（`READ_CNT`），之後每一項都用它看時間花在哪個 phase。規格見 `Platform/sw/project/NPU_README.md` 第 2.1 節。
 
 **沒辦法再拆的部分：** 前四點都綁在新的 interface 上，hardware 沒辦法一項一項關掉。Software 改成 v2 之後，可以用兩個 ablation 拆開：每次 RUN 只給 N = 1，看 A 重複用的效果；offset 傳 0、改回 software 摺疊，看 offset 放 hardware 的效果。
 
@@ -70,7 +70,7 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - Simulation 比理想值多 0.1–1.1%。
 - COMPUTE 佔 92–98%。一個 cycle 只做 4 個 MAC，計算比搬資料慢很多，Opt 2 就是要處理這個。
 
-**C model 估的每筆 inference：** FC 809,752,194 + BMM 34,539,072，約 0.84G cycles（在 `Platform/sw` 執行 `NPU_EMU_P=4 bash npu_v2_draft/run_host_test_v2.sh`）。這只有 NPU 執行 RUN 的時間，不含 software 的 `cbo`、padded 複製和 requantize。對照 v1 上板的 FC + BMM 是 2.96G（含 software）。
+**C model 估的每筆 inference：** FC 809,752,194 + BMM 34,539,072，約 0.84G cycles（在 `Platform/sw` 執行 `NPU_EMU_P=4 bash project_tests/run_host_test.sh`）。這只有 NPU 執行 RUN 的時間，不含 software 的 `cbo`、padded 複製和 requantize。對照 v1 上板的 FC + BMM 是 2.96G（含 software）。
 
 **Synthesis（2026-12-08）：** 用 `Platform/hw/tb/synth_standalone.tcl` 只合成 `NPU`，clock 15.385 ns（65 MHz），part xc7a100tcsg324-1。WNS = +4.776 ns，報表在 `Platform/build/unit_synth/npu_v2_opt1/`。
 
@@ -121,7 +121,7 @@ BERT 的 tile，N = 125，memory model 和 Opt 1 一樣：
 - LOAD_A、LOAD_B、WRITE_C 和 Opt 1 完全一樣，少掉的 cycles 全部來自 COMPUTE。
 - P = 32 之後搬資料的比例變大：BMM QKᵀ 的 WRITE_C 佔 31%（16,575 / 53,872），FFN down 的 LOAD_B 佔 19%（65,625 / 344,211）。之後要不要做 B 的 double buffer、C 寫回和計算重疊，等上板看 counter 再決定。
 
-**C model 估的每筆 inference：** FC 121,566,626 + BMM 6,203,072，約 0.13G cycles（在 `Platform/sw` 執行 `bash npu_v2_draft/run_host_test_v2.sh`，預設 P = 32）。Opt 1 是 0.84G。
+**C model 估的每筆 inference：** FC 121,566,626 + BMM 6,203,072，約 0.13G cycles（在 `Platform/sw` 執行 `bash project_tests/run_host_test.sh`，預設 P = 32）。Opt 1 是 0.84G。
 
 **Synthesis（2026-12-08）：** 和 Opt 1 同一個 script，報表在 `Platform/build/unit_synth/npu_v2_opt2/`。WNS = +4.525 ns。
 
@@ -172,6 +172,6 @@ BERT 的 tile，N = 125，memory model 和 Opt 1 一樣：
 ```bash
 cd Platform/hw && bash tb/run_v2_sim.sh                              # 所有 v2 testbench 和 lint
 cd Platform/hw && bash tb/run_ras_eq.sh                              # CPU 的 RAS 修改，和改之前的等價檢查
-cd Platform/sw && bash npu_v2_draft/run_host_test_v2.sh             # C model 測試和理想 cycle 估計（P = 32）
-cd Platform/sw && NPU_EMU_P=4 bash npu_v2_draft/run_host_test_v2.sh  # 同上，P = 4（Opt 1）
+cd Platform/sw && bash project_tests/run_host_test.sh                # C model、driver、fast ops 測試和理想 cycle 估計（P = 32）
+cd Platform/sw && NPU_EMU_P=4 bash project_tests/run_host_test.sh    # 同上，P = 4（Opt 1）
 ```

@@ -1,8 +1,8 @@
 `timescale 1ns / 1ps
 
 // NPU top-level（software interface v2）：模擬 CPU 送 SET_A/B/C/MK/NL/OFS、RUN，
-// 用可讀可寫的 AXI4 memory model 跑完整的 GEMM，結果對照 tb 裡照 NPU_README_v2 寫的 reference。
-// 另外讀 gen_v2_vectors.cc 用 software 的 C model（npu_emu_v2.cc）產生的測資，確認 RTL 和 C model 一樣。
+// 用可讀可寫的 AXI4 memory model 跑完整的 GEMM，結果對照 tb 裡照 NPU_README 寫的 reference。
+// 另外讀 gen_v2_vectors.cc 用 software 的 C model（sw/project/npu_emu.cc）產生的測資，確認 RTL 和 C model 一樣。
 // 同時檢查：
 //   - CPU handshake：每個 NPU_start 剛好一次 NPU_done
 //   - AXI protocol：VALID 之後訊號不變、不跨 4 KiB、WLAST 位置、RUN 以外沒有 request

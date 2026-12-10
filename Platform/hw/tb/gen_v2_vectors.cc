@@ -1,4 +1,4 @@
-// gen_v2_vectors.cc：用 software 的 C model（sw/npu_v2_draft/npu_emu_v2.cc）產生 NPU_tb.v 比對用的測資。
+// gen_v2_vectors.cc：用 software 的 C model（sw/project/npu_emu.cc）產生 NPU_tb.v 比對用的測資。
 // 每個 case 的 A、B 由 xorshift32(seed) 依序產生（先 A 再 B，一個 byte 用一次 xorshift，padding bytes 也是亂數），
 // NPU_tb.v 用同一個 xorshift32 在 memory model 裡重建資料，所以檔案只需要放 status 和 C。
 //
@@ -8,13 +8,13 @@
 // a_lo、b_lo、c_lo 是 address 的低 2 bits，用來測 alignment。
 //
 // 用法（在 Platform/hw 執行，tb/run_v2_sim.sh 會做）：
-//   g++ -DNPU_SW_EMU -I../sw/npu_v2_draft tb/gen_v2_vectors.cc ../sw/npu_v2_draft/npu_emu_v2.cc -o gen
+//   g++ -DNPU_SW_EMU -I../sw/project tb/gen_v2_vectors.cc ../sw/project/npu_emu.cc -o gen
 //   ./gen vectors.txt
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
-#include "npu_cmd_v2.h"
+#include "npu_cmd.h"
 
 static uint32_t xs;
 static uint32_t xs_next() {

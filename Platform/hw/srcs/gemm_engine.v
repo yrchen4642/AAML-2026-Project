@@ -3,7 +3,7 @@
 // v2 GEMM：一筆 command = 一次 RUN，對 n = 0..N-1、m = 0..M-1：
 //   C[n·ldc + m] = Σ_{k<K} (A[m][k] + a_off)(B[n][k] + b_off)
 // A、B 都是 row-major，每列 K4 = roundup(K, 4) bytes；C 是 INT32，第 n 個 token 寫到 C + n·ldc·4。
-// 格式照 software 的 NPU_README_v2.md。
+// 格式照 software 的 NPU_README.md。
 //
 // 共用一個 AXI master，循序進行：
 //   LOAD_A ：axi_read_engine 一次讀 M·K4 bytes → A buffer
