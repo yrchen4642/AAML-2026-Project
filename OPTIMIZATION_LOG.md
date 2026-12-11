@@ -10,11 +10,11 @@
 | Baseline（v1） | interface v1：一次 RUN 一個 token 的 GEMV tile，一個 cycle 4 個 MAC | 6.37G | 2.96G | 3.42G | 上板 5/5 PASS |
 | 參考：Lab 2 mode 1 | Lab 2 的 NPU，`LOAD_A` + `MAC` | 5.71G | 2.29G | 3.42G | 上板 5/5 PASS |
 | Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.163 ns |
-| Opt 2 + `sw-v2` | P = 32：一個 cycle 32 個 MAC；software 換成 v2 driver 和 `fast_ops.cc` | 1.05G | 0.434G | 0.618G | 上板 5/5 PASS（`integration-v2`），完整 SoC post-route WNS +0.173 ns |
+| Opt 2 + `sw-v2` | P = 32：一個 cycle 32 個 MAC；software 換成 v2 driver 和 `fast_ops.cc` | 1.05G | 0.426G | 0.619G | 上板 5/5 PASS（`integration-v2`），完整 SoC post-route WNS +0.173 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
-Opt 2 那一列是 `integration-v2` 上板量的（Opt 2 的 hardware 加上張睿承的 `sw-v2`）。其他 op 從 3.42G 降到 0.62G 是 `sw-v2` 的 `fast_ops.cc`，不是 hardware；FC + BMM 也包含 CPU 做的 requantize。Opt 1 沒有和 `sw-v2` 一起上板。
+Opt 2 那一列是 `integration-v2` 修正 `g_clean_once` 之後（`d0d8773`）上板量的（Opt 2 的 hardware 加上張睿承的 `sw-v2`）：total 是選單 `t` 五筆的平均，FC + BMM 和其他 op 是 `t` 之後再跑一次 sample 0 的 per-op profile。其他 op 從 3.42G 降到 0.62G 是 `sw-v2` 的 `fast_ops.cc`，不是 hardware；FC + BMM 也包含 CPU 做的 requantize。Opt 1 沒有和 `sw-v2` 一起上板。
 
 ---
 
@@ -196,7 +196,7 @@ RUN 的 4 個 phase，和 C model 的理想值比：
 - 4 個 phase 加起來和 `run` 只差 1–5k cycles（每次 RUN 約 10–13 cycles），counter 量到的就是 RUN 的全部時間。
 - COMPUTE 只比理想值多 0.4%（FC）和 3.2%（BMM），多出來的主要在搬資料。用 burst 數換算，每個 read burst 約多 52–62 cycles，每個 token 的 C 寫回約多 41 cycles，目前推測就是 DDR 的 read latency 和等 BRESP 的時間。RUN 一共比理想值多 9.3M cycles（7.3%）。
 - **CPU requantize 是 NPU RUN 的 1.84 倍：** FC 每個 output 約 42.9 cycles（4,608,514 個），BMM 約 36.2 cycles（1,512,000 個）。
-- `clean_lines` 的 938,762 條裡，約 795k 條是 50 個 FC filter。五筆 sample 的 cycles 幾乎一樣，表示 filter 每筆都重新 clean 了，`clean_operand` 只 clean 一次的設計沒有生效。原因是 `g_clean_once_n` 被編進 `.sbss`，位址在 `__bss_end` 後面，crt0 開機時不會清零（`linker.ld` 的 `.bss` 只收 `.bss`、`.bss.*`、`COMMON`）。開機時它是 DDR 裡剩下的值。2026-12-10 修正：把 count 和 64 個 slot 放進同一個 struct（516 bytes），compiler 改放 `.bss`，開機會清零；重編之後 `g_clean_once` 在 `0x62cb3d10`，`__bss_end` 後面已經沒有 `npu_api.cc` 的變數。修正後還沒上板確認。
+- `clean_lines` 的 938,762 條裡，約 795k 條是 50 個 FC filter。五筆 sample 的 cycles 幾乎一樣，表示 filter 每筆都重新 clean 了，`clean_operand` 只 clean 一次的設計沒有生效。原因是 `g_clean_once_n` 被編進 `.sbss`，位址在 `__bss_end` 後面，crt0 開機時不會清零（`linker.ld` 的 `.bss` 只收 `.bss`、`.bss.*`、`COMMON`）。開機時它是 DDR 裡剩下的值。2026-12-10 修正：把 count 和 64 個 slot 放進同一個 struct（516 bytes），compiler 改放 `.bss`，開機會清零；重編之後 `g_clean_once` 在 `0x62cb3d10`，`__bss_end` 後面已經沒有 `npu_api.cc` 的變數。修正後的上板結果在下面「修正 `g_clean_once` 之後」。
 
 其他 op（sample 0 的 per-op profile，照 model 裡的位置分）：
 
@@ -211,6 +211,29 @@ RUN 的 4 個 phase，和 C model 的理想值比：
 | 合計 | 617,647,873 | 58.7% |
 
 和 v1 比，LayerNorm 從 1.58G 降到 0.35G，Softmax 從 0.95G 降到 0.066G（`fast_ops.cc`）。現在最大的兩塊是 LayerNorm（32.8%）和 CPU requantize（24.0%），NPU RUN 只佔 13.0%。
+
+**修正 `g_clean_once` 之後上板（2026-12-11，`integration-v2` 的 `d0d8773`，hardware 沒變，只重跑 `make run`）：**
+
+- 選單 `l` → `a`：CPU load/store 16 筆、NPU self-test（4 組 RUN、PARAM_ERR、READ_CNT）全部 PASS。
+- 選單 `t`：五筆全部 PASS。sample 0 是 1,053,280,296 cycles，sample 1–4 是 1,045,112,981–1,045,513,944。五筆合計 5,234,244,455 cycles（80,526 ms），比修正前少 24,409,716（0.46%）。
+- 五筆平均 1,046,848,891 cycles，比 v1（6.37G）快 6.08 倍，比 Lab 2 mode 1（5.71G）快 5.45 倍。
+- Sample 1–4 每筆比修正前少約 6.47M cycles（0.62%）。Sample 0 是開機後第一筆，filter 還是要 clean 一次，比 sample 1–4 多約 8.0M。
+
+選單 `l` → `p` 的 sample 0（在 `t` 之後跑，filter 已經 clean 過）：
+
+| | 修正前（`95ad0f0`） | 修正後（`d0d8773`） | 差 |
+|---|---|---|---|
+| Invoke | 1,051,827,590 | 1,045,347,613 | −6,479,977 |
+| FC 的 `clean_lines` | 938,762 | 144,056 | −794,706 |
+| FC 的 driver 其他（`cycles − run − requant`） | 15,624,479 | 7,700,192 | −7,924,287 |
+| NPU RUN（FC + BMM） | 137,066,681 | 137,120,201 | +53,520 |
+| CPU requantize（FC + BMM） | 252,465,066 | 252,825,353 | +360,287 |
+| FC + BMM（per-op profile） | 433,950,636 | 426,487,601 | −7,463,035 |
+| 其他 op | 617,647,873 | 618,634,408 | +986,535 |
+
+- 少掉的 794,706 條就是 50 個 FC filter：filter 共 25,428,992 bytes，是 794,656 條，多的 50 條目前推測是每個 filter 的起點沒有對齊 32 bytes，各多碰到 1 條。剩下的 144,056 條是 FC 的 A（M = 125 算出來是 144,032 條）。
+- FC 的 driver 其他少了 7.92M cycles，平均每條 `cbo.clean` 約 10 cycles。
+- 除了 filter 的 clean，其他部分多了約 1.44M（0.14%）：COMPUTE 一個 cycle 都沒變；requantize 多 0.14%，NPU 搬資料的 3 個 phase 各多 0.1–0.5%，其他 op 合計多 0.16%。Sample 0 在兩版都要 clean filter，也一樣多了 0.14%，所以這不是修正造成的。`fast_ops.cc` 在 link 順序裡排在 `npu_api.cc` 前面，code 位址不會動，`g_model` 兩版都在 `0x60053920`；NPU 搬資料的時間也變了，這和 CPU 的 code 無關，目前推測是兩次上板之間 DDR 的時間不同，尚待確認。之後比較兩個版本時，0.2% 以內的差異先不要當成改進或退步。
 
 ---
 
