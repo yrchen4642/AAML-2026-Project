@@ -10,13 +10,15 @@
 // A and B are plain row-major int8 with row stride K4 = round_up(K, 4) bytes.
 // READ_CNT reads 4 free-running phase cycle counters (LOAD_A, LOAD_B,
 // COMPUTE, WRITE_C) for profiling.
+// Opt 3 (funct7 = 1): RUN_Q8 also adds bias, requantizes like TFLM's
+// MultiplyByQuantizedMultiplier and writes int8 C (NPU_README.md section 12).
 // =============================================================================
 #ifndef NPU_CMD_H
 #define NPU_CMD_H
 
 #include <stdint.h>
 
-#define NPU_IF_VERSION 2
+#define NPU_IF_VERSION 3   // 2 + the funct7 = 1 commands of Opt 3
 
 // ---- Commands: cfu_raw_op(funct3, funct7 = 0, rs1, rs2) -> rd ---------------
 #define NPU_F3_SET_A   0   // rs1 = byte address of A tile row 0         rd = 0
@@ -27,6 +29,16 @@
 #define NPU_F3_SET_NL  5   // rs1 = N (vectors), rs2 = ldc (C row stride, words)
 #define NPU_F3_SET_OFS 6   // rs1 = a_off, rs2 = b_off (signed 32-bit)   rd = 0
 #define NPU_F3_READ_CNT 7  // rs1 = counter index (below)                rd = counter
+
+// ---- Opt 3 commands: cfu_raw_op(funct3, funct7 = 1, rs1, rs2) ----------------
+// The NPU decodes only bit 0 of funct7. With funct7 = 1, funct3 0/1/2/4 below
+// replace SET_A/B/C/RUN; funct3 3/5/6/7 are the same as with funct7 = 0, so
+// SET_A/B/C/MK/NL/OFS are shared between RUN and RUN_Q8.
+#define NPU_F7_Q8        1
+#define NPU_F3_SET_BIAS  0  // rs1 = byte address of bias[0] (int32), 0 = no bias
+#define NPU_F3_SET_QM    1  // rs1 = output_multiplier, rs2 = output_shift
+#define NPU_F3_SET_QO    2  // rs1 = output_offset, rs2 = act_min[15:0] | act_max[31:16]
+#define NPU_F3_RUN_Q8    4  // int8 C, ldc in bytes; BLOCKING        rd = status
 
 // ---- Phase cycle counters (rs1 of NPU_F3_READ_CNT) ----------------------------
 // 32-bit, free running, cleared only by the board reset. Each one counts the
@@ -54,6 +66,18 @@
 #define NPU_OFS_MAX       128
 #define NPU_CACHE_LINE    32       // D-cache line in bytes (cbo granularity)
 
+// RUN_Q8 only: ldc is in bytes (M <= ldc <= NPU_MAX_LDC), C may be any byte
+// address, bias must be word aligned (or 0), and
+#define NPU_Q8_SHIFT_MIN  (-31)    // output_shift in [-31, 0]: right shift only
+#define NPU_Q8_SHIFT_MAX  0
+#define NPU_Q8_OUT_MIN    (-128)   // output_offset, act_min, act_max in [-128, 127]
+#define NPU_Q8_OUT_MAX    127      // and act_min <= act_max
+                                   // output_multiplier in [0, 2^31 - 1]
+
+static inline uint32_t npu_qo_rs2(int32_t act_min, int32_t act_max) {
+  return ((uint32_t)(uint16_t)act_max << 16) | (uint16_t)act_min;
+}
+
 static inline int npu_k4(int K) { return (K + 3) & ~3; }
 
 // ---- SW wrappers --------------------------------------------------------------
@@ -79,6 +103,10 @@ void     npu_emu_set_nl(uint32_t N, uint32_t ldc);
 void     npu_emu_set_ofs(int32_t a_off, int32_t b_off);
 uint32_t npu_emu_run(void);
 uint32_t npu_emu_read_cnt(uint32_t idx);
+void     npu_emu_set_bias(const void* p);
+void     npu_emu_set_qm(uint32_t mult, uint32_t shift);   // raw 32-bit rs1, rs2
+void     npu_emu_set_qo(uint32_t ofs, uint32_t act);      // raw 32-bit rs1, rs2
+uint32_t npu_emu_run_q8(void);
 
 static inline void     npu_set_a(const void* p)              { npu_emu_set_a(p); }
 static inline void     npu_set_b(const void* p)              { npu_emu_set_b(p); }
@@ -88,6 +116,14 @@ static inline void     npu_set_nl(int N, int ldc)            { npu_emu_set_nl((u
 static inline void     npu_set_ofs(int32_t ao, int32_t bo)   { npu_emu_set_ofs(ao, bo); }
 static inline uint32_t npu_run(void)                         { return npu_emu_run(); }
 static inline uint32_t npu_read_cnt(uint32_t idx)            { return npu_emu_read_cnt(idx); }
+static inline void     npu_set_bias(const int32_t* p)        { npu_emu_set_bias(p); }
+static inline void     npu_set_qm(int32_t mult, int32_t shift) {
+  npu_emu_set_qm((uint32_t)mult, (uint32_t)shift);
+}
+static inline void npu_set_qo(int32_t ofs, int32_t act_min, int32_t act_max) {
+  npu_emu_set_qo((uint32_t)ofs, npu_qo_rs2(act_min, act_max));
+}
+static inline uint32_t npu_run_q8(void)                      { return npu_emu_run_q8(); }
 
 #else  // real hardware
 
@@ -116,6 +152,18 @@ static inline uint32_t npu_run(void) {
 }
 static inline uint32_t npu_read_cnt(uint32_t idx) {
   return cfu_raw_op(NPU_F3_READ_CNT, 0, idx, 0);
+}
+static inline void npu_set_bias(const int32_t* p) {
+  cfu_raw_op(NPU_F3_SET_BIAS, NPU_F7_Q8, (uint32_t)(uintptr_t)p, 0);
+}
+static inline void npu_set_qm(int32_t mult, int32_t shift) {
+  cfu_raw_op(NPU_F3_SET_QM, NPU_F7_Q8, (uint32_t)mult, (uint32_t)shift);
+}
+static inline void npu_set_qo(int32_t ofs, int32_t act_min, int32_t act_max) {
+  cfu_raw_op(NPU_F3_SET_QO, NPU_F7_Q8, (uint32_t)ofs, npu_qo_rs2(act_min, act_max));
+}
+static inline uint32_t npu_run_q8(void) {
+  return cfu_raw_op(NPU_F3_RUN_Q8, NPU_F7_Q8, 0, 0);
 }
 
 #endif  // NPU_SW_EMU

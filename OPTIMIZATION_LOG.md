@@ -11,6 +11,7 @@
 | 參考：Lab 2 mode 1 | Lab 2 的 NPU，`LOAD_A` + `MAC` | 5.71G | 2.29G | 3.42G | 上板 5/5 PASS |
 | Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.163 ns |
 | Opt 2 + `sw-v2` | P = 32：一個 cycle 32 個 MAC；software 換成 v2 driver 和 `fast_ops.cc` | 1.05G | 0.426G | 0.619G | 上板 5/5 PASS（`integration-v2`），完整 SoC post-route WNS +0.173 ns |
+| Opt 3 | requantize 搬進 NPU：bias、requantize、int8 寫回 | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.142 ns，尚待 driver（`npu_api.cc` 還是用 RUN） |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -237,6 +238,81 @@ RUN 的 4 個 phase，和 C model 的理想值比：
 
 ---
 
+## Opt 3：requantize 搬進 NPU
+
+**改了什麼：** 新增 funct7 = 1 的 4 條指令（`SET_BIAS`、`SET_QM`、`SET_QO`、`RUN_Q8`），規格見 `Platform/sw/project/NPU_README.md` 第 12 節（在 `hw-v2` 上時是 `npu_v2_draft/NPU_README_v2.md` 第 11 節）。`RUN_Q8` 在 NPU 裡把 `acc` 加上 bias、照 TFLM 的 `MultiplyByQuantizedMultiplier` requantize、加 output offset、clamp，直接把 int8 寫進 output tensor。funct7 = 0 的指令完全不變。
+
+**為什麼：** `integration-v2` 上板（2026-12-11，sample 0）CPU requantize 一共 252.8M cycles，佔一筆 inference 的 24.2%，是 NPU RUN（137.1M）的 1.84 倍。
+
+**規格（2026-12-11 定案）：**
+
+- requantize 放在 `dot_array` 和 C buffer 中間，一個 cycle 收一個，和 COMPUTE 重疊。
+- C 可以是任何 byte address，ldc 單位是 byte。第一個和最後一個 W beat 用 `WSTRB` 遮掉不屬於這列的 bytes。
+- 有 bias 時，RUN 一開始先讀 M 個 int32 進 bias buffer（256 × 32 LUTRAM），算在 LOAD_A。
+- 只做右移：shift −31 ~ 0。shift > 0 時 software 改用 RUN 加 CPU requantize，BERT 沒有這種 op。
+- `act_min`、`act_max` 包在 `SET_QO` 的 rs2，各 16 bits。NPU 只看 funct7 的 bit 0。
+
+**RTL（`Platform/hw/srcs/`）：**
+
+| File | 內容 |
+|---|---|
+| `requant_unit.v`（新） | 6 個 cycle 的 pipeline：加 bias、32 × 32 乘法（乘積存兩次給 DSP 用）、加 2³⁰ 取高 32 bits、右移和 rounding bit、加 rounding 和 output offset；clamp 是組合邏輯，在寫進 C buffer 的同一個 edge |
+| `gemm_engine.v` | `BIAS_START`、`BIAS_RUN` 兩個 state；C buffer 拆成 4 個 byte lane；int8 模式的 byte 位置、寫回長度、`WSTRB`；int8 模式等 M 個 requantize 結果寫完才離開 COMPUTE |
+| `NPU.v` | funct7 bit 0 的 decode、5 個新的 register、`RUN_Q8` 的參數檢查；`M_AXI_WSTRB` 改成 `gemm_engine` 給 |
+| `axi_write_engine.v` | 只改註解 |
+
+**C model 和 host test（`hw-v2` 上在 `Platform/sw` 執行 `bash npu_v2_draft/run_host_test_v2.sh`；合進 `integration-v2` 之後是 `bash project_tests/run_host_test.sh`）：** `npu_emu_run_q8()` 和 TFLM 自己的 `MultiplyByQuantizedMultiplier` 比，840 / 840 PASS，ASan/UBSan 沒有錯；故意放進 C model 的 12 種錯誤全部抓到，其中 5 種是 `RUN_Q8` 的。理想 cycle 數（只算 RUN）：FC 121,566,626 → 118,147,617，BMM 6,203,072 → 5,075,072，主要是 WRITE_C 少了 4 倍。CPU requantize 省下的時間不在這裡面。
+
+**Simulation（2026-12-11，在 `Platform/hw` 執行 `bash tb/run_v2_sim.sh`）：**
+
+- `NPU_tb.v`：507 次 RUN、8,594 條 CUSTOM-0（其中 4,042 條 `READ_CNT`），全部 PASS。C model 的 case：RUN 59 個 + 不合法 31 個，RUN_Q8 111 個 + 不合法 25 個，int8 的 C 每個 byte 都一樣。
+- RUN_Q8 另外由 tb 自己照 gemmlowp 的寫法算 reference（64-bit、除法向 0 截斷，和 RTL 的 pipeline 寫法不同），測 C 的 4 種 byte 位置、ldc = M（列和列共用 word）、M = 256 從 byte 3 開始（65 words）、一列跨 4 KiB、每一種 shift、mult = 0 和 2³¹ − 1、`act_min = act_max`、bias 用到 int32 全範圍、bias 讀取和 write response 的 AXI 錯誤、RUN_Q8 和 RUN 交錯、只換資料或只換 `SET_QO` 再 RUN_Q8。AXI slave 照 `WSTRB` 寫 byte，C 前後和列之間的 bytes 不能被動到，RUN 的 `WSTRB` 一定要是 1111。
+- Counter：bias 算在 LOAD_A；RUN_Q8 的 COMPUTE 每個 token 剛好 M·⌈K/32⌉ + 14 cycles（比 RUN 多 requantize 的 6 cycles）。
+- `requant_unit_tb.v`（新）：590,400 筆，包含每一種 shift、INT32 的極端值、`acc + bias` overflow、13,525 筆剛好在 rounding 一半的值，全部一樣；latency 固定 6 cycles、每個 cycle 都能收一筆。故意改錯的 6 種版本全部抓到。
+- `dot_array_tb`（P = 4、32、64）、`axi_read_engine_tb`、`axi_write_engine_tb` 都 PASS，Verilator `--lint-only -Wall` 沒有 warning。
+- Mutation：RUN_Q8 相關的 25 個 mutants（`WSTRB`、byte 位置、寫回長度、bias 的讀取和 index、COMPUTE 提早結束、ldc 單位、funct7 decode、每一項參數檢查）抓到 24 個。沒抓到的是拿掉「bias 要寫滿 M 個 words」：`axi_read_engine` 進 DONE 的同一個 edge 已經存下最後一個 beat，所以結果一樣，是等價 mutant，和 Opt 1 記的 B 那個同一類。
+
+BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
+
+| Tile | RUN（Opt 2） | RUN_Q8 | 少了 | RUN_Q8 理想值 | LOAD_A | COMPUTE | WRITE_C：RUN → RUN_Q8 |
+|---|---|---|---|---|---|---|---|
+| Q/K/V/O、FFN up（有 bias） | 307,586 | 296,472 | 3.6% | 292,512 | 16,707 → 16,843 | 257,000 → 257,750 | 16,875 → 4,875 |
+| FFN down（有 bias） | 344,211 | 342,001 | 0.6% | 337,416 | 16,707 → 16,747 | 257,000 → 257,750 | 4,875 → 1,875 |
+| BMM QKᵀ（一列 125 bytes） | 53,872 | 42,937 | 20.3% | 39,250 | 2,043 → 2,043 | 32,250 → 33,000 | 16,575 → 4,890 |
+| BMM AV | 48,970 | 43,720 | 10.7% | 40,048 | 2,091 → 2,091 | 33,000 → 33,750 | 8,875 → 2,875 |
+
+- NPU 這邊省的主要是 WRITE_C。COMPUTE 每個 tile 多 750 cycles（125 個 token × 6），LOAD_A 多了讀 bias。
+- 真正大的是 CPU 不用再做 requantize（上板 252.8M），這要等 driver 改好上板才量得到。
+
+**完整 SoC 的 post-route（2026-12-11，`make prog`，commit `eac954b`）：timing 過了。**
+
+- WNS = +0.142 ns、WHS = +0.011 ns，沒有 endpoint 不過。`post_route_utilization_npu.rpt` 裡有 `u_requant_unit`，確認是 Opt 3 的 RTL。
+- 最慢的是 reset：`cpu_psr` → CPU register file 的 async clear，+0.142 ns，0 層 logic，7.2 ns 裡 94% 是 routing。不是 reset 的 path 最慢是 CPU 的 `m_EX_MEM` → PC queue 的 CE，+0.330 ns，和 Opt 2 第二慢的是同一類。
+- 報表列出的最慢 10 條 setup path 和最慢 10 條 recovery path 都在 CPU，沒有 NPU 的。所以 NPU 的 setup slack 至少 +0.416 ns，reset 至少 +0.159 ns。Opt 2 時最慢的 reset 到 NPU `c_idx_r` 那條，這次不在前 10 條裡。
+- `requant_unit` 用 277 LUT、151 FF、4 DSP。報表裡 `prod1_r` 是 DSP48E1 裡的 register，32 × 32 乘法用 4 個 DSP 串起來。
+
+| 資源 | Opt 2 | Opt 3 | 多了 |
+|---|---|---|---|
+| NPU LUT | 1,581（LUTRAM 176） | 2,341（LUTRAM 368） | +760 |
+| NPU FF | 1,074 | 1,541 | +467 |
+| NPU BRAM | 32 RAMB36 + 8 RAMB18 | 32 RAMB36 + 8 RAMB18 | 0 |
+| NPU DSP | 39 | 43 | +4 |
+| 整個 SoC | 30,280 LUT（48%）、43 DSP | 31,066 LUT（49%）、47 DSP | +786 LUT、+4 DSP |
+
+- LUTRAM 多了 192 個，目前推測是 bias buffer（256 × 32），因為 C buffer 拆成 4 個 lane 前後的 bit 數一樣。`gemm_engine` 自己的 LUT 從 405 變成 676，`NPU.v` 從 195 變成 290，是 byte lane、`WSTRB`、新的 register 和參數檢查。
+- Slack 比 Opt 2 少 0.031 ns，最慢的還是 reset 和 CPU 的 routing，目前推測是 placement 每次不一樣造成的，不是 NPU 變慢。
+
+**合進 `integration-v2`（2026-12-11）：** `hw-v2` 的 C model 和測試原本在 `sw/npu_v2_draft/`，`sw-v2` 已經把這個資料夾拆到 `project/` 和 `project_tests/`，所以 RUN_Q8 的部分照新的位置搬過去：
+
+- `npu_cmd.h` 加上 funct7 = 1 的指令和 wrapper，`npu_emu.cc` 加上 `npu_emu_run_q8()`，`NPU_README.md` 加上第 12 節（12.6 節是 `npu_api.cc` 要改的地方）。
+- `npu_model_test.cc` 加上 RUN_Q8 對照 TFLM 的測試；FC/BMM 用 RUN_Q8 的範例流程放在新的 `q8_example_test.cc`；`run_host_test.sh` 多跑這個範例和 5 個 RUN_Q8 的 mutant。
+- RTL 和 `hw-v2` 只差註解（README 的路徑）。
+- 結果：`run_host_test.sh` 的 model test 469 / 469、host test 737 / 737、fast ops 4,664 / 4,664、q8 example 371 / 371，ASan/UBSan 沒有錯，12 個 mutant 全部抓到；`run_v2_sim.sh` 全部 PASS，數字和 `hw-v2` 一樣；rv32 `make sw_build` 沒有 warning。`npu_api.cc` 沒動，所以現在的 driver 還是用 RUN。
+
+**上板：** 要等 driver 改用 `RUN_Q8`。`npu_api.cc` 是張睿承的檔案，交給他改。
+
+---
+
 ## 怎麼重現
 
 ```bash
@@ -244,4 +320,5 @@ cd Platform/hw && bash tb/run_v2_sim.sh                              # 所有 v2
 cd Platform/hw && bash tb/run_ras_eq.sh                              # CPU 的 RAS 修改，和改之前的等價檢查
 cd Platform/sw && bash project_tests/run_host_test.sh                # C model、driver、fast ops 測試和理想 cycle 估計（P = 32）
 cd Platform/sw && NPU_EMU_P=4 bash project_tests/run_host_test.sh    # 同上，P = 4（Opt 1）
+# Opt 3：run_v2_sim.sh 已經包含 requant_unit_tb 和 RUN_Q8 的測資；host test 的 npu_model_test 和 q8_example_test 包含 RUN_Q8
 ```

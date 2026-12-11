@@ -1,13 +1,15 @@
 #!/bin/bash
 # Host tests of the NPU SW (interface v2), no board needed.
 # Run from Platform/sw:  bash project_tests/run_host_test.sh [-v]
-#   1. npu_model_test: the C model itself (project/npu_emu.cc)
+#   1. npu_model_test: the C model itself (project/npu_emu.cc), RUN and RUN_Q8
 #   2. host_test: patched TFLM kernels -> npu_api.cc -> C model, byte-exact
 #      against the original reference loops
 #   3. fast_ops_test: project/fast_ops.cc (ADD, SUB, MUL, SQUARED_DIFFERENCE,
 #      SOFTMAX, MEAN) against the unmodified TFLM reference kernels
-#   4. all three again under ASan/UBSan
-#   5. one build per injected C-model bug (MUT_*): each must FAIL
+#   4. q8_example_test: example FC/BMM flow with RUN_Q8 (Opt 3) against the
+#      TFLM reference loops, a reference for npu_api.cc
+#   5. all four again under ASan/UBSan
+#   6. one build per injected C-model bug (MUT_*): each must FAIL
 # NPU_EMU_P=4 bash ... prints the ideal cycles for P = 4 lanes (default 32).
 set -e
 TFLM=../../tflite-micro
@@ -18,6 +20,7 @@ FLAGS="-std=c++11 -O2 -Wall -Wextra -DNPU_SW_EMU -DNPU_EMU_P=${NPU_EMU_P:-32} \
   -isystem $TFLM/third_party/ruy"
 MODEL_SRCS="project_tests/npu_model_test.cc project/npu_emu.cc"
 HOST_SRCS="project_tests/host_test.cc project/npu_api.cc project/npu_emu.cc"
+Q8_SRCS="project_tests/q8_example_test.cc project/npu_emu.cc"
 # Golden for fast_ops: the pristine tree only (no tflm_patches on the path).
 FAST_FLAGS="-std=c++11 -O2 -Wall -Wextra -Iproject -isystem $TFLM \
   -isystem $TFLM/third_party/gemmlowp -isystem $TFLM/third_party/flatbuffers/include \
@@ -31,15 +34,20 @@ ${OUT}_model | grep -v "^\[NPU EMU\]"
 $OUT "$@" | grep -v "^\[NPU EMU\]"
 g++ $FAST_FLAGS $FAST_SRCS -o ${OUT}_fast
 ${OUT}_fast "$@"
+g++ $FLAGS $Q8_SRCS -o ${OUT}_q8
+${OUT}_q8 | grep -v "^\[NPU EMU\]"
 
 g++ $FLAGS -g -fsanitize=address,undefined -fno-sanitize-recover=all $MODEL_SRCS -o ${OUT}_model_san
 g++ $FLAGS -g -fsanitize=address,undefined -fno-sanitize-recover=all $HOST_SRCS -o ${OUT}_san
 g++ $FAST_FLAGS -g -fsanitize=address,undefined -fno-sanitize-recover=all $FAST_SRCS -o ${OUT}_fast_san
+g++ $FLAGS -g -fsanitize=address,undefined -fno-sanitize-recover=all $Q8_SRCS -o ${OUT}_q8_san
 ${OUT}_model_san > /dev/null && ${OUT}_san > /dev/null && ${OUT}_fast_san > /dev/null && \
+  ${OUT}_q8_san > /dev/null && \
   echo "ASan/UBSan: clean"
 
 caught=0; total=0
 for mut in MUT_NO_MASK MUT_LDC_IGNORED MUT_SWAP_OFS MUT_NO_OFS_CHECK MUT_LIMIT_M \
+           MUT_Q8_SINGLE_ROUND MUT_Q8_NO_BIAS MUT_Q8_NO_CLAMP MUT_Q8_LDC_WORDS MUT_Q8_SHIFT_POS \
            MUT_CNT_ON_ERR MUT_CNT_IDX_WRAP; do
   total=$((total + 1))
   g++ $FLAGS -D$mut $MODEL_SRCS -o ${OUT}_mut

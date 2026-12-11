@@ -2,6 +2,7 @@
 
 > 2026-12-07 hardware 端提出 v2 草稿，2026-12-08 加上 `READ_CNT`（第 2.1 節）。RTL 在 `hw-v2` branch，simulation 通過，還沒上板。
 > 2026-12-09 software 端接進韌體：`project/npu_cmd.h`、`npu_api.cc`、`npu_emu.cc` 都是 v2，v1 的 packed 格式已經拿掉。
+> 2026-12-11 hardware 端加上 Opt 3：funct7 = 1 的指令，bias、requantize 和 int8 寫回都在 NPU 做（第 12 節）。funct7 = 0 的指令完全不變，現在的 `npu_api.cc` 還是用 RUN，改成 RUN_Q8 由 software 端做。
 > 本文件取代 v1 的 `NPU_README.md`。
 
 ---
@@ -31,16 +32,17 @@ Bias 和 requantize 還是 software 做。
 | `project/fast_ops.h` / `fast_ops.cc` | NPU 以外的 int8 CPU op 快速版：ADD、SUB、MUL、SQUARED_DIFFERENCE、SOFTMAX、MEAN（第 10 節） |
 | `project/npu_emu.cc` | bit-exact C model，`-DNPU_SW_EMU` 時取代 hardware（沒定義時是空檔） |
 | `project/platform_test.cc` | 板子選單 `a`：CPU load/store 和 NPU v2 自我測試 |
-| `project_tests/npu_model_test.cc` | host 端測 C model 本身 |
+| `project_tests/npu_model_test.cc` | host 端測 C model 本身，包含 RUN_Q8（第 12 節） |
 | `project_tests/host_test.cc` | host 端測 patch 後的 TFLM kernel → `npu_api.cc` → C model，對照原本的 reference 迴圈 |
 | `project_tests/fast_ops_test.cc` | host 端測 `fast_ops.cc`，對照沒改過的 TFLM reference kernel |
-| `project_tests/run_host_test.sh` | 編譯並執行上面三個測試，另外跑 ASan/UBSan 和 7 個故意放錯的 mutant |
+| `project_tests/q8_example_test.cc` | FC/BMM 用 RUN_Q8 的範例流程，對照 TFLM reference 迴圈（第 12.6 節），給 `npu_api.cc` 參考 |
+| `project_tests/run_host_test.sh` | 編譯並執行上面四個測試，另外跑 ASan/UBSan 和 12 個故意放錯的 mutant |
 
 ---
 
 ## 2. CFU 指令
 
-呼叫方式不變：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`，funct7 一律送 0。
+呼叫方式不變：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`。這一節的指令 funct7 送 0；funct7 = 1 是 Opt 3 的指令，見第 12 節。
 
 | funct3 | 名稱 | rs1 | rs2 | rd |
 |---|---|---|---|---|
@@ -331,7 +333,8 @@ NPU_EMU_P=4 bash project_tests/run_host_test.sh   # 看 P = 4 的理想 cycle
   - input / filter 沒有 word 對齊（複製後仍然走 NPU）
   - N 分成多個 chunk（g_Bpad 放不下、g_C 放不下兩種）
   - fallback：K > 2048、M > 4096、offset 超出 [-128, 128]
-- **目前結果**：model test 58 / 58、host test 737 / 737 通過，ASan/UBSan 沒有錯誤，7 種 C model mutant 都會被抓到。
+- **`npu_model_test` 的 RUN_Q8**、**`q8_example_test`**：見第 12.7 節。
+- **目前結果**（2026-12-11，合進 Opt 3 之後）：model test 469 / 469（其中 RUN_Q8 411 個）、host test 737 / 737、q8 example 371 / 371 通過，ASan/UBSan 沒有錯誤，12 種 C model mutant 都會被抓到（RUN_Q8 的 5 種裡，ldc 當成 words 那個是寫出 buffer 直接 crash）。
 - 測試也印出每筆 inference 的理想 NPU cycle 數（只有 RUN 的時間，不含 software 的 `cbo`、複製和 requantize）：
 
 | phase | FC，P = 4 | BMM，P = 4 | FC，P = 32 | BMM，P = 32 |
@@ -441,6 +444,8 @@ Lab 2 baseline 上板量到，FC 和 BMM 以外的 op 每筆 inference 就要 3.
 
 ## 11. 尚待確認
 
+> 2026-12-11：上板量到 requantize 每個輸出 FC 約 43、BMM 約 36 cycles，一筆 inference 共 0.253G，Opt 3 把它搬進 NPU（第 12 節）。
+
 - TFLM arena 裡 FC 的 filter / input tensor 是否都 word 對齊。不對齊時這份流程會複製一份，FFN 那麼大的 tensor 複製成本不小，最好先確認。
 - `g_C` 1 MB 加上 `cbo.inval` 的成本，以及 requantize 一個輸出實際要幾個 cycles。
 - 單次 RUN 最長約 27 萬 cycles（約 4 ms），CPU 停在 blocking 的 CUSTOM-0 上，要上板確認沒有問題。
@@ -449,3 +454,106 @@ Lab 2 baseline 上板量到，FC 和 BMM 以外的 op 每筆 inference 就要 3.
 - 作業要求改 `reference/fully_connected.h`，但 BERT 的 int8 FC 走的是 `reference/integer_ops/fully_connected.h`（`reference/fully_connected.h` 只有 float / uint8），我們改的是後者。**需要跟助教確認。**
 
 `npu_stats` 可以直接回答其中幾項：`copies_a` / `copies_b` 是對齊的問題（BERT 的 FC 應該都是 0），`requant` 和 `cycles − run − requant` 是 software 的成本，`run` 和 `phase` 的差是 AXI latency 和 pipeline 延遲。
+
+---
+
+## 12. Opt 3：Requantize 在 NPU 做（funct7 = 1）
+
+> 2026-12-11 定案，hardware 端提出。上板量到 CPU requantize 每筆 inference 0.253G，是 NPU RUN（0.137G）的 1.84 倍，所以把 bias、requantize 和 int8 寫回都搬進 NPU。funct7 = 0 的指令（第 2–6 節）完全不變，現在的 `npu_api.cc` 和選單 `a` 的自我測試不用改。RTL 在 `hw-v2`，simulation 通過，完整 SoC post-route WNS = +0.142 ns（tag `opt3`），driver 還沒改，所以還沒上板。
+
+### 12.1 指令
+
+NPU 只看 funct7 的 bit 0，software 送 0 或 1。funct7 = 1 時，funct3 = 0、1、2、4 換成下面的意思；funct3 = 3、5、6、7 和 funct7 = 0 一樣，所以 `SET_A/B/C/MK/NL/OFS` 兩種 RUN 共用。
+
+| funct3 | 名稱（funct7 = 1） | rs1 | rs2 | rd |
+|---|---|---|---|---|
+| 0 | `SET_BIAS` | `bias[0]` 的 byte address（int32 陣列），0 表示沒有 bias | – | 0 |
+| 1 | `SET_QM` | `output_multiplier` | `output_shift`（signed） | 0 |
+| 2 | `SET_QO` | `output_offset`（signed） | `[15:0]` = `act_min`、`[31:16]` = `act_max`，各是 16-bit signed | 0 |
+| 4 | `RUN_Q8` | – | – | status |
+
+- `npu_cmd.h` 的 wrapper：`npu_set_bias(p)`、`npu_set_qm(mult, shift)`、`npu_set_qo(ofs, act_min, act_max)`、`npu_run_q8()`。`SET_QO` 的 rs2 由 `npu_qo_rs2()` 組。
+- 和其他 `SET_*` 一樣只存進 register，RUN 之後保留。所以同一個 FC 的好幾塊 tile，`SET_QM`、`SET_QO` 只要送一次；`SET_BIAS` 每塊 tile 要換成 `bias + m0`。
+- `NPU_IF_VERSION` = 3。
+
+### 12.2 RUN_Q8 的語意
+
+```
+for n in 0..N-1:
+  for m in 0..M-1:
+    acc = Σ_{k<K} (A[m][k] + a_off) × (B[n][k] + b_off)                  // 和 RUN 一樣
+    x   = acc + (bias_addr != 0 ? bias[m] : 0)                            // int32，溢位時 wrap
+    y   = MultiplyByQuantizedMultiplier(x, output_multiplier, output_shift)
+          + output_offset                                                 // int32，溢位時 wrap
+    y   = min(max(y, act_min), act_max)
+    *(int8_t*)(C_base + n*ldc + m) = y                                    // ldc 的單位是 byte
+```
+
+- `MultiplyByQuantizedMultiplier` 是 TFLM 沒開 `TFLITE_SINGLE_ROUNDING` 的版本：先 `SaturatingRoundingDoublingHighMul`（乘積加 2³⁰ 再取高 32 bits），再 `RoundingDivideByPOT`（右移 −shift 位，round half away from zero）。兩次 rounding 和一次算到底的結果不一定一樣，hardware 照 TFLM 的兩步做。
+- 和 FC/BMM 的 TFLM reference 迴圈每個 byte 都一樣，所以 RUN_Q8 的輸出可以直接當 TFLM 的 output tensor。
+
+### 12.3 RUN_Q8 的限制
+
+M、K、M × K4、N、a_off、b_off 和第 3 節一樣，下面是 RUN_Q8 不一樣或多出來的：
+
+| 限制 | 值 | 原因 |
+|---|---|---|
+| ldc | M ~ 4096，單位是 byte | 一列至少要放得下 M 個 int8 |
+| 對齊 | A、B word 對齊；C 可以是任何 byte；bias word 對齊（或是 0） | C 用 `WSTRB` 寫 byte，BMM QKᵀ 一列 125 bytes |
+| `output_multiplier` | 0 ~ 2³¹ − 1 | TFLM 給的都是 0 或 [2³⁰, 2³¹) |
+| `output_shift` | −31 ~ 0 | 只做右移。BERT 全部是 −14 ~ −4 |
+| `output_offset` | −128 ~ 127 | int8 的 zero point |
+| `act_min`、`act_max` | −128 ~ 127，而且 `act_min ≤ act_max` | |
+
+違反任何一個就回 status 2，和 RUN 一樣不發 AXI request、C 不會被改到。`output_shift > 0` 這類 RUN_Q8 不收的參數，software 改用 funct7 = 0 的 RUN 加 CPU requantize。
+
+### 12.4 寫回
+
+- 只會寫 `C_base + n·ldc + m`（m < M）這些 bytes。同一個 word 裡的其他 bytes 用 `WSTRB` 遮掉，不會被改到，所以列和列之間、C 的前後都可以放別的資料。
+- 每個 token 寫 ⌈((C_base + n·ldc) mod 4 + M) / 4⌉ 個 words，WRITE_C 的 beats 大約是 RUN 的 1/4。
+- 有 bias 時，RUN 一開始先讀 M 個 int32（算在 `LOAD_A` 的 counter 裡），之後每個 token 共用。
+
+### 12.5 Cache coherence
+
+RUN_Q8 直接寫 TFLM arena 裡的 output tensor，不再是 software 自己的 static `g_C`，所以規則和第 6 節不一樣：
+
+| 時機 | 動作 | 範圍 |
+|---|---|---|
+| 一個 op 的第一次 RUN 之前 | `cbo.clean` | output 區域的第一條和最後一條 line（可能和別的 tensor 共用） |
+| 一個 op 的第一次 RUN 之前 | `cbo.inval` | output 區域裡完整的 line（arena 重複使用，這些 line 可能還是 dirty） |
+| 這個 op 最後一次 RUN 之後 | `cbo.inval` | output 區域的每一條 line |
+| 每次呼叫一開始 | `cbo.clean` | A、B，和第 6 節一樣；bias 在 `.rodata`，和 filter 一樣只要第一次 clean |
+
+- output 區域是 `[C_base, C_base + (N−1)·ldc + M)`，FC 就是整個 output tensor。
+- 第一條和最後一條 line 要先 clean 再 inval：inval 會丟掉整條 line，如果裡面有別的 tensor 還沒寫回的資料就會不見。
+- 中間完整的 line 在 RUN 之前就要 inval：如果留著 dirty line，之後被換出去時會把 NPU 寫好的結果蓋掉。
+- 從第一次 RUN 到最後的 `cbo.inval` 之間，CPU 不能讀寫 output 區域。
+- BERT 每筆 inference 的 output 約 6.1 MB，也就是約 19 萬條 line，兩次合計約 38 萬次 `cbo`；現在是 `g_C` 的 76.5 萬次 `cbo.inval`。
+
+### 12.6 `npu_api.cc` 怎麼接
+
+FC 和 BMM 都走 `matrix_times_vectors(A, bias, M, K, B, N, out, q)`，`out[n·M + m]`。改成 RUN_Q8 時：
+
+| | 現在（RUN） | RUN_Q8 |
+|---|---|---|
+| `npu_set_c` | `g_C + m0` | `out + n0·M + m0` |
+| ldc（`npu_set_nl`） | M（words） | M（bytes） |
+| bias | `npu_requantize` 加 | `npu_set_bias(bias ? bias + m0 : nullptr)`，BMM 送 0 |
+| 量化參數 | `npu_requantize` 用 | 每次呼叫送一次 `npu_set_qm`、`npu_set_qo`，BMM 的 act 是 −128、127 |
+| RUN | `npu_run()` | `npu_run_q8()` |
+| 每個 chunk 之後 | `cbo.inval` `g_C`，`npu_requantize` | 不用 |
+| Nc | 受 `NPU_C_WORDS / M` 限制 | 只剩 `NPU_MAX_N` 和 `g_Bpad` 的限制 |
+
+- 呼叫的頭尾照第 12.5 節處理 output 的 cache line。
+- 參數不在第 12.3 節的範圍內時，照舊走 RUN + `npu_requantize`。BERT 的 op 都在範圍內。
+- K % 4 ≠ 0 的 padded 複製（BMM context）照舊。
+- `project_tests/q8_example_test.cc` 的 `example_matrix_times_vectors` 是同樣的結構，有 RUN_Q8 和 fallback 兩條路，可以照著改。改完之後 `host_test` 會用 C model 檢查真正的 driver。
+
+### 12.7 C model 與測試
+
+- `npu_emu_run_q8()` 照第 12.2 節寫，requantize 是依定義重寫的，沒有呼叫 TFLM。`npu_model_test` 拿它和 TFLM 自己的 `MultiplyByQuantizedMultiplier` 比：K % 4 的每種情況 × C 起點的 4 種 byte 位置、BERT 的 7 種形狀（QKᵀ 一列 125 bytes、classifier 2 bytes、ldc = 1）、300 組隨機形狀和參數、shift = −31 ~ 0 每一個、mult = 0 和 2³¹ − 1、bias 讓 acc wrap、`act_min = act_max`。每個 byte 都比，列和列之間、C 前後的 bytes 不能被改。
+- 第 12.3 節每個限制的兩側都測，不合法時 C 完全沒被改到、counter 不變。
+- `q8_example_test` 先用 RUN_Q8、再用 RUN 各跑一次 BERT 的形狀，邊界組合隨機選其中一種，`output_shift = 1` 時自動改用 RUN。
+- 故意放進 C model 的 RUN_Q8 錯誤有 5 種：只做一次 rounding、忽略 bias、不 clamp 直接轉成 int8、ldc 當成 words、shift = 1 也收。
+- RTL（`Platform/hw`，`bash tb/run_v2_sim.sh`）：`NPU_tb` 跑完 111 個 RUN_Q8 的 C model case 每個 byte 都一樣，25 個不合法的回 status 2；另外 tb 自己照 gemmlowp 寫 reference，測 C 的 4 種 byte 位置、跨 4 KiB、M = 256 從 byte 3 開始、每一種 shift、AXI 錯誤，以及 RUN_Q8 和 RUN 交錯。`requant_unit_tb` 單獨測 590,400 筆。
+- 理想 cycle 數（P = 32，只算 RUN）：FC 從 121,566,626 降到 118,147,617，BMM 從 6,203,072 降到 5,075,072。主要省的是 WRITE_C（FC 4,608,514 → 1,152,129、BMM 1,512,000 → 384,000）；LOAD_A 多了讀 bias 的 37,376。省最多的 CPU requantize 不在這張表裡。
