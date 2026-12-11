@@ -1,18 +1,23 @@
 // =============================================================================
-// npu_api.cc  —  AAML 2026 Final Project: SW side of the NPU (interface v2)
+// npu_api.cc  —  AAML 2026 Final Project: SW side of the NPU (interface v2 + Opt 3)
 // =============================================================================
-// Strategy (NPU_README.md section 7):
+// Strategy (NPU_README.md sections 7 and 12):
 //   * one RUN = one A tile (Mc rows x full K) against Nc vectors; only M is
 //     tiled, K is done in one go, so no partial sums on the CPU
 //   * A and B are handed to the NPU in place (TFLM row-major) when K % 4 == 0
 //     and the tensor is word aligned; otherwise they are copied with row
 //     stride K4 (A one tile at a time, B one N-chunk at a time)
-//   * the NPU adds the zero-point offsets and writes C as int32 [N][M]
-//     (ldc = M); the CPU adds bias and requantizes -> bit-exact with TFLM,
-//     with the branch-free MultiplyByQuantizedMultiplier of fast_math.h
-//   * coherence with Zicbom: clean A and B (or their copies) before the RUNs,
-//     inval C after the RUNs of each N-chunk; constant filters in .rodata are
-//     cleaned only on first use
+//   * RUN_Q8 (Opt 3, default): the NPU adds the offsets and the bias,
+//     requantizes like TFLM and writes int8 straight into the output tensor
+//     (ldc = M bytes). Output lines: clean the partial first/last line and
+//     inval the full ones before the first RUN, inval all after the last
+//     (section 12.5)
+//   * RUN (fallback when the quantization is outside section 12.3): the NPU
+//     writes int32 [N][M] into g_C and the CPU adds the bias and requantizes,
+//     bit-exact with the branch-free helpers of fast_math.h; inval g_C after
+//     the RUNs of each N-chunk
+//   * A, B (and the bias) are cleaned before the RUNs; constant filters and
+//     biases in .rodata are cleaned only on first use
 // =============================================================================
 #include "npu_api.h"
 
@@ -25,6 +30,7 @@
 #include "tensorflow/lite/kernels/internal/common.h"
 
 NpuStats npu_stats;
+bool npu_use_q8 = true;
 
 void npu_reset_stats(void) {
   npu_stats = NpuStats();
@@ -38,9 +44,11 @@ static void print_u64(uint64_t v) {
 }
 
 static void print_op_stats(const char* name, const NpuOpStats& s) {
-  printf("[NPU] %-3s calls=%lu fallbacks=%lu runs=%lu errors=%lu copies_a=%lu copies_b=%lu\n",
+  printf("[NPU] %-3s calls=%lu fallbacks=%lu runs=%lu q8_runs=%lu errors=%lu copies_a=%lu "
+         "copies_b=%lu\n",
          name, (unsigned long)s.calls, (unsigned long)s.fallbacks, (unsigned long)s.runs,
-         (unsigned long)s.run_errors, (unsigned long)s.a_copies, (unsigned long)s.b_copies);
+         (unsigned long)s.q8_runs, (unsigned long)s.run_errors, (unsigned long)s.a_copies,
+         (unsigned long)s.b_copies);
   printf("[NPU] %-3s cycles=", name);
   print_u64(s.cycles);
   printf(" run=");
@@ -98,8 +106,8 @@ static inline uint32_t cache_clean(const void* p, uint32_t bytes) {
 #endif
 }
 
-// Only used on g_C: line aligned and line sized, so the rounded-up range
-// stays inside it and inval drops nothing else.
+// inval drops whole lines: use it only where every line in the rounded range
+// is either ours (g_C) or known clean (the RUN_Q8 output after out_prepare).
 static inline uint32_t cache_inval(const void* p, uint32_t bytes) {
 #ifndef NPU_HW_COHERENCE
   const uintptr_t line = NPU_CACHE_LINE;
@@ -149,6 +157,31 @@ static inline uint32_t clean_operand(const void* p, uint32_t bytes) {
   return cache_clean(p, bytes);
 }
 #endif
+
+// Before RUN_Q8 writes [p, p + bytes) behind the cache (section 12.5): the
+// partial first / last line may hold another tensor's dirty bytes, so it is
+// cleaned (kept, now clean); every line fully inside is invalidated, so no
+// dirty copy can be evicted later over the NPU's result. After the last RUN
+// the caller invalidates the whole range (all lines are clean by then).
+static inline void out_prepare(void* p, uint32_t bytes, NpuOpStats& st) {
+#ifndef NPU_HW_COHERENCE
+  const uintptr_t line = NPU_CACHE_LINE;
+  const uintptr_t a = (uintptr_t)p, end = a + bytes;
+  const uintptr_t lo = (a + line - 1) & ~(line - 1);   // first full line
+  const uintptr_t hi = end & ~(line - 1);              // end of the last full line
+  if (lo > hi) {                     // inside one line, partial at both ends
+    cbo_clean((const volatile void*)(a & ~(line - 1)));
+    st.clean_lines++;
+    return;
+  }
+  if (a != lo)   { cbo_clean((const volatile void*)(lo - line)); st.clean_lines++; }
+  if (end != hi) { cbo_clean((const volatile void*)hi);        st.clean_lines++; }
+  for (uintptr_t l = lo; l < hi; l += line) cbo_invalidate((const volatile void*)l);
+  st.inval_lines += (hi - lo) / line;
+#else
+  (void)p; (void)bytes; (void)st;
+#endif
+}
 
 // rows x K bytes (stride K) -> stride K4. Pad bytes K..K4-1 are left as they
 // are: the NPU masks k >= K.
@@ -231,6 +264,23 @@ void npu_requantize(const int32_t* C, const int32_t* bias, int rows, int M, int8
 // Shared body: out[n*M + m] = requant( sum_k (A[m][k]+ao)(B[n][k]+bo) + bias[m] )
 // A is [M][K] and B is [N][K], both row-major with stride K.
 // -----------------------------------------------------------------------------
+
+// Quantization RUN_Q8 accepts (NPU_README.md section 12.3); M <= ldc, the
+// offsets and the bias alignment are already checked by the caller.
+static bool q8_ok(const NpuQuant& q) {
+  return npu_use_q8 && q.output_multiplier >= 0 &&
+         q.output_shift >= NPU_Q8_SHIFT_MIN && q.output_shift <= NPU_Q8_SHIFT_MAX &&
+         q.output_offset >= NPU_Q8_OUT_MIN && q.output_offset <= NPU_Q8_OUT_MAX &&
+         q.act_min >= NPU_Q8_OUT_MIN && q.act_max <= NPU_Q8_OUT_MAX && q.act_min <= q.act_max;
+}
+
+static bool report_error(uint32_t status, int mc, int K, int nc, bool q8, NpuOpStats& st) {
+  if (st.run_errors++ == 0)
+    printf("[NPU] %s error: status=%lu (M=%d K=%d N=%d)\n", q8 ? "RUN_Q8" : "RUN",
+           (unsigned long)status, mc, K, nc);
+  return false;
+}
+
 static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, int K,
                                  const int8_t* B, int N, int8_t* out, const NpuQuant& q,
                                  NpuOpStats& st) {
@@ -238,15 +288,18 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
   if (q.a_offset < NPU_OFS_MIN || q.a_offset > NPU_OFS_MAX ||
       q.b_offset < NPU_OFS_MIN || q.b_offset > NPU_OFS_MAX)
     return false;
+  if ((uintptr_t)bias & 3u) return false;   // TFLM's int32 bias is always aligned
 
   const int K4 = npu_k4(K);
   const bool copy_a = K4 != K || ((uintptr_t)A & 3u);
   const bool copy_b = K4 != K || ((uintptr_t)B & 3u);
+  const bool q8 = q8_ok(q);
 
   // Tiles: Mc rows of A per RUN (NPU limits); Nc vectors per chunk (NPU limit,
-  // g_C, and g_Bpad when B is copied). Every chunk runs all M tiles.
+  // g_Bpad when B is copied, and g_C for RUN). Every chunk runs all M tiles.
   const int Mc = min_i(min_i(M, NPU_MAX_M), NPU_A_BUF_BYTES / K4);
-  int Nc = min_i(min_i(N, NPU_MAX_N), NPU_C_WORDS / M);
+  int Nc = min_i(N, NPU_MAX_N);
+  if (!q8) Nc = min_i(Nc, NPU_C_WORDS / M);
   if (copy_b) Nc = min_i(Nc, NPU_BPAD_BYTES / K4);
 
   if (copy_a) st.a_copies++;
@@ -255,7 +308,16 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
   else        st.clean_lines += clean_operand(B, (uint32_t)N * K4);
 
   npu_set_ofs(q.a_offset, q.b_offset);
-  for (int n0 = 0; n0 < N; n0 += Nc) {
+  const uint32_t out_bytes = (uint32_t)N * M;
+  if (q8) {
+    if (bias) st.clean_lines += clean_operand(bias, (uint32_t)M * 4u);
+    npu_set_qm(q.output_multiplier, q.output_shift);
+    npu_set_qo(q.output_offset, q.act_min, q.act_max);
+    out_prepare(out, out_bytes, st);
+  }
+
+  bool ok = true;
+  for (int n0 = 0; n0 < N && ok; n0 += Nc) {
     const int nc = min_i(Nc, N - n0);
     const int8_t* b = B + (size_t)n0 * K;
     if (copy_b) {
@@ -263,7 +325,7 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
       b = (const int8_t*)g_Bpad;
     }
     npu_set_b(b);
-    npu_set_nl(nc, M);
+    npu_set_nl(nc, M);   // ldc = M: bytes for RUN_Q8, words for RUN
 
     for (int m0 = 0; m0 < M; m0 += Mc) {
       const int mc = min_i(Mc, M - m0);
@@ -273,26 +335,37 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
         a = (const int8_t*)g_Apad;
       }
       npu_set_a(a);
-      npu_set_c(g_C + m0);
       npu_set_mk(mc, K);
       st.runs++;
+      uint32_t status;
       const uint64_t t0 = perf_get_mcycle64();
-      const uint32_t status = npu_run();
+      if (q8) {
+        npu_set_c(out + (size_t)n0 * M + m0);
+        npu_set_bias(bias ? bias + m0 : nullptr);
+        st.q8_runs++;
+        status = npu_run_q8();
+      } else {
+        npu_set_c(g_C + m0);
+        status = npu_run();
+      }
       st.run_cycles += perf_get_mcycle64() - t0;
       if (status != NPU_STATUS_OK) {
-        if (st.run_errors++ == 0)
-          printf("[NPU] RUN error: status=%lu (M=%d K=%d N=%d)\n", (unsigned long)status,
-                 mc, K, nc);
-        return false;
+        ok = report_error(status, mc, K, nc, q8, st);
+        break;
       }
     }
+    if (!ok || q8) continue;
 
     st.inval_lines += cache_inval(g_C, (uint32_t)nc * M * 4u);
     const uint64_t t0 = perf_get_mcycle64();
     npu_requantize(g_C, bias, nc, M, out + (size_t)n0 * M, q);
     st.requant_cycles += perf_get_mcycle64() - t0;
   }
-  return true;
+
+  // RUN_Q8 wrote out behind the cache: drop every line of it (all clean since
+  // out_prepare), also after an error, before the CPU fallback writes it.
+  if (q8) st.inval_lines += cache_inval(out, out_bytes);
+  return ok;
 }
 
 // Wraps one call: mcycle, phase counter deltas, call / fallback counts.

@@ -459,7 +459,7 @@ Lab 2 baseline 上板量到，FC 和 BMM 以外的 op 每筆 inference 就要 3.
 
 ## 12. Opt 3：Requantize 在 NPU 做（funct7 = 1）
 
-> 2026-12-11 定案，hardware 端提出。上板量到 CPU requantize 每筆 inference 0.253G，是 NPU RUN（0.137G）的 1.84 倍，所以把 bias、requantize 和 int8 寫回都搬進 NPU。funct7 = 0 的指令（第 2–6 節）完全不變，現在的 `npu_api.cc` 和選單 `a` 的自我測試不用改。RTL 在 `hw-v2`，simulation 通過，完整 SoC post-route WNS = +0.142 ns（tag `opt3`），driver 還沒改，所以還沒上板。
+> 2026-12-11 定案，hardware 端提出。上板量到 CPU requantize 每筆 inference 0.253G，是 NPU RUN（0.137G）的 1.84 倍，所以把 bias、requantize 和 int8 寫回都搬進 NPU。funct7 = 0 的指令（第 2–6 節）完全不變，現在的 `npu_api.cc` 和選單 `a` 的自我測試不用改。RTL 在 `hw-v2`，simulation 通過，完整 SoC post-route WNS = +0.142 ns（tag `opt3`）。driver 已改成用 RUN_Q8（第 12.8 節），host 上用 C model 驗證過，還沒上板。
 
 ### 12.1 指令
 
@@ -557,3 +557,26 @@ FC 和 BMM 都走 `matrix_times_vectors(A, bias, M, K, B, N, out, q)`，`out[n·
 - 故意放進 C model 的 RUN_Q8 錯誤有 5 種：只做一次 rounding、忽略 bias、不 clamp 直接轉成 int8、ldc 當成 words、shift = 1 也收。
 - RTL（`Platform/hw`，`bash tb/run_v2_sim.sh`）：`NPU_tb` 跑完 111 個 RUN_Q8 的 C model case 每個 byte 都一樣，25 個不合法的回 status 2；另外 tb 自己照 gemmlowp 寫 reference，測 C 的 4 種 byte 位置、跨 4 KiB、M = 256 從 byte 3 開始、每一種 shift、AXI 錯誤，以及 RUN_Q8 和 RUN 交錯。`requant_unit_tb` 單獨測 590,400 筆。
 - 理想 cycle 數（P = 32，只算 RUN）：FC 從 121,566,626 降到 118,147,617，BMM 從 6,203,072 降到 5,075,072。主要省的是 WRITE_C（FC 4,608,514 → 1,152,129、BMM 1,512,000 → 384,000）；LOAD_A 多了讀 bias 的 37,376。省最多的 CPU requantize 不在這張表裡。
+
+### 12.8 driver 實作狀態（`npu_api.cc`）
+
+照第 12.3、12.5、12.6 節改好，host 上用 C model 驗證過：
+
+- `matrix_times_vectors` 先用 `q8_ok()` 檢查第 12.3 節的量化參數。合格就走 RUN_Q8，不合格（例如 `output_shift > 0`）就走原本的 RUN + `npu_requantize`。shape、offset 的檢查兩條路共用，不合格時整個 op 交回 TFLM reference。
+- RUN_Q8 的 tile：`npu_set_c(out + n0·M + m0)`、`npu_set_bias(bias + m0)`（BMM 送 0）。`SET_QM`、`SET_QO`、`SET_OFS` 每次呼叫送一次。Nc 不再受 `g_C` 限制，BERT 每個 op 都是一個 chunk。
+- Cache：`out_prepare()` 在第一次 RUN 前 clean 頭尾不完整的 line、inval 中間完整的 line；最後一次 RUN 之後（出錯時也一樣）inval 整個 output。bias 在 `.rodata`，和 filter 一樣只 clean 第一次。
+- bias 沒有 word 對齊時直接交回 TFLM reference。TFLM 的 int32 bias 一定對齊，這只是防呆。
+- `npu_stats` 多了 `q8_runs`，`runs` 仍然是 RUN 和 RUN_Q8 的總數。全域變數 `npu_use_q8`（預設 `true`）設成 `false` 會一律走 RUN，方便上板比較。
+
+測試（`bash project_tests/run_host_test.sh`）：
+
+- `host_test` 764 / 764：
+  - BERT 的形狀 RUN_Q8 和 RUN 各跑一次，理想 cycle 數分別等於第 12.7 節和第 7.1 節的值。
+  - 邊界組合隨機用 RUN_Q8 或 RUN；隨機參數有 `output_shift = +1`（要走 RUN）和 ReLU 類的 act 範圍。
+  - output 隨機從 4 種 byte 位置開始，前後放 guard bytes，檢查沒被寫到。
+  - 直接呼叫 driver 測第 12.3 節每個限制的兩側，確認走對的路，結果 bit-exact。
+- `run_host_test.sh` 修正：以前接 `grep` 的測試失敗、ASan 失敗都不會讓 script 回傳錯誤，現在會。
+- 整個 BERT（`make -C project_tests/host_model golden`，`HOST_DEFINES=-DNPU_SW_EMU=1`）：5 / 5 PASS，每次 inference 517 次 RUN 全部是 RUN_Q8，沒有 fallback。logits 和 RUN 版本每個 bit 都一樣。
+- rv32im `-O3` 編譯沒有警告。
+
+上板要確認：選單 `p` 的 FC/BMM cycles（`requant=` 應該是 0），以及 `inval_lines` 約 38 萬（第 12.5 節）。

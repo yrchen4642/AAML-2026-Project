@@ -11,7 +11,7 @@
 #   5. all four again under ASan/UBSan
 #   6. one build per injected C-model bug (MUT_*): each must FAIL
 # NPU_EMU_P=4 bash ... prints the ideal cycles for P = 4 lanes (default 32).
-set -e
+set -e -o pipefail   # a failing test fails the script even when piped through grep
 TFLM=../../tflite-micro
 OUT=${OUT:-/tmp/npu_host_test}
 FLAGS="-std=c++11 -O2 -Wall -Wextra -DNPU_SW_EMU -DNPU_EMU_P=${NPU_EMU_P:-32} \
@@ -41,9 +41,12 @@ g++ $FLAGS -g -fsanitize=address,undefined -fno-sanitize-recover=all $MODEL_SRCS
 g++ $FLAGS -g -fsanitize=address,undefined -fno-sanitize-recover=all $HOST_SRCS -o ${OUT}_san
 g++ $FAST_FLAGS -g -fsanitize=address,undefined -fno-sanitize-recover=all $FAST_SRCS -o ${OUT}_fast_san
 g++ $FLAGS -g -fsanitize=address,undefined -fno-sanitize-recover=all $Q8_SRCS -o ${OUT}_q8_san
-${OUT}_model_san > /dev/null && ${OUT}_san > /dev/null && ${OUT}_fast_san > /dev/null && \
-  ${OUT}_q8_san > /dev/null && \
-  echo "ASan/UBSan: clean"
+# one command per line: set -e does not stop inside an && list
+${OUT}_model_san > /dev/null
+${OUT}_san > /dev/null
+${OUT}_fast_san > /dev/null
+${OUT}_q8_san > /dev/null
+echo "ASan/UBSan: clean"
 
 caught=0; total=0
 for mut in MUT_NO_MASK MUT_LDC_IGNORED MUT_SWAP_OFS MUT_NO_OFS_CHECK MUT_LIMIT_M \

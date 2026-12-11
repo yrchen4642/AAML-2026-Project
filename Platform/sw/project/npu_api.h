@@ -1,5 +1,5 @@
 // =============================================================================
-// npu_api.h  —  AAML 2026 Final Project: SW side of the NPU (interface v2)
+// npu_api.h  —  AAML 2026 Final Project: SW side of the NPU (interface v2 + Opt 3)
 // =============================================================================
 // Both ops are written as "matrix A x N vectors B" on the NPU:
 //
@@ -13,8 +13,10 @@
 // with a_offset = params.weights_offset and b_offset = params.input_offset.
 // (Note: micro batch_matmul.cc passes RHS first, so inside the reference the
 //  "lhs" gets weights_offset — we follow the reference exactly.)
-// The NPU computes acc for a whole A tile x N vectors per RUN; the CPU adds
-// the bias and requantizes (NPU_README.md section 5).
+// With RUN_Q8 (Opt 3, NPU_README.md section 12) the NPU also adds the bias,
+// requantizes and writes the int8 output tensor itself. When the quantization
+// is outside RUN_Q8's limits (section 12.3) the driver uses RUN instead: the
+// NPU writes int32 acc and the CPU adds the bias and requantizes (section 5).
 //
 // Both return false when the shape or the offsets do not fit, or the NPU
 // reported an error; the caller then runs the original reference loops.
@@ -52,6 +54,7 @@ void npu_requantize(const int32_t* C, const int32_t* bias, int rows, int M, int8
                     const NpuQuant& q);
 
 // Statistics for the report / debugging, one set per op type.
+// runs counts every RUN and RUN_Q8; q8_runs only the RUN_Q8 ones.
 // cycles is mcycle over the whole call; run_cycles and requant_cycles are the
 // parts spent blocked in RUN and in bias + requantize (the rest is checks,
 // padded copies and cbo). clean_lines / inval_lines count cbo.clean /
@@ -61,6 +64,7 @@ void npu_requantize(const int32_t* C, const int32_t* bias, int rows, int M, int8
 struct NpuOpStats {
   uint32_t calls, fallbacks;
   uint32_t runs, run_errors;
+  uint32_t q8_runs;                // RUNs done as RUN_Q8 (also counted in runs)
   uint32_t a_copies, b_copies;     // calls that copied A / B to a K4-stride buffer
   uint64_t cycles, run_cycles, requant_cycles;
   uint64_t clean_lines, inval_lines;
@@ -70,6 +74,10 @@ struct NpuStats {
   NpuOpStats fc, bmm;
 };
 extern NpuStats npu_stats;
+
+// true (default): use RUN_Q8 whenever section 12.3 allows it. false: always
+// RUN + CPU requantize (the v2 flow), for A/B measurements and the host test.
+extern bool npu_use_q8;
 void npu_reset_stats(void);
 void npu_print_stats(void);
 
