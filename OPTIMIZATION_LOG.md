@@ -11,7 +11,7 @@
 | 參考：Lab 2 mode 1 | Lab 2 的 NPU，`LOAD_A` + `MAC` | 5.71G | 2.29G | 3.42G | 上板 5/5 PASS |
 | Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.163 ns |
 | Opt 2 | P = 32：一個 cycle 32 個 MAC | 尚待上板 | 尚待上板 | – | simulation 通過。修了 CPU 的 RAS 之後，完整 SoC post-route WNS +0.173 ns |
-| Opt 3 | requantize 搬進 NPU：bias、requantize、int8 寫回 | 尚待上板 | 尚待上板 | – | simulation 通過，尚待 synthesis 和 driver |
+| Opt 3 | requantize 搬進 NPU：bias、requantize、int8 寫回 | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.142 ns，尚待 driver |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -214,9 +214,25 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - NPU 這邊省的主要是 WRITE_C。COMPUTE 每個 tile 多 750 cycles（125 個 token × 6），LOAD_A 多了讀 bias。
 - 真正大的是 CPU 不用再做 requantize（上板 252.8M），這要等 driver 改好上板才量得到。
 
-**Synthesis：** 尚待跑。預計多約 4 個 DSP（32 × 32 乘法）和幾百個 LUT。
+**完整 SoC 的 post-route（2026-12-11，`make prog`，commit `eac954b`）：timing 過了。**
 
-**上板：** 要等 driver 改用 `RUN_Q8`。`npu_api.cc` 是張睿承的檔案，要先講好誰改。
+- WNS = +0.142 ns、WHS = +0.011 ns，沒有 endpoint 不過。`post_route_utilization_npu.rpt` 裡有 `u_requant_unit`，確認是 Opt 3 的 RTL。
+- 最慢的是 reset：`cpu_psr` → CPU register file 的 async clear，+0.142 ns，0 層 logic，7.2 ns 裡 94% 是 routing。不是 reset 的 path 最慢是 CPU 的 `m_EX_MEM` → PC queue 的 CE，+0.330 ns，和 Opt 2 第二慢的是同一類。
+- 報表列出的最慢 10 條 setup path 和最慢 10 條 recovery path 都在 CPU，沒有 NPU 的。所以 NPU 的 setup slack 至少 +0.416 ns，reset 至少 +0.159 ns。Opt 2 時最慢的 reset 到 NPU `c_idx_r` 那條，這次不在前 10 條裡。
+- `requant_unit` 用 277 LUT、151 FF、4 DSP。報表裡 `prod1_r` 是 DSP48E1 裡的 register，32 × 32 乘法用 4 個 DSP 串起來。
+
+| 資源 | Opt 2 | Opt 3 | 多了 |
+|---|---|---|---|
+| NPU LUT | 1,581（LUTRAM 176） | 2,341（LUTRAM 368） | +760 |
+| NPU FF | 1,074 | 1,541 | +467 |
+| NPU BRAM | 32 RAMB36 + 8 RAMB18 | 32 RAMB36 + 8 RAMB18 | 0 |
+| NPU DSP | 39 | 43 | +4 |
+| 整個 SoC | 30,280 LUT（48%）、43 DSP | 31,066 LUT（49%）、47 DSP | +786 LUT、+4 DSP |
+
+- LUTRAM 多了 192 個，目前推測是 bias buffer（256 × 32），因為 C buffer 拆成 4 個 lane 前後的 bit 數一樣。`gemm_engine` 自己的 LUT 從 405 變成 676，`NPU.v` 從 195 變成 290，是 byte lane、`WSTRB`、新的 register 和參數檢查。
+- Slack 比 Opt 2 少 0.031 ns，最慢的還是 reset 和 CPU 的 routing，目前推測是 placement 每次不一樣造成的，不是 NPU 變慢。
+
+**上板：** 要等 driver 改用 `RUN_Q8`。`npu_api.cc` 是張睿承的檔案，交給他改。
 
 ---
 
