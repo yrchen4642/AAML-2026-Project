@@ -30,6 +30,7 @@ Bias 和 requantize 還是 software 做。
 | `project/npu_api.h` / `npu_api.cc` | `npu_fc_int8`、`npu_bmm_int8`：tiling、padded 複製、cbo、requantize、統計 |
 | `project/fast_math.h` | bit-exact、不用分支的 `MultiplyByQuantizedMultiplier`（npu_api 和 fast_ops 共用） |
 | `project/fast_ops.h` / `fast_ops.cc` | NPU 以外的 int8 CPU op 快速版：ADD、SUB、MUL、SQUARED_DIFFERENCE、SOFTMAX、MEAN（第 10 節） |
+| `project/fusion.h` / `fusion.cc` | 把 LayerNorm 和 attention 裡連續的 int8 op 合成一次掃描，結果 bit-exact（第 13 節） |
 | `project/npu_emu.cc` | bit-exact C model，`-DNPU_SW_EMU` 時取代 hardware（沒定義時是空檔） |
 | `project/platform_test.cc` | 板子選單 `a`：CPU load/store 和 NPU v2 自我測試 |
 | `project_tests/npu_model_test.cc` | host 端測 C model 本身，包含 RUN_Q8（第 12 節） |
@@ -580,3 +581,93 @@ FC 和 BMM 都走 `matrix_times_vectors(A, bias, M, K, B, N, out, q)`，`out[n·
 - rv32im `-O3` 編譯沒有警告。
 
 上板要確認：選單 `p` 的 FC/BMM cycles（`requant=` 應該是 0），以及 `inval_lines` 約 38 萬（第 12.5 節）。
+
+---
+
+## 13. 融合連續的 int8 op（`fusion.cc`）
+
+### 13.1 為什麼要做
+
+Opt 3 上板的 per-op profile（sample 0，787M cycles）裡，NPU 以外的 element-wise op 佔了大半：每組 LayerNorm 約 20M（17 組約 340M），attention 的 MUL → ADD → ADD → SOFTMAX 每層約 20M（8 層約 160M）。每個 op 各掃一次 [125, 512] 或 [8, 125, 125] 的 tensor，每個元素 35–65 cycles，比指令數多很多：中間結果 64–125 KB，D-cache 放不下，每個 op 都要從 DDR 讀一次、寫一次。
+
+### 13.2 融合哪些
+
+| 名稱 | op（BERT 的第一層） | 個數 | 第一個 op 做什麼 |
+|---|---|---|---|
+| LN_TAIL | `MUL(rs, γ)` #12 → `MUL(x, ·)` #13、`MUL(mean, ·)` #14 → `SUB(β, ·)` #15 → `ADD` #16 | 17 | 逐列分幾個 pass 算到 #16 的輸出（見下面） |
+| SQD_MEAN | `SQUARED_DIFFERENCE(x, mean)` #8 → `MEAN` #9 | 17 | 每列建一張 256 格的表，直接加總，不寫 [125, 512] 的中間結果 |
+| ATTN | `MUL(s, k1)` #24 → `ADD(·, mask)` #25 → `ADD(·, k2)` #26 → `SOFTMAX` #27 | 8 | 純量和 mask 合成「每種 mask 值一張 int8 表」，查表後直接做 Softmax |
+
+每次 inference 共 42 組，跳過 109 個 op。
+
+LN_TAIL 第一版每個元素做 5 次 requantize（一個大迴圈），上板反而比不融合慢（每組 17.5M）：5 組 OutQ 參數放不進暫存器，迴圈裡一直 spill。現在的寫法（每組約 10.3M）：
+
+- `m12 = MUL(rs, γ[c])` 只和這列的 rs 有關：每種 rs 值算一列存起來，同樣 rs 的列直接用。
+- `#14 → SUB 的輸入` 只和 m12 的值與這列的 mean 有關：每列對 m12 實際出現的範圍建一張表。
+- `p[c] = ADD 的 scaled s15`：每列算一次（rs、mean 和上一列一樣就沿用）。
+- 最後一個 pass 每個元素只剩 `#13` 和 `#16` 兩次 requantize。
+- 每個 pass 各自一個小迴圈，只帶自己的參數；shift 方向用 template 參數。
+
+### 13.3 怎麼接進 TFLM
+
+- 每個 patched kernel（`add.cc`、`sub.cc`、`mul_common.cc`、`squared_difference.cc`、`softmax.cc`、`reduce_common.cc`）在 Prepare 最後把 Eval 會用的參數登記給 `fusion.cc`（`aaml_fusion_register_*`），所以融合用的就是 TFLM 自己算的 multiplier、shift、offset，不用重算。
+- 每個 kernel 的 int8 Eval 一開始呼叫 `aaml_fusion_eval()`：
+  - 是某組的第一個 op：算完整組，寫出最後一個 op 的輸出，回傳 true。
+  - 是某組後面的 op：第一個 op 這次有融合就直接回傳 true（不做事），否則照常算。
+  - 不屬於任何組：回傳 false，照常算。
+- 計算圖從 `g_model` 讀（和 interpreter 跑的是同一份 flatbuffer）。第一次 Eval 時找出可以融合的組，op 用 output tensor 的 index 對應。
+
+### 13.4 為什麼安全、為什麼結果一樣
+
+- **順序**：TFLM 照 model 裡的順序跑 op。一組的 op 必須連續，所以從第一個到最後一個 op 之間不會有別的 op 執行。
+- **中間結果**：每個中間 tensor 只能被同一組的 op 用到，而且不是 graph output，所以不寫它們不會影響別人。
+- **提早寫輸出**：memory planner 只可能讓最後輸出的 buffer 和「生命在這組裡結束」的 tensor 重疊，也就是這組自己的輸入和中間結果。中間結果不寫；每列一個值的輸入（rs、mean、mask）先複製到 stack；整個 tensor 的輸入一次讀一列到 local buffer 再寫輸出那一列，依兩者位址決定往前或往後走（和 memmove 一樣）。
+- **數值**：每一步的 int8 rounding 都照 reference kernel：每個輸入的 scaled 值用 TFLM 自己的函式建 256 格的表，`MultiplyByQuantizedMultiplier` 用 `fast_math.h`（bit-exact，見第 7.5 節），只在 `fast_mbqm_init` 接受的參數範圍用；MEAN 的浮點部分照抄 `QuantizedMeanOrSum`（`fast_mean_quantize`）。
+- 找組時任何條件不符（op 不連續、shape、型別、參數範圍、mask 超過 16 種值……）就不融合，照原本一個一個算。
+- 小的全域變數放在同一個 struct：單獨的 int、bool 會進 `.sbss`，板子開機不會清零（見第 11 節的 `g_clean_once`）。
+
+### 13.5 測試
+
+- `make -C project_tests/host_model golden`（`HOST_DEFINES=-DNPU_SW_EMU=1`）：5 / 5 PASS，logits 和不融合時每個 bit 都一樣；stderr 的 `fusion:` 一行顯示 42 組、109 個 op 被跳過。
+- 和不融合的版本（`-DAAML_NO_FUSION`）比 400 筆隨機輸入（`compare_random.sh`）：logits 全部相同。
+- 逐個 op 的 dump（`fusion_diff.py`）：358 個 op 裡 249 個輸出每個 byte 都一樣；不一樣的 109 個剛好是被跳過的中間結果（MUL 59、SUB 17、SQD 17、ADD 16），每組的輸出（17 個 MEAN、17 個 ADD、8 個 SOFTMAX）都一樣。
+- `run_host_test.sh` 照舊全部通過（`fast_ops` 拆出 `fast_softmax_rows`、`fast_mean_quantize`）。
+
+### 13.6 開關
+
+- `APP_DEFINES += -DAAML_NO_FUSION`（`project.mk`）：整個關掉。`-DAAML_NO_FAST_OPS` 也會關掉融合。
+- 全域變數 `aaml_fusion_enabled = false`：執行時關掉，op 照常一個一個算。
+- `aaml_fusion_stats`：找到幾組、這次融合幾組、跳過幾個 op。
+
+### 13.7 同一批的其他 CPU 優化
+
+- **Softmax 每列查表**（`fast_softmax_rows`）：輸出只和 `d = max − x` 有關。一列裡要乘的 d 個數（`min(max − min + 1, ncut)`，`ncut` 以後的 d 輸出都是 −128）比列寬少時，每個 d 算一次存成表再查。ATTN 每組從 10.8M 降到約 9.4M。
+- **TRANSPOSE 整塊複製**（`tflm_patches/.../transpose.cc` → `fast_transpose_int8`）：最後幾維位置不變（`perm[i] == i`）而且合起來至少 8 byte 時，一次 `memcpy` 一整塊；BERT 的 perm 都是 `[0, 2, 1, 3]`，一塊 64 byte。其他情況、或輸入輸出重疊時照舊用 reference。`fast_ops_test` 有 306 筆和 `reference_ops::Transpose` 的比對（rank 1–5、隨機 perm）。
+- 試過但沒有留下：SQD_MEAN 每列只對 x 實際出現的範圍建表。多掃一次找 min/max 的時間比省下的多（43.3M → 48.6M），已還原。
+
+注意：`project_tests/host_model` 的 `make build` 不會重新套 `tflm_patches`（`prepare-src` 要在 `Platform/sw` 下帶 `TFLM_MODEL_ENABLED=1` 跑，或先跑一次板子的 `make sw_build`）。改了 patch 之後 host 驗證前要先套，否則測到的是舊的 kernel。
+
+### 13.8 上板結果
+
+bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 PASS，每筆 cycles 取 5 筆平均：
+
+| 版本 | cycles / inference | 和 Opt 3 比 |
+|---|---|---|
+| Opt 3 RUN_Q8（不融合） | 782.55M | — |
+| + 融合（LN_TAIL 第一版） | 720.8M | −7.9% |
+| + LN_TAIL 改成逐列 pass | 580.3M | −25.8% |
+| + Softmax 每列查表 | 567.0M | −27.5% |
+| + TRANSPOSE 整塊複製 | **542.5M** | **−30.7%** |
+
+最後一版各型別的 cycles（sample 0 的 profile，546.8M）：
+
+| op | 個數 | cycles | 說明 |
+|---|---|---|---|
+| MUL | 60 | 220.1M | 幾乎都是 LN_TAIL（17 × 10.3M）和 ATTN（8 × 9.4M）的第一個 op |
+| FULLY_CONNECTED | 50 | 138.7M | NPU |
+| ADD | 67 | 67.2M | 大多是 residual add（16 × 約 4M） |
+| SQUARED_DIFFERENCE | 17 | 43.1M | SQD_MEAN |
+| BATCH_MATMUL | 16 | 34.4M | NPU |
+| TRANSPOSE | 32 | 15.0M | 原本 31.7M |
+| MEAN | 34 | 13.1M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
+| RESHAPE | 33 | 11.7M | 複製 |

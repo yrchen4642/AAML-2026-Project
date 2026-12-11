@@ -28,6 +28,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/op_macros.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "fast_ops.h"  // AAML final project: fast int8 CPU kernels (Platform/sw/project)
+#include "fusion.h"    // AAML final project: fused int8 op chains (Platform/sw/project)
 #include "tensorflow/lite/micro/micro_log.h"
 
 namespace tflite {
@@ -64,12 +65,10 @@ void EvalSub(TfLiteContext* context, TfLiteNode* node, TfLiteSubParams* params,
   }
 }
 
-TfLiteStatus EvalSubQuantized(TfLiteContext* context, TfLiteNode* node,
-                              TfLiteSubParams* params, const OpDataSub* data,
-                              const TfLiteEvalTensor* input1,
-                              const TfLiteEvalTensor* input2,
-                              TfLiteEvalTensor* output) {
-  tflite::ArithmeticParams op_params;
+// AAML final project: the quantized ArithmeticParams, shared by Eval and the
+// fusion registration in AamlSubPrepare.
+static void AamlSubQuantParams(const OpDataSub* data,
+                               tflite::ArithmeticParams& op_params) {
   op_params.left_shift = data->left_shift;
   op_params.input1_offset = data->input1_offset;
   op_params.input1_multiplier = data->input1_multiplier;
@@ -82,6 +81,15 @@ TfLiteStatus EvalSubQuantized(TfLiteContext* context, TfLiteNode* node,
   op_params.output_shift = data->output_shift;
   SetActivationParams(data->output_activation_min, data->output_activation_max,
                       &op_params);
+}
+
+TfLiteStatus EvalSubQuantized(TfLiteContext* context, TfLiteNode* node,
+                              TfLiteSubParams* params, const OpDataSub* data,
+                              const TfLiteEvalTensor* input1,
+                              const TfLiteEvalTensor* input2,
+                              TfLiteEvalTensor* output) {
+  tflite::ArithmeticParams op_params;
+  AamlSubQuantParams(data, op_params);
   bool need_broadcast = reference_ops::ProcessBroadcastShapes(
       tflite::micro::GetTensorShape(input1),
       tflite::micro::GetTensorShape(input2), &op_params);
@@ -157,6 +165,11 @@ TfLiteStatus SubEval(TfLiteContext* context, TfLiteNode* node) {
   TFLITE_DCHECK(node->user_data != nullptr);
   const OpDataSub& data = *(static_cast<const OpDataSub*>(node->user_data));
 
+  // AAML final project: done by a fused chain (fusion.h)?
+  if (output->type == kTfLiteInt8 && aaml_fusion_eval(context, node)) {
+    return kTfLiteOk;
+  }
+
   if (output->type == kTfLiteFloat32) {
     EvalSub(context, node, params, &data, input1, input2, output);
   } else if (output->type == kTfLiteInt8 || output->type == kTfLiteInt16) {
@@ -171,8 +184,18 @@ TfLiteStatus SubEval(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 
+// AAML final project: SubPrepare, then register the int8 parameters with the
+// fusion module (fusion.h).
+TfLiteStatus AamlSubPrepare(TfLiteContext* context, TfLiteNode* node) {
+  TF_LITE_ENSURE_OK(context, SubPrepare(context, node));
+  tflite::ArithmeticParams op_params = {};
+  AamlSubQuantParams(static_cast<const OpDataSub*>(node->user_data), op_params);
+  aaml_fusion_register_arith(node, kAamlSub, op_params);
+  return kTfLiteOk;
+}
+
 TfLiteRegistration Register_SUB() {
-  return tflite::micro::RegisterOp(SubInit, SubPrepare, SubEval);
+  return tflite::micro::RegisterOp(SubInit, AamlSubPrepare, SubEval);
 }
 
 }  // namespace tflite

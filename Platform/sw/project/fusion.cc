@@ -1,0 +1,834 @@
+// =============================================================================
+// fusion.cc  —  AAML 2026 Final Project: bit-exact fusion of BERT int8 op chains
+// =============================================================================
+// See fusion.h and NPU_README.md section 13.
+//
+// Why it is safe:
+//   * The graph comes from g_model, the same flatbuffer the interpreter runs,
+//     and TFLM runs the ops in model order. A chain is fused only if its ops
+//     are consecutive, so no other op runs between its first and last op.
+//   * Every intermediate tensor of a chain must be used by ops of the chain
+//     only (and not be a graph output), so skipping its write is invisible.
+//   * The first op writes the chain's final output early. The memory planner
+//     may only have overlapped that buffer with tensors whose life ends inside
+//     the chain, i.e. the chain's own inputs and intermediates. Intermediates
+//     are never written; per-row inputs are copied to the stack first; the
+//     full-size input is read a row at a time into a local buffer before the
+//     output row is written, walking rows forward or backward like memmove.
+//   * Each int8 rounding step is the reference kernel's: per-input scaled
+//     values come from tables built with TFLM's own functions, and the
+//     MultiplyByQuantizedMultiplier steps use fast_math.h (bit-exact, see its
+//     header), only with parameters fast_mbqm_init accepts.
+// =============================================================================
+#include "fusion.h"
+
+#include <string.h>
+
+#include "fast_math.h"
+#include "fast_ops.h"
+#include "tensorflow/lite/kernels/internal/common.h"
+#include "tensorflow/lite/schema/schema_generated.h"
+
+bool aaml_fusion_enabled = true;
+AamlFusionStats aaml_fusion_stats;
+
+#if !defined(TFLM_MODEL_ENABLED) || !TFLM_MODEL_ENABLED
+// Firmware without a model: no TFLM kernels call in, and there is no g_model.
+void aaml_fusion_register_arith(const TfLiteNode*, AamlOpKind, const tflite::ArithmeticParams&) {}
+void aaml_fusion_register_softmax(const TfLiteNode*, const tflite::SoftmaxParams&) {}
+void aaml_fusion_register_mean(const TfLiteNode*, int32_t, float, int32_t, float, int) {}
+bool aaml_fusion_eval(TfLiteContext*, const TfLiteNode*) { return false; }
+#else
+
+extern const uint8_t g_model[];   // generated model_data.c (board and host model)
+
+namespace {
+
+#if defined(AAML_NO_FUSION) || defined(AAML_NO_FAST_OPS)
+const bool kFusionBuilt = false;
+#else
+const bool kFusionBuilt = true;
+#endif
+
+const int kMaxTensors = 2048;
+const int kMaxOps = 1024;
+const int kMaxRegs = 512;
+const int kMaxGroups = 96;
+const int kMaxRows = 1024;     // R of LN_TAIL / SQD_MEAN
+const int kMaxDepth = 1024;    // C (last dimension)
+const int kMaxMaskValues = 16; // distinct mask values per ATTN call
+
+// ---------------------------------------------------------------------------
+// Parameters registered by the kernels' Prepare, keyed by output tensor.
+// ---------------------------------------------------------------------------
+struct Reg {
+  uint8_t kind;
+  // arithmetic (MUL / ADD / SUB / SQUARED_DIFFERENCE)
+  int32_t in1_off, in2_off, out_off;
+  int32_t in1_mult, in2_mult, out_mult;
+  int in1_shift, in2_shift, out_shift, left_shift;
+  int32_t act_min, act_max;
+  // SOFTMAX
+  int32_t sm_mult;
+  int sm_left_shift, sm_diff_min;
+  // MEAN
+  int32_t mean_in_zp, mean_out_zp;
+  float mean_in_scale, mean_out_scale;
+  int mean_num_axis;
+};
+
+Reg g_regs[kMaxRegs];
+int16_t g_reg_of_tensor[kMaxTensors];
+
+// Small scalars live in one struct on purpose: a lone int or bool goes to
+// .sbss, which crt0 does not zero on the board (runtime/linker.ld clears
+// .bss/.bss.*/COMMON only); a struct this size goes to .bss.
+struct State {
+  int num_regs;
+  int num_groups;
+  bool regs_init;
+  bool planned;
+  int pad[2];
+};
+State g_st;
+
+Reg* reg_for(const TfLiteNode* node, AamlOpKind kind) {
+  if (!g_st.regs_init) {
+    for (int i = 0; i < kMaxTensors; ++i) g_reg_of_tensor[i] = -1;
+    g_st.regs_init = true;
+  }
+  if (node == nullptr || node->outputs == nullptr || node->outputs->size < 1) return nullptr;
+  const int t = node->outputs->data[0];
+  if (t < 0 || t >= kMaxTensors) return nullptr;
+  int i = g_reg_of_tensor[t];
+  if (i < 0) {
+    if (g_st.num_regs >= kMaxRegs) return nullptr;
+    i = g_st.num_regs++;
+    g_reg_of_tensor[t] = (int16_t)i;
+  }
+  Reg* r = &g_regs[i];
+  memset(r, 0, sizeof(*r));
+  r->kind = (uint8_t)kind;
+  return r;
+}
+
+const Reg* reg_of(int tensor, AamlOpKind kind) {
+  if (!g_st.regs_init || tensor < 0 || tensor >= kMaxTensors) return nullptr;
+  const int i = g_reg_of_tensor[tensor];
+  if (i < 0 || g_regs[i].kind != kind) return nullptr;
+  return &g_regs[i];
+}
+
+// ---------------------------------------------------------------------------
+// Int8 steps of the reference kernels
+// ---------------------------------------------------------------------------
+inline int32_t mbqm_any(int32_t x, const FastMbqm& q) {
+  return q.left ? fast_mbqm<true>(x, q) : fast_mbqm<false>(x, q);
+}
+
+// clamp(MBQM(raw) + offset), as MUL / ADD / SUB / SQD end.
+struct OutQ {
+  FastMbqm q;
+  int32_t ofs, lo, hi;
+  uint32_t range;
+};
+
+bool outq_init(OutQ* o, int32_t mult, int shift, int32_t ofs, int32_t lo, int32_t hi,
+               bool smaller_than_one) {
+  if (smaller_than_one && shift > 0) return false;   // ...SmallerThanOneExp == MBQM only here
+  if (lo > hi || !fast_mbqm_init(&o->q, mult, shift)) return false;
+  o->ofs = ofs;
+  o->lo = lo;
+  o->hi = hi;
+  o->range = (uint32_t)(hi - lo);
+  return true;
+}
+
+inline int32_t outq(int32_t raw, const OutQ& o) {
+  return fast_clamp(wrap_add(mbqm_any(raw, o.q), o.ofs), o.lo, o.hi, o.range);
+}
+
+// TFLM's own scalar versions, for building tables (exact by construction).
+int32_t ref_mul(const Reg& r, int32_t a, int32_t b) {   // a: input1, b: input2
+  int32_t v = r.out_off + tflite::MultiplyByQuantizedMultiplier((r.in1_off + a) * (r.in2_off + b),
+                                                                r.out_mult, r.out_shift);
+  v = v < r.act_min ? r.act_min : v;
+  return v > r.act_max ? r.act_max : v;
+}
+
+int32_t scaled_in(const Reg& r, int which, int32_t x) {   // s1 / s2 of ADD, SUB, SQD
+  const int32_t off = which == 1 ? r.in1_off : r.in2_off;
+  const int32_t mult = which == 1 ? r.in1_mult : r.in2_mult;
+  const int shift = which == 1 ? r.in1_shift : r.in2_shift;
+  return tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp((off + x) * (1 << r.left_shift),
+                                                                mult, shift);
+}
+
+int32_t ref_addlike_out(const Reg& r, int32_t raw) {
+  int32_t v = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(raw, r.out_mult, r.out_shift) +
+              r.out_off;
+  v = v < r.act_min ? r.act_min : v;
+  return v > r.act_max ? r.act_max : v;
+}
+
+void build_scaled(int32_t* t, const Reg& r, int which) {
+  for (int x = -128; x <= 127; ++x) t[x + 128] = scaled_in(r, which, x);
+}
+
+bool mul_outq(OutQ* o, const Reg& r) {
+  return outq_init(o, r.out_mult, r.out_shift, r.out_off, r.act_min, r.act_max, false);
+}
+bool addlike_outq(OutQ* o, const Reg& r) {
+  return outq_init(o, r.out_mult, r.out_shift, r.out_off, r.act_min, r.act_max, true);
+}
+
+// ---------------------------------------------------------------------------
+// Graph and plan
+// ---------------------------------------------------------------------------
+enum GroupKind { kLnTail = 1, kSqdMean, kAttn };
+
+struct Group {
+  uint8_t kind;
+  int16_t first, last;      // op indices (consecutive)
+  bool done;                // the head fused this invocation; members skip
+  // tensors
+  int32_t x, rs, gamma, mean, beta, out;   // LN_TAIL: x, rs, gamma, mean, beta, out
+  int32_t m12, m13, m14, s15;              //          intermediates (by role)
+  // operand positions (input 1 or 2 of the op) for LN_TAIL
+  int8_t a_rs_pos, b_x_pos, c_mean_pos, e_m13_pos;
+  // SQD_MEAN: x, mean, out; sqd_x_pos; ATTN: x = scores, k1, mask, k2, out
+  int32_t k1, mask, k2;
+  int8_t sqd_x_pos, mul_x_pos, add_a1_pos, add2_a2_pos;
+};
+
+Group g_groups[kMaxGroups];
+int8_t g_role[kMaxOps];       // 0 none, 1 head, 2 member
+int16_t g_group_of_op[kMaxOps];
+int16_t g_op_of_out[kMaxTensors];
+
+struct Graph {
+  const tflite::SubGraph* sg;
+  const tflite::Model* model;
+  int nops, ntensors;
+  uint8_t uses[kMaxTensors];  // times used as an op input (saturating)
+  bool graph_output[kMaxTensors];
+};
+Graph g_graph;
+
+tflite::BuiltinOperator opcode(int op) {
+  // Same as tflite::GetBuiltinCode (schema_utils.cc): the larger of the two fields.
+  const tflite::Operator* o = g_graph.sg->operators()->Get(op);
+  const tflite::OperatorCode* oc = g_graph.model->operator_codes()->Get(o->opcode_index());
+  const int dep = oc->deprecated_builtin_code(), code = oc->builtin_code();
+  return (tflite::BuiltinOperator)(dep > code ? dep : code);
+}
+const tflite::Operator* op_at(int op) { return g_graph.sg->operators()->Get(op); }
+int n_in(int op) { return op_at(op)->inputs() ? (int)op_at(op)->inputs()->size() : 0; }
+int n_out(int op) { return op_at(op)->outputs() ? (int)op_at(op)->outputs()->size() : 0; }
+int in_t(int op, int i) { return op_at(op)->inputs()->Get(i); }
+int out_t(int op) { return op_at(op)->outputs()->Get(0); }
+
+const tflite::Tensor* tensor(int t) { return g_graph.sg->tensors()->Get(t); }
+bool is_int8(int t) { return t >= 0 && tensor(t)->type() == tflite::TensorType_INT8; }
+bool is_const(int t) {
+  const tflite::Buffer* b = g_graph.model->buffers()->Get(tensor(t)->buffer());
+  return b != nullptr && b->data() != nullptr && b->data()->size() > 0;
+}
+int rank(int t) { return tensor(t)->shape() ? (int)tensor(t)->shape()->size() : 0; }
+int dim(int t, int i) { return tensor(t)->shape()->Get(i); }
+long flat(int t) {
+  long n = 1;
+  for (int i = 0; i < rank(t); ++i) n *= dim(t, i);
+  return n;
+}
+int last_dim(int t) { return rank(t) ? dim(t, rank(t) - 1) : 1; }
+bool same_shape(int a, int b) {
+  if (rank(a) != rank(b)) return false;
+  for (int i = 0; i < rank(a); ++i)
+    if (dim(a, i) != dim(b, i)) return false;
+  return true;
+}
+// [..., R, C] with C = last dim, R = flat / C: a "matrix" tensor.
+// Per-row vector: flat == R and last dim 1. Per-column vector: rank 1, == C.
+bool per_row(int t, long R) { return flat(t) == R && last_dim(t) == 1 && rank(t) >= 1; }
+bool per_col(int t, int C) { return rank(t) == 1 && dim(t, 0) == C; }
+// [1, ..., 1, C]: broadcast along every dimension but the last.
+bool col_broadcast(int t, int C) {
+  if (rank(t) < 1 || last_dim(t) != C) return false;
+  for (int i = 0; i < rank(t) - 1; ++i)
+    if (dim(t, i) != 1) return false;
+  return true;
+}
+// t is used only by ops [first, last] (exactly `n` uses) and is not a graph output.
+bool private_to(int t, int n) { return !g_graph.graph_output[t] && g_graph.uses[t] == n; }
+
+bool is_op(int op, tflite::BuiltinOperator code, int nin) {
+  return op < g_graph.nops && opcode(op) == code && n_in(op) == nin && n_out(op) == 1;
+}
+
+// The other input of a 2-input op, given one of them; pos = 1 or 2 of `t`.
+int other_in(int op, int t, int8_t* pos) {
+  if (in_t(op, 0) == t) { *pos = 1; return in_t(op, 1); }
+  if (in_t(op, 1) == t) { *pos = 2; return in_t(op, 0); }
+  return -1;
+}
+
+bool add_group(const Group& g) {
+  if (g_st.num_groups >= kMaxGroups) return false;
+  for (int op = g.first; op <= g.last; ++op)
+    if (g_role[op] != 0) return false;
+  g_groups[g_st.num_groups] = g;
+  for (int op = g.first; op <= g.last; ++op) {
+    g_role[op] = op == g.first ? 1 : 2;
+    g_group_of_op[op] = (int16_t)g_st.num_groups;
+  }
+  ++g_st.num_groups;
+  return true;
+}
+
+// LN_TAIL at op i: MUL, MUL, MUL, SUB, ADD.
+bool try_ln_tail(int i) {
+  using namespace tflite;
+  if (!is_op(i, BuiltinOperator_MUL, 2) || !is_op(i + 1, BuiltinOperator_MUL, 2) ||
+      !is_op(i + 2, BuiltinOperator_MUL, 2) || !is_op(i + 3, BuiltinOperator_SUB, 2) ||
+      !is_op(i + 4, BuiltinOperator_ADD, 2))
+    return false;
+  Group g = {};
+  g.kind = kLnTail;
+  g.first = (int16_t)i;
+  g.last = (int16_t)(i + 4);
+  g.m12 = out_t(i);
+  const int C = last_dim(g.m12);
+  if (C < 1 || C > kMaxDepth) return false;
+  const long R = flat(g.m12) / C;
+  if (R < 1 || R > kMaxRows) return false;
+  // A: MUL(rs, gamma)
+  {
+    const int a = in_t(i, 0), b = in_t(i, 1);
+    if (per_row(a, R) && per_col(b, C) && is_const(b) && !is_const(a)) {
+      g.rs = a; g.gamma = b; g.a_rs_pos = 1;
+    } else if (per_row(b, R) && per_col(a, C) && is_const(a) && !is_const(b)) {
+      g.rs = b; g.gamma = a; g.a_rs_pos = 2;
+    } else {
+      return false;
+    }
+  }
+  // B: MUL(x, m12)
+  int8_t pos;
+  g.x = other_in(i + 1, g.m12, &pos);
+  if (g.x < 0 || !same_shape(g.x, g.m12) || is_const(g.x)) return false;
+  g.b_x_pos = pos == 1 ? 2 : 1;   // pos is m12's position
+  g.m13 = out_t(i + 1);
+  // C: MUL(mean, m12)
+  g.mean = other_in(i + 2, g.m12, &pos);
+  if (g.mean < 0 || !per_row(g.mean, R) || is_const(g.mean)) return false;
+  g.c_mean_pos = pos == 1 ? 2 : 1;
+  g.m14 = out_t(i + 2);
+  // D: SUB(beta, m14)
+  if (in_t(i + 3, 1) != g.m14) return false;
+  g.beta = in_t(i + 3, 0);
+  if (!per_col(g.beta, C) || !is_const(g.beta)) return false;
+  g.s15 = out_t(i + 3);
+  // E: ADD(m13, s15)
+  if (in_t(i + 4, 0) == g.m13 && in_t(i + 4, 1) == g.s15) g.e_m13_pos = 1;
+  else if (in_t(i + 4, 1) == g.m13 && in_t(i + 4, 0) == g.s15) g.e_m13_pos = 2;
+  else return false;
+  g.out = out_t(i + 4);
+  if (!same_shape(g.out, g.m12) || !same_shape(g.m13, g.m12) || !same_shape(g.m14, g.m12) ||
+      !same_shape(g.s15, g.m12))
+    return false;
+  const int ts[] = {g.x, g.rs, g.gamma, g.mean, g.beta, g.out, g.m12, g.m13, g.m14, g.s15};
+  for (int t : ts)
+    if (!is_int8(t)) return false;
+  if (!private_to(g.m12, 2) || !private_to(g.m13, 1) || !private_to(g.m14, 1) ||
+      !private_to(g.s15, 1))
+    return false;
+  // parameters from the kernels' Prepare
+  const Reg* ra = reg_of(g.m12, kAamlMul);
+  const Reg* rb = reg_of(g.m13, kAamlMul);
+  const Reg* rc = reg_of(g.m14, kAamlMul);
+  const Reg* rd = reg_of(g.s15, kAamlSub);
+  const Reg* re = reg_of(g.out, kAamlAdd);
+  OutQ o;
+  if (!ra || !rb || !rc || !rd || !re || !mul_outq(&o, *ra) || !mul_outq(&o, *rb) ||
+      !mul_outq(&o, *rc) || !addlike_outq(&o, *rd) || !addlike_outq(&o, *re))
+    return false;
+  return add_group(g);
+}
+
+// SQD_MEAN at op i: SQUARED_DIFFERENCE(x, mean), MEAN(last axis).
+bool try_sqd_mean(int i) {
+  using namespace tflite;
+  if (!is_op(i, BuiltinOperator_SQUARED_DIFFERENCE, 2) || !is_op(i + 1, BuiltinOperator_MEAN, 2))
+    return false;
+  Group g = {};
+  g.kind = kSqdMean;
+  g.first = (int16_t)i;
+  g.last = (int16_t)(i + 1);
+  const int sq = out_t(i);
+  const int C = last_dim(sq);
+  if (C < 1 || C > kMaxDepth) return false;
+  const long R = flat(sq) / C;
+  if (R < 1 || R > kMaxRows) return false;
+  const int a = in_t(i, 0), b = in_t(i, 1);
+  if (same_shape(a, sq) && per_row(b, R)) {
+    g.x = a; g.mean = b; g.sqd_x_pos = 1;
+  } else if (same_shape(b, sq) && per_row(a, R)) {
+    g.x = b; g.mean = a; g.sqd_x_pos = 2;
+  } else {
+    return false;
+  }
+  if (in_t(i + 1, 0) != sq || !private_to(sq, 1)) return false;
+  // axis: one constant int32 equal to the last dimension (or -1)
+  const int ax = in_t(i + 1, 1);
+  if (!is_const(ax) || flat(ax) != 1 || tensor(ax)->type() != TensorType_INT32) return false;
+  const flatbuffers::Vector<uint8_t>* ab = g_graph.model->buffers()->Get(tensor(ax)->buffer())->data();
+  if (ab->size() < 4) return false;
+  int32_t axis;
+  memcpy(&axis, ab->data(), 4);
+  if (axis != -1 && axis != rank(sq) - 1) return false;
+  g.out = out_t(i + 1);
+  if (flat(g.out) != R) return false;
+  const int ts[] = {g.x, g.mean, sq, g.out};
+  for (int t : ts)
+    if (!is_int8(t)) return false;
+  const Reg* rs = reg_of(sq, kAamlSqDiff);
+  const Reg* rm = reg_of(g.out, kAamlMean);
+  OutQ o;
+  if (!rs || !rm || !addlike_outq(&o, *rs) || rm->mean_num_axis != 1) return false;
+  // EvalIntegerMean takes QuantizedMeanOrSum only when the quantization differs.
+  if (rm->mean_in_zp == rm->mean_out_zp && rm->mean_in_scale == rm->mean_out_scale) return false;
+  return add_group(g);
+}
+
+// ATTN at op i: MUL(x, k1), ADD(., mask), ADD(., k2), SOFTMAX.
+bool try_attn(int i) {
+  using namespace tflite;
+  if (!is_op(i, BuiltinOperator_MUL, 2) || !is_op(i + 1, BuiltinOperator_ADD, 2) ||
+      !is_op(i + 2, BuiltinOperator_ADD, 2) || opcode(i + 3) != BuiltinOperator_SOFTMAX ||
+      n_in(i + 3) != 1 || n_out(i + 3) != 1)
+    return false;
+  Group g = {};
+  g.kind = kAttn;
+  g.first = (int16_t)i;
+  g.last = (int16_t)(i + 3);
+  const int a1 = out_t(i);
+  const int C = last_dim(a1);
+  if (C < 1 || C > kMaxDepth) return false;
+  {
+    const int a = in_t(i, 0), b = in_t(i, 1);
+    if (flat(b) == 1 && is_const(b) && same_shape(a, a1)) {
+      g.x = a; g.k1 = b; g.mul_x_pos = 1;
+    } else if (flat(a) == 1 && is_const(a) && same_shape(b, a1)) {
+      g.x = b; g.k1 = a; g.mul_x_pos = 2;
+    } else {
+      return false;
+    }
+  }
+  int8_t pos;
+  g.mask = other_in(i + 1, a1, &pos);
+  if (g.mask < 0 || !col_broadcast(g.mask, C)) return false;
+  g.add_a1_pos = pos;
+  const int a2 = out_t(i + 1);
+  g.k2 = other_in(i + 2, a2, &pos);
+  if (g.k2 < 0 || flat(g.k2) != 1 || !is_const(g.k2)) return false;
+  g.add2_a2_pos = pos;
+  const int a3 = out_t(i + 2);
+  if (in_t(i + 3, 0) != a3) return false;
+  g.out = out_t(i + 3);
+  if (!same_shape(a2, a1) || !same_shape(a3, a1) || !same_shape(g.out, a1)) return false;
+  const int ts[] = {g.x, g.k1, g.mask, g.k2, a1, a2, a3, g.out};
+  for (int t : ts)
+    if (!is_int8(t)) return false;
+  if (!private_to(a1, 1) || !private_to(a2, 1) || !private_to(a3, 1)) return false;
+  g.m12 = a1;   // keep the intermediates for reg lookups at run time
+  g.m13 = a2;
+  g.m14 = a3;
+  if (!reg_of(a1, kAamlMul) || !reg_of(a2, kAamlAdd) || !reg_of(a3, kAamlAdd) ||
+      !reg_of(g.out, kAamlSoftmax))
+    return false;
+  return add_group(g);
+}
+
+void build_plan() {
+  g_st.planned = true;
+  memset(g_role, 0, sizeof(g_role));
+  g_st.num_groups = 0;
+  for (int t = 0; t < kMaxTensors; ++t) g_op_of_out[t] = -1;
+  if (!kFusionBuilt) return;
+  g_graph.model = tflite::GetModel(g_model);
+  if (g_graph.model == nullptr || g_graph.model->subgraphs() == nullptr ||
+      g_graph.model->subgraphs()->size() != 1)
+    return;
+  g_graph.sg = g_graph.model->subgraphs()->Get(0);
+  if (g_graph.sg->operators() == nullptr || g_graph.sg->tensors() == nullptr) return;
+  g_graph.nops = (int)g_graph.sg->operators()->size();
+  g_graph.ntensors = (int)g_graph.sg->tensors()->size();
+  if (g_graph.nops > kMaxOps || g_graph.ntensors > kMaxTensors) return;
+  memset(g_graph.uses, 0, sizeof(g_graph.uses));
+  memset(g_graph.graph_output, 0, sizeof(g_graph.graph_output));
+  for (int op = 0; op < g_graph.nops; ++op) {
+    for (int i = 0; i < n_in(op); ++i) {
+      const int t = in_t(op, i);
+      if (t >= 0 && g_graph.uses[t] < 255) g_graph.uses[t]++;
+    }
+    for (int i = 0; i < n_out(op); ++i) {
+      const int t = op_at(op)->outputs()->Get(i);
+      if (t >= 0) g_op_of_out[t] = (int16_t)op;
+    }
+  }
+  if (g_graph.sg->outputs())
+    for (int t : *g_graph.sg->outputs())
+      if (t >= 0) g_graph.graph_output[t] = true;
+
+  for (int op = 0; op < g_graph.nops; ++op) {
+    if (g_role[op] != 0) continue;
+    if (try_ln_tail(op)) { aaml_fusion_stats.ln_tail++; continue; }
+    if (try_sqd_mean(op)) { aaml_fusion_stats.sqd_mean++; continue; }
+    if (try_attn(op)) { aaml_fusion_stats.attn++; continue; }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fused kernels. Return false (nothing written) when the run-time tensors do
+// not match the plan; the ops then run one by one.
+// ---------------------------------------------------------------------------
+TfLiteEvalTensor* T(TfLiteContext* ctx, int t) { return ctx->GetEvalTensor(ctx, t); }
+
+long eval_flat(const TfLiteEvalTensor* e) {
+  if (e == nullptr || e->dims == nullptr) return -1;
+  long n = 1;
+  for (int i = 0; i < e->dims->size; ++i) n *= e->dims->data[i];
+  return n;
+}
+int eval_last(const TfLiteEvalTensor* e) {
+  return e->dims->size ? e->dims->data[e->dims->size - 1] : 1;
+}
+
+// memmove-style row order: forward when the output starts at or before the
+// input, backward otherwise (see the file header).
+inline bool rows_backward(const void* out, const void* in) {
+  return (uintptr_t)out > (uintptr_t)in;
+}
+
+// LN_TAIL passes. Each loop keeps only its own OutQ live, so nothing spills,
+// and the shift direction is a template argument.
+template <bool kL>
+inline int32_t outq_t(int32_t raw, const OutQ& o) {
+  return fast_clamp(wrap_add(fast_mbqm<kL>(raw, o.q), o.ofs), o.lo, o.hi, o.range);
+}
+
+// m12[c] = MUL(rs, gamma[c]); returns the min / max m12 of the row.
+template <bool kL>
+void ln_m12_row(int8_t* m12, const int32_t* gpos, int32_t rsv, int C, OutQ q, int* lo, int* hi) {
+  int mn = 127, mx = -128;
+  for (int c = 0; c < C; ++c) {
+    const int32_t v = outq_t<kL>(rsv * gpos[c], q);
+    m12[c] = (int8_t)v;
+    mn = v < mn ? v : mn;
+    mx = v > mx ? v : mx;
+  }
+  *lo = mn;
+  *hi = mx;
+}
+
+// l14[v] = SUB's scaled m14 for m12 == v, v in [lo, hi].
+template <bool kL>
+void ln_l14(int32_t* l14, const int32_t* tm14, int32_t mv, int32_t c_m_off, int lo, int hi, OutQ q) {
+  for (int v = lo; v <= hi; ++v) l14[v] = tm14[outq_t<kL>(mv * (c_m_off + v), q)];
+}
+
+// p[c] = ADD's scaled s15 = scaled(SUB(beta[c], m14[c])).
+template <bool kL>
+void ln_p_row(int32_t* p, const int8_t* m12, const int32_t* l14, const int32_t* sbeta,
+              const int32_t* ts15, int C, OutQ q) {
+  for (int c = 0; c < C; ++c) p[c] = ts15[outq_t<kL>(sbeta[c] - l14[m12[c]], q)];
+}
+
+// out[c] = ADD(scaled(MUL(x[c], m12[c])), p[c]).
+template <bool kLb, bool kLe>
+void ln_out_row(int8_t* o, const int8_t* xr, const int8_t* m12, const int32_t* p,
+                const int32_t* tm13, int32_t b_x_off, int32_t b_m_off, int C, OutQ qb, OutQ qe) {
+  for (int c = 0; c < C; ++c) {
+    const int32_t m13 = outq_t<kLb>((b_x_off + xr[c]) * (b_m_off + m12[c]), qb);
+    o[c] = (int8_t)outq_t<kLe>(tm13[m13] + p[c], qe);
+  }
+}
+
+void ln_m12_any(int8_t* m12, const int32_t* gpos, int32_t rsv, int C, const OutQ& q, int* lo,
+                int* hi, bool left) {
+  if (left) ln_m12_row<true>(m12, gpos, rsv, C, q, lo, hi);
+  else ln_m12_row<false>(m12, gpos, rsv, C, q, lo, hi);
+}
+
+bool run_ln_tail(TfLiteContext* ctx, const Group& g) {
+  TfLiteEvalTensor *ex = T(ctx, g.x), *ers = T(ctx, g.rs), *eg = T(ctx, g.gamma),
+                   *em = T(ctx, g.mean), *eb = T(ctx, g.beta), *eo = T(ctx, g.out);
+  if (!ex || !ers || !eg || !em || !eb || !eo) return false;
+  const int C = eval_last(ex);
+  const long n = eval_flat(ex);
+  if (C < 1 || C > kMaxDepth || n % C != 0) return false;
+  const long R = n / C;
+  if (R > kMaxRows || eval_flat(eo) != n || eval_flat(ers) != R || eval_flat(em) != R ||
+      eval_flat(eg) != C || eval_flat(eb) != C)
+    return false;
+  const Reg& ra = *reg_of(g.m12, kAamlMul);
+  const Reg& rb = *reg_of(g.m13, kAamlMul);
+  const Reg& rc = *reg_of(g.m14, kAamlMul);
+  const Reg& rd = *reg_of(g.s15, kAamlSub);
+  const Reg& re = *reg_of(g.out, kAamlAdd);
+  OutQ qa, qb, qc, qd, qe;
+  if (!mul_outq(&qa, ra) || !mul_outq(&qb, rb) || !mul_outq(&qc, rc) || !addlike_outq(&qd, rd) ||
+      !addlike_outq(&qe, re))
+    return false;
+  // SUB and ADD come from ...SmallerThanOneExp: never a left shift (outq_init).
+  if (qd.q.left || qe.q.left) return false;
+
+  // Offsets by operand role.
+  const int32_t a_rs_off = g.a_rs_pos == 1 ? ra.in1_off : ra.in2_off;
+  const int32_t a_g_off = g.a_rs_pos == 1 ? ra.in2_off : ra.in1_off;
+  const int32_t b_x_off = g.b_x_pos == 1 ? rb.in1_off : rb.in2_off;
+  const int32_t b_m_off = g.b_x_pos == 1 ? rb.in2_off : rb.in1_off;
+  const int32_t c_mean_off = g.c_mean_pos == 1 ? rc.in1_off : rc.in2_off;
+  const int32_t c_m_off = g.c_mean_pos == 1 ? rc.in2_off : rc.in1_off;
+
+  static int32_t gpos[kMaxDepth], sbeta[kMaxDepth], prow[kMaxDepth];
+  static int32_t t_m14[256], t_m13[256], t_s15[256], l14_buf[256];
+  static int8_t rs_l[kMaxRows], mean_l[kMaxRows], row[kMaxDepth];
+  // m12 depends on the row only through rs: one row per distinct rs value.
+  static int8_t m12_rows[256][kMaxDepth];
+  int16_t m12_slot[256];
+  int8_t m12_lo[256], m12_hi[256];
+  const int8_t* gamma = (const int8_t*)eg->data.raw;
+  const int8_t* beta = (const int8_t*)eb->data.raw;
+  int32_t t_beta[256];
+  build_scaled(t_beta, rd, 1);         // SUB input 1 = beta
+  build_scaled(t_m14, rd, 2);          // SUB input 2 = m14
+  build_scaled(t_m13, re, g.e_m13_pos);
+  build_scaled(t_s15, re, g.e_m13_pos == 1 ? 2 : 1);
+  for (int c = 0; c < C; ++c) {
+    gpos[c] = a_g_off + gamma[c];
+    sbeta[c] = t_beta[beta[c] + 128];
+  }
+  memcpy(rs_l, ers->data.raw, (size_t)R);
+  memcpy(mean_l, em->data.raw, (size_t)R);
+  for (int i = 0; i < 256; ++i) m12_slot[i] = -1;
+  int num_slots = 0;
+
+  const int8_t* x = (const int8_t*)ex->data.raw;
+  int8_t* out = (int8_t*)eo->data.raw;
+  const int32_t* tm14 = t_m14 + 128;
+  const int32_t* tm13 = t_m13 + 128;
+  const int32_t* ts15 = t_s15 + 128;
+  int32_t* l14 = l14_buf + 128;
+  const bool back = rows_backward(out, x);
+  int prev_slot = -1, prev_mean = 1000;   // p row cache: same (rs, mean) as the last row
+  for (long k = 0; k < R; ++k) {
+    const long r = back ? R - 1 - k : k;
+    const int rsk = rs_l[r] + 128;
+    int slot = m12_slot[rsk];
+    if (slot < 0) {
+      slot = m12_slot[rsk] = (int16_t)num_slots++;
+      int lo, hi;
+      ln_m12_any(m12_rows[slot], gpos, a_rs_off + rs_l[r], C, qa, &lo, &hi, qa.q.left);
+      m12_lo[slot] = (int8_t)lo;
+      m12_hi[slot] = (int8_t)hi;
+    }
+    const int8_t* m12 = m12_rows[slot];
+    if (slot != prev_slot || mean_l[r] != prev_mean) {
+      const int32_t mv = c_mean_off + mean_l[r];
+      if (qc.q.left) ln_l14<true>(l14, tm14, mv, c_m_off, m12_lo[slot], m12_hi[slot], qc);
+      else ln_l14<false>(l14, tm14, mv, c_m_off, m12_lo[slot], m12_hi[slot], qc);
+      ln_p_row<false>(prow, m12, l14, sbeta, ts15, C, qd);
+      prev_slot = slot;
+      prev_mean = mean_l[r];
+    }
+    if (qb.q.left)
+      ln_out_row<true, false>(row, x + r * C, m12, prow, tm13, b_x_off, b_m_off, C, qb, qe);
+    else
+      ln_out_row<false, false>(row, x + r * C, m12, prow, tm13, b_x_off, b_m_off, C, qb, qe);
+    memcpy(out + r * C, row, (size_t)C);
+  }
+  return true;
+}
+
+bool run_sqd_mean(TfLiteContext* ctx, const Group& g) {
+  TfLiteEvalTensor *ex = T(ctx, g.x), *em = T(ctx, g.mean), *eo = T(ctx, g.out);
+  if (!ex || !em || !eo) return false;
+  const int C = eval_last(ex);
+  const long n = eval_flat(ex);
+  if (C < 1 || C > kMaxDepth || n % C != 0) return false;
+  const long R = n / C;
+  if (R > kMaxRows || eval_flat(em) != R || eval_flat(eo) != R) return false;
+  const int sq = out_t(g.first);
+  const Reg& rs = *reg_of(sq, kAamlSqDiff);
+  const Reg& rm = *reg_of(g.out, kAamlMean);
+  OutQ q;
+  if (!addlike_outq(&q, rs)) return false;
+  int32_t t_x[256], t_m[256];
+  build_scaled(t_x, rs, g.sqd_x_pos);
+  build_scaled(t_m, rs, g.sqd_x_pos == 1 ? 2 : 1);
+  const int8_t* x = (const int8_t*)ex->data.raw;
+  const int8_t* mean = (const int8_t*)em->data.raw;
+  static int8_t res[kMaxRows];
+  int32_t lut[256];
+  for (long r = 0; r < R; ++r) {
+    // SQD output for every x value with this row's mean: (s1 - s2)^2 is the
+    // same whichever input x is.
+    const int32_t sm = t_m[mean[r] + 128];
+    for (int v = 0; v < 256; ++v) {
+      const int32_t d = g.sqd_x_pos == 1 ? t_x[v] - sm : sm - t_x[v];
+      lut[v] = outq(d * d, q);
+    }
+    const int8_t* xr = x + r * C;
+    int32_t sum = 0;
+    for (int c = 0; c < C; ++c) sum += lut[xr[c] + 128];
+    res[r] = fast_mean_quantize(sum, (size_t)C, rm.mean_in_zp, rm.mean_in_scale, rm.mean_out_zp,
+                                rm.mean_out_scale);
+  }
+  memcpy(eo->data.raw, res, (size_t)R);
+  return true;
+}
+
+bool run_attn(TfLiteContext* ctx, const Group& g) {
+  TfLiteEvalTensor *ex = T(ctx, g.x), *ek1 = T(ctx, g.k1), *emk = T(ctx, g.mask),
+                   *ek2 = T(ctx, g.k2), *eo = T(ctx, g.out);
+  if (!ex || !ek1 || !emk || !ek2 || !eo) return false;
+  const int C = eval_last(ex);
+  const long n = eval_flat(ex);
+  if (C < 1 || C > kMaxDepth || n % C != 0 || eval_flat(eo) != n || eval_flat(emk) != C ||
+      eval_flat(ek1) != 1 || eval_flat(ek2) != 1)
+    return false;
+  const long rows = n / C;
+  const Reg& r1 = *reg_of(g.m12, kAamlMul);
+  const Reg& r2 = *reg_of(g.m13, kAamlAdd);
+  const Reg& r3 = *reg_of(g.m14, kAamlAdd);
+  const Reg& rsm = *reg_of(g.out, kAamlSoftmax);
+
+  // MUL by k1 and ADD of k2: int8 -> int8 tables (TFLM's functions).
+  const int8_t k1 = *(const int8_t*)ek1->data.raw;
+  const int8_t k2 = *(const int8_t*)ek2->data.raw;
+  int8_t f1[256], f3[256];
+  int32_t s_k2 = scaled_in(r3, g.add2_a2_pos == 1 ? 2 : 1, k2);
+  for (int v = -128; v <= 127; ++v) {
+    f1[v + 128] = (int8_t)(g.mul_x_pos == 1 ? ref_mul(r1, v, k1) : ref_mul(r1, k1, v));
+    const int32_t sv = scaled_in(r3, g.add2_a2_pos, v);
+    f3[v + 128] = (int8_t)ref_addlike_out(r3, g.add2_a2_pos == 1 ? sv + s_k2 : s_k2 + sv);
+  }
+  // ADD of the mask: one composite table per distinct mask value.
+  static int8_t mask_l[kMaxDepth];
+  static uint8_t lut_of_col[kMaxDepth];
+  static int8_t luts[kMaxMaskValues][256];
+  int8_t vals[kMaxMaskValues];
+  int nvals = 0;
+  memcpy(mask_l, emk->data.raw, (size_t)C);
+  int32_t t_a1[256];
+  build_scaled(t_a1, r2, g.add_a1_pos);
+  const int mask_pos = g.add_a1_pos == 1 ? 2 : 1;
+  for (int c = 0; c < C; ++c) {
+    int j = 0;
+    while (j < nvals && vals[j] != mask_l[c]) ++j;
+    if (j == nvals) {
+      if (nvals == kMaxMaskValues) return false;   // nothing written yet
+      vals[nvals++] = mask_l[c];
+      const int32_t sm = scaled_in(r2, mask_pos, mask_l[c]);
+      for (int v = 0; v < 256; ++v) {
+        const int32_t a2 = ref_addlike_out(r2, t_a1[f1[v] + 128] + sm);   // a1 + mask, ADD's sum
+        luts[j][v] = f3[a2 + 128];
+      }
+    }
+    lut_of_col[c] = (uint8_t)j;
+  }
+
+  tflite::SoftmaxParams sp = {};
+  sp.input_multiplier = rsm.sm_mult;
+  sp.input_left_shift = rsm.sm_left_shift;
+  sp.diff_min = rsm.sm_diff_min;
+  const int8_t* x = (const int8_t*)ex->data.raw;
+  int8_t* out = (int8_t*)eo->data.raw;
+  static int8_t v[kMaxDepth];
+  const bool back = rows_backward(out, x);
+  for (long k = 0; k < rows; ++k) {
+    const long r = back ? rows - 1 - k : k;
+    const int8_t* xr = x + r * C;
+    for (int c = 0; c < C; ++c) v[c] = luts[lut_of_col[c]][xr[c] + 128];
+    if (!fast_softmax_rows(sp, v, out + r * C, 1, C)) return false;   // cannot fail here
+  }
+  return true;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Registration (from the kernels' Prepare)
+// ---------------------------------------------------------------------------
+void aaml_fusion_register_arith(const TfLiteNode* node, AamlOpKind kind,
+                                const tflite::ArithmeticParams& p) {
+  Reg* r = reg_for(node, kind);
+  if (r == nullptr) return;
+  r->in1_off = p.input1_offset;
+  r->in2_off = p.input2_offset;
+  r->out_off = p.output_offset;
+  r->in1_mult = p.input1_multiplier;
+  r->in2_mult = p.input2_multiplier;
+  r->out_mult = p.output_multiplier;
+  r->in1_shift = p.input1_shift;
+  r->in2_shift = p.input2_shift;
+  r->out_shift = p.output_shift;
+  r->left_shift = p.left_shift;
+  r->act_min = p.quantized_activation_min;
+  r->act_max = p.quantized_activation_max;
+}
+
+void aaml_fusion_register_softmax(const TfLiteNode* node, const tflite::SoftmaxParams& p) {
+  Reg* r = reg_for(node, kAamlSoftmax);
+  if (r == nullptr) return;
+  r->sm_mult = p.input_multiplier;
+  r->sm_left_shift = p.input_left_shift;
+  r->sm_diff_min = p.diff_min;
+}
+
+void aaml_fusion_register_mean(const TfLiteNode* node, int32_t input_zp, float input_scale,
+                               int32_t output_zp, float output_scale, int num_axis) {
+  Reg* r = reg_for(node, kAamlMean);
+  if (r == nullptr) return;
+  r->mean_in_zp = input_zp;
+  r->mean_in_scale = input_scale;
+  r->mean_out_zp = output_zp;
+  r->mean_out_scale = output_scale;
+  r->mean_num_axis = num_axis;
+}
+
+// ---------------------------------------------------------------------------
+// Eval hook
+// ---------------------------------------------------------------------------
+bool aaml_fusion_eval(TfLiteContext* context, const TfLiteNode* node) {
+  if (!kFusionBuilt) return false;
+  if (!g_st.planned) build_plan();
+  if (node == nullptr || node->outputs == nullptr || node->outputs->size < 1) return false;
+  const int t = node->outputs->data[0];
+  if (t < 0 || t >= kMaxTensors) return false;
+  const int op = g_op_of_out[t];
+  if (op < 0 || g_role[op] == 0) return false;
+  Group& g = g_groups[g_group_of_op[op]];
+  if (g_role[op] == 2) {             // member: skip only if the head fused
+    if (!g.done) return false;
+    if (op == g.last) g.done = false;
+    aaml_fusion_stats.skipped_ops++;
+    return true;
+  }
+  g.done = false;
+  if (!aaml_fusion_enabled) return false;
+  bool ok = false;
+  switch (g.kind) {
+    case kLnTail:  ok = run_ln_tail(context, g); break;
+    case kSqdMean: ok = run_sqd_mean(context, g); break;
+    case kAttn:    ok = run_attn(context, g); break;
+  }
+  if (!ok) return false;
+  g.done = true;
+  aaml_fusion_stats.fused_calls++;
+  return true;
+}
+
+#endif  // TFLM_MODEL_ENABLED

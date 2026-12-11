@@ -27,6 +27,10 @@
 #include "npu_api.h"
 #define HOST_HAS_NPU_API 1
 #endif
+#if __has_include("fusion.h")
+#include "fusion.h"
+#define HOST_HAS_FUSION 1
+#endif
 
 extern "C" {
 extern const uint8_t g_model[];
@@ -178,6 +182,9 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
 #ifdef HOST_HAS_NPU_API
   npu_reset_stats();
 #endif
+#ifdef HOST_HAS_FUSION
+  aaml_fusion_stats.fused_calls = aaml_fusion_stats.skipped_ops = 0;
+#endif
   if (interp.Invoke() != kTfLiteOk) {
     printf("invoke %u: Invoke failed after %u ops\n", id, dumper.ops_seen());
     return false;
@@ -192,6 +199,12 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
           npu_stats.fc.q8_runs + npu_stats.bmm.q8_runs,
           npu_stats.fc.run_errors + npu_stats.bmm.run_errors, npu_stats.fc.a_copies,
           npu_stats.fc.b_copies, npu_stats.bmm.a_copies, npu_stats.bmm.b_copies);
+#endif
+#ifdef HOST_HAS_FUSION
+  fprintf(stderr,
+          "invoke %u fusion: chains ln_tail %u sqd_mean %u attn %u, fused %u, skipped ops %u\n",
+          id, aaml_fusion_stats.ln_tail, aaml_fusion_stats.sqd_mean, aaml_fusion_stats.attn,
+          aaml_fusion_stats.fused_calls, aaml_fusion_stats.skipped_ops);
 #endif
   TfLiteTensor* out = interp.output(0);
   if (out == nullptr || out->type != kTfLiteFloat32 ||

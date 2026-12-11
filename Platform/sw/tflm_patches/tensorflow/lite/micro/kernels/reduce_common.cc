@@ -23,6 +23,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "fast_ops.h"  // AAML final project: fast int8 CPU kernels (Platform/sw/project)
+#include "fusion.h"    // AAML final project: fused int8 op chains (Platform/sw/project)
 #include "tensorflow/lite/micro/kernels/reduce.h"
 #include "tensorflow/lite/micro/micro_log.h"
 #include "tensorflow/lite/micro/micro_utils.h"
@@ -118,6 +119,12 @@ TfLiteStatus PrepareMeanOrSumHelper(TfLiteContext* context, TfLiteNode* node,
   TF_LITE_ENSURE_OK(
       context,
       PrepareSimple(context, node, &(op_data->multiplier), &(op_data->shift)));
+  // AAML final project: register the int8 MEAN parameters with fusion.h.
+  if (input->type == kTfLiteInt8) {
+    aaml_fusion_register_mean(node, op_data->input_zp, op_data->input_scale,
+                              op_data->output_zp, op_data->output_scale,
+                              op_data->num_axis);
+  }
   // TODO(b/144955155): Support uint8_t(b/144955155) and int8_t(b/144955018)
   micro_context->DeallocateTempTfLiteTensor(input);
   micro_context->DeallocateTempTfLiteTensor(output);
@@ -254,6 +261,8 @@ TfLiteStatus EvalMeanHelper(TfLiteContext* context, TfLiteNode* node,
       }
     } break;
     case kTfLiteInt8: {
+      // AAML final project: done by a fused chain (fusion.h)?
+      if (aaml_fusion_eval(context, node)) return kTfLiteOk;
       TF_LITE_ENSURE_OK(
           context, EvalIntegerMean<int8_t>(context, node, num_axis, op_data,
                                            temp_index, resolved_axis));

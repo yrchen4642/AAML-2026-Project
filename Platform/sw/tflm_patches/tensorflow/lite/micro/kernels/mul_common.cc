@@ -22,6 +22,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "fast_ops.h"  // AAML final project: fast int8 CPU kernels (Platform/sw/project)
+#include "fusion.h"    // AAML final project: fused int8 op chains (Platform/sw/project)
 #include "tensorflow/lite/micro/kernels/mul.h"
 #include "tensorflow/lite/micro/memory_helpers.h"
 
@@ -84,22 +85,10 @@ TfLiteStatus CalculateOpDataMul(TfLiteContext* context, TfLiteNode* node,
   return kTfLiteOk;
 }
 
-TfLiteStatus MulPrepare(TfLiteContext* context, TfLiteNode* node) {
-  TFLITE_DCHECK(node->builtin_data != nullptr);
-  auto* params = reinterpret_cast<TfLiteMulParams*>(node->builtin_data);
-
-  TFLITE_DCHECK(node->user_data != nullptr);
-  OpDataMul* data = static_cast<OpDataMul*>(node->user_data);
-
-  return CalculateOpDataMul(context, node, params, data);
-}
-
-TfLiteStatus EvalMulQuantizedReference(TfLiteContext* context, TfLiteNode* node,
-                                       const OpDataMul* data,
-                                       const TfLiteEvalTensor* input1,
-                                       const TfLiteEvalTensor* input2,
-                                       TfLiteEvalTensor* output) {
-  tflite::ArithmeticParams op_params = {};
+// AAML final project: the quantized ArithmeticParams, shared by
+// EvalMulQuantizedReference and the fusion registration in MulPrepare.
+static void AamlMulQuantParams(const OpDataMul* data,
+                               tflite::ArithmeticParams& op_params) {
   op_params.quantized_activation_min = data->output_activation_min;
   op_params.quantized_activation_max = data->output_activation_max;
   op_params.float_activation_max = data->output_activation_max_f32;
@@ -108,6 +97,34 @@ TfLiteStatus EvalMulQuantizedReference(TfLiteContext* context, TfLiteNode* node,
   op_params.output_offset = data->output_zero_point;
   op_params.output_multiplier = data->output_multiplier;
   op_params.output_shift = data->output_shift;
+}
+
+TfLiteStatus MulPrepare(TfLiteContext* context, TfLiteNode* node) {
+  TFLITE_DCHECK(node->builtin_data != nullptr);
+  auto* params = reinterpret_cast<TfLiteMulParams*>(node->builtin_data);
+
+  TFLITE_DCHECK(node->user_data != nullptr);
+  OpDataMul* data = static_cast<OpDataMul*>(node->user_data);
+
+  TF_LITE_ENSURE_OK(context, CalculateOpDataMul(context, node, params, data));
+  // AAML final project: register the int8 parameters with fusion.h.
+  tflite::ArithmeticParams op_params = {};
+  AamlMulQuantParams(data, op_params);
+  aaml_fusion_register_arith(node, kAamlMul, op_params);
+  return kTfLiteOk;
+}
+
+TfLiteStatus EvalMulQuantizedReference(TfLiteContext* context, TfLiteNode* node,
+                                       const OpDataMul* data,
+                                       const TfLiteEvalTensor* input1,
+                                       const TfLiteEvalTensor* input2,
+                                       TfLiteEvalTensor* output) {
+  // AAML final project: done by a fused chain (fusion.h)?
+  if (output->type == kTfLiteInt8 && aaml_fusion_eval(context, node)) {
+    return kTfLiteOk;
+  }
+  tflite::ArithmeticParams op_params = {};
+  AamlMulQuantParams(data, op_params);
 
   bool need_broadcast = reference_ops::ProcessBroadcastShapes(
       tflite::micro::GetTensorShape(input1),

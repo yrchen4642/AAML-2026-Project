@@ -22,6 +22,7 @@
 #include "tensorflow/lite/kernels/internal/reference/process_broadcast_shapes.h"
 #include "tensorflow/lite/kernels/internal/reference/reduce.h"
 #include "tensorflow/lite/kernels/internal/reference/softmax.h"
+#include "tensorflow/lite/kernels/internal/reference/transpose.h"
 #include "tensorflow/lite/kernels/internal/reference/sub.h"
 
 using namespace tflite;
@@ -291,6 +292,35 @@ static void test_mean(std::vector<int> d, Q in, Q out, const char* tag = "") {
   report(used && bad == 0, msg);
 }
 
+// expect_used: 1 must be handled, 0 must not, -1 either (then exact if handled).
+static void test_transpose(std::vector<int> d, std::vector<int> perm, int expect_used,
+                           const char* tag = "") {
+  const int n = (int)d.size();
+  const RuntimeShape s = shape(d);
+  std::vector<int> od(n);
+  for (int i = 0; i < n; ++i) od[i] = d[perm[i]];
+  const RuntimeShape os = shape(od);
+  TransposeParams p;
+  p.perm_count = (int8_t)n;
+  for (int i = 0; i < n; ++i) p.perm[i] = perm[i];
+  const std::vector<int8_t> x = rand_tensor(s);
+  std::vector<int8_t> r(s.FlatSize()), f(s.FlatSize(), 0x55);
+  reference_ops::Transpose(p, s, x.data(), os, r.data());
+  const bool used = fast_transpose_int8(p, s, x.data(), os, f.data());
+  int bad = 0;
+  bool untouched = true;
+  for (size_t i = 0; i < r.size(); ++i) {
+    bad += r[i] != f[i];
+    untouched = untouched && f[i] == 0x55;
+  }
+  char msg[200], ps[40] = "";
+  for (int i = 0; i < n; ++i) snprintf(ps + strlen(ps), sizeof ps - strlen(ps), "%d", perm[i]);
+  snprintf(msg, sizeof msg, "TRANSPOSE %s %s perm=%s used=%d (%d mismatches)", tag,
+           shape_str(s).c_str(), ps, used, bad);
+  const bool ok = used ? bad == 0 && expect_used != 0 : untouched && expect_used != 1;
+  report(ok, msg);
+}
+
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
   g_verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -372,6 +402,26 @@ int main(int argc, char** argv) {
     bool untouched = true;
     for (int8_t v : out) untouched = untouched && v == 0x55;
     report(!used && untouched, "ADD rank 5 returns false, output untouched");
+  }
+
+  // ---- TRANSPOSE ----
+  printf("== TRANSPOSE\n");
+  test_transpose({1, 125, 8, 64}, {0, 2, 1, 3}, 1, "#19");
+  test_transpose({1, 8, 125, 64}, {0, 2, 1, 3}, 1, "#32");
+  test_transpose({4, 5, 6}, {0, 1, 2}, 1, "identity");
+  test_transpose({4, 5, 6}, {2, 1, 0}, 0, "last moves");
+  test_transpose({3, 4, 2}, {1, 0, 2}, 0, "block < 8");
+  test_transpose({2, 3, 4, 5, 8}, {3, 1, 0, 2, 4}, 1, "rank 5");
+  for (int t = 0; t < 300; ++t) {
+    const int n = rnd(1, 5);   // RuntimeShape holds at most 5 dims
+    std::vector<int> d(n), perm(n);
+    for (int i = 0; i < n; ++i) {
+      d[i] = rnd(1, n > 4 ? 4 : 9);
+      perm[i] = i;
+    }
+    std::shuffle(perm.begin(), perm.end(), rng);
+    if (rnd(0, 1)) std::sort(perm.begin() + rnd(0, n), perm.end());   // keep a tail in place
+    test_transpose(d, perm, -1, "rnd");
   }
 
   printf("\nfast ops test: %d / %d passed\n", tests - fails, tests);

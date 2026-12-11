@@ -1,0 +1,63 @@
+// =============================================================================
+// fusion.h  —  AAML 2026 Final Project: bit-exact fusion of BERT int8 op chains
+// =============================================================================
+// Three chains of consecutive int8 ops are computed in one pass by the first
+// op of the chain; the other ops of the chain then return without doing
+// anything (NPU_README.md section 13):
+//
+//   LN_TAIL   MUL(rs[R,1], gamma[C]) -> MUL(x, .) , MUL(mean[R,1], .)
+//             -> SUB(beta[C], .) -> ADD           (second half of LayerNorm)
+//   SQD_MEAN  SQUARED_DIFFERENCE(x, mean[R,1]) -> MEAN(last axis)
+//   ATTN      MUL(scores, scalar) -> ADD(., mask[C]) -> ADD(., scalar) -> SOFTMAX
+//
+// Every intermediate value is rounded to int8 exactly as the TFLM reference
+// kernel does it, with the parameters the kernels computed in their own
+// Prepare (registered through the aaml_fusion_register_* calls below), so the
+// result is byte-identical to running the ops one by one. A chain is fused
+// only when the model graph proves it safe: the ops are consecutive, every
+// intermediate tensor is used only inside the chain, the shapes and types fit
+// and the parameters are inside what fast_math.h handles. Anything else runs
+// unfused.
+//
+// -DAAML_NO_FUSION disables it at build time; aaml_fusion_enabled at run time.
+// =============================================================================
+#ifndef AAML_FUSION_H
+#define AAML_FUSION_H
+
+#include <stdint.h>
+
+#include "tensorflow/lite/c/common.h"
+#include "tensorflow/lite/kernels/internal/types.h"
+
+enum AamlOpKind {
+  kAamlNone = 0,
+  kAamlMul,
+  kAamlAdd,
+  kAamlSub,
+  kAamlSqDiff,
+  kAamlSoftmax,
+  kAamlMean,
+};
+
+// Called at the end of each patched kernel's Prepare, with the parameters its
+// Eval will use (the same ArithmeticParams / SoftmaxParams / MEAN data).
+void aaml_fusion_register_arith(const TfLiteNode* node, AamlOpKind kind,
+                                const tflite::ArithmeticParams& params);
+void aaml_fusion_register_softmax(const TfLiteNode* node, const tflite::SoftmaxParams& params);
+void aaml_fusion_register_mean(const TfLiteNode* node, int32_t input_zp, float input_scale,
+                               int32_t output_zp, float output_scale, int num_axis);
+
+// Called first thing in each patched kernel's int8 Eval. true: the op is done
+// (it computed its whole chain, or an earlier op of its chain already did);
+// the kernel returns kTfLiteOk. false: run the op as usual.
+bool aaml_fusion_eval(TfLiteContext* context, const TfLiteNode* node);
+
+// Run-time switch (default true) and counters for the report.
+extern bool aaml_fusion_enabled;
+struct AamlFusionStats {
+  uint32_t ln_tail, sqd_mean, attn;   // chains found in the model
+  uint32_t fused_calls, skipped_ops;  // since the last reset
+};
+extern AamlFusionStats aaml_fusion_stats;
+
+#endif  // AAML_FUSION_H

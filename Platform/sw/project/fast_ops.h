@@ -17,6 +17,7 @@
 #ifndef PROJECT_FAST_OPS_H_
 #define PROJECT_FAST_OPS_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "tensorflow/lite/kernels/internal/types.h"
@@ -53,6 +54,21 @@ bool fast_mul_int8(const tflite::ArithmeticParams& params,
 bool fast_softmax_int8(const tflite::SoftmaxParams& params,
                        const tflite::RuntimeShape& input_shape, const int8_t* input_data,
                        const tflite::RuntimeShape& output_shape, int8_t* output_data);
+// The same on outer_size rows of depth values (used by fusion.cc). Input and
+// output must not overlap.
+bool fast_softmax_rows(const tflite::SoftmaxParams& params, const int8_t* input_data,
+                       int8_t* output_data, int outer_size, int depth);
+
+// reference_ops::Transpose for int8 when the last dimensions keep their
+// place (perm[i] == i at the end) and span at least 8 bytes: whole blocks
+// are copied instead of single elements. Input and output must not overlap.
+bool fast_transpose_int8(const tflite::TransposeParams& params,
+                         const tflite::RuntimeShape& input_shape, const int8_t* input_data,
+                         const tflite::RuntimeShape& output_shape, int8_t* output_data);
+
+// One MEAN output from its int32 sum: QuantizedMeanOrSum's per-output float code.
+int8_t fast_mean_quantize(int32_t sum, size_t num_elements_in_axis, int32_t input_zero_point,
+                          float input_scale, int32_t output_zero_point, float output_scale);
 
 // reference_ops::QuantizedMeanOrSum<int8_t, int32_t> with compute_sum = false
 // (MEAN), when the only reduced axis is the last one.

@@ -25,6 +25,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/op_macros.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "fast_ops.h"  // AAML final project: fast int8 CPU kernels (Platform/sw/project)
+#include "fusion.h"    // AAML final project: fused int8 op chains (Platform/sw/project)
 #include "tensorflow/lite/micro/micro_log.h"
 
 namespace tflite {
@@ -62,6 +63,15 @@ void SoftmaxQuantized(const TfLiteEvalTensor* input, TfLiteEvalTensor* output,
   }
 }
 
+// AAML final project: SoftmaxPrepare, then register the parameters with
+// fusion.h (used only for int8 -> int8, which fusion.cc checks).
+TfLiteStatus AamlSoftmaxPrepare(TfLiteContext* context, TfLiteNode* node) {
+  TF_LITE_ENSURE_OK(context, SoftmaxPrepare(context, node));
+  aaml_fusion_register_softmax(node,
+                               *static_cast<SoftmaxParams*>(node->user_data));
+  return kTfLiteOk;
+}
+
 TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
   const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
   TfLiteEvalTensor* output = tflite::micro::GetEvalOutput(context, node, 0);
@@ -80,6 +90,11 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
     }
     case kTfLiteInt8:
     case kTfLiteInt16: {
+      // AAML final project: done by a fused chain (fusion.h)?
+      if (input->type == kTfLiteInt8 && output->type == kTfLiteInt8 &&
+          aaml_fusion_eval(context, node)) {
+        return kTfLiteOk;
+      }
       SoftmaxQuantized(input, output, op_data);
       return kTfLiteOk;
     }
@@ -92,7 +107,7 @@ TfLiteStatus SoftmaxEval(TfLiteContext* context, TfLiteNode* node) {
 }  // namespace
 
 TfLiteRegistration Register_SOFTMAX() {
-  return tflite::micro::RegisterOp(SoftmaxInit, SoftmaxPrepare, SoftmaxEval);
+  return tflite::micro::RegisterOp(SoftmaxInit, AamlSoftmaxPrepare, SoftmaxEval);
 }
 
 }  // namespace tflite

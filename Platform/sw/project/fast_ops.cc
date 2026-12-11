@@ -25,6 +25,7 @@
 #include "fast_ops.h"
 
 #include <stddef.h>
+#include <string.h>
 
 #include "fast_math.h"
 #include "tensorflow/lite/kernels/internal/common.h"
@@ -314,6 +315,7 @@ struct SoftmaxTable {
   int left_shift, diff_min;
   int32_t exp0[256];  // exp_on_negative_values(...).raw()
   int32_t acc[256];   // Rescale<12>(exp).raw(), 0 when skipped
+  int ncut;           // exp0[d] >= 0 exactly for d < ncut
 };
 SoftmaxTable g_sm;
 
@@ -336,6 +338,8 @@ const SoftmaxTable& softmax_table(int32_t mult, int left_shift, int diff_min) {
       g_sm.acc[d] = 0;
     }
   }
+  g_sm.ncut = 0;
+  while (g_sm.ncut < 256 && g_sm.exp0[g_sm.ncut] >= 0) ++g_sm.ncut;
   g_sm.mult = mult;
   g_sm.left_shift = left_shift;
   g_sm.diff_min = diff_min;
@@ -354,6 +358,12 @@ bool fast_softmax_int8(const tflite::SoftmaxParams& params, const RuntimeShape& 
   const int outer_size =
       tflite::MatchingFlatSizeSkipDim(input_shape, trailing_dim, output_shape);
   const int depth = tflite::MatchingDim(input_shape, trailing_dim, output_shape, trailing_dim);
+  return fast_softmax_rows(params, input_data, output_data, outer_size, depth);
+}
+
+bool fast_softmax_rows(const tflite::SoftmaxParams& params, const int8_t* input_data,
+                       int8_t* output_data, int outer_size, int depth) {
+  if (!kFastOpsEnabled) return false;
   // exp_on_negative_values(0) is 1.0 > 0, so exp0 >= 0 marks the used entries.
   const SoftmaxTable& t =
       softmax_table(params.input_multiplier, params.input_left_shift, params.diff_min);
@@ -361,8 +371,11 @@ bool fast_softmax_int8(const tflite::SoftmaxParams& params, const RuntimeShape& 
   for (int i = 0; i < outer_size; ++i) {
     const int8_t* in = input_data + (size_t)i * depth;
     int8_t* out = output_data + (size_t)i * depth;
-    int32_t max_in_row = -128;
-    for (int c = 0; c < depth; ++c) max_in_row = in[c] > max_in_row ? in[c] : max_in_row;
+    int32_t max_in_row = -128, min_in_row = 127;
+    for (int c = 0; c < depth; ++c) {
+      max_in_row = in[c] > max_in_row ? in[c] : max_in_row;
+      min_in_row = in[c] < min_in_row ? in[c] : min_in_row;
+    }
 
     int32_t sum = 0;  // FixedPointAccum raw: gemmlowp's + is a plain add
     for (int c = 0; c < depth; ++c) sum += t.acc[max_in_row - in[c]];
@@ -371,34 +384,31 @@ bool fast_softmax_int8(const tflite::SoftmaxParams& params, const RuntimeShape& 
     const int32_t shifted_scale =
         tflite::GetReciprocal(sum, kAccumulationIntegerBits, &num_bits_over_unit);
     const int e = num_bits_over_unit + 31 - 8;
-    if (e >= 0 && e <= 31) {
-      const int32_t mask = (int32_t)((1ll << e) - 1), half = mask >> 1;
-      for (int c = 0; c < depth; ++c) {
-        const int32_t ex = t.exp0[max_in_row - in[c]];
-        if (ex < 0) {
-          out[c] = -128;
-          continue;
-        }
-        const int32_t unsat = fast_rdbpot(fast_srdhm(shifted_scale, ex), e, mask, half);
-        int32_t v = unsat - 128;
-        v = v > 127 ? 127 : v;
-        v = v < -128 ? -128 : v;
-        out[c] = (int8_t)v;
-      }
+    const bool fast_e = e >= 0 && e <= 31;
+    const int32_t mask = fast_e ? (int32_t)((1ll << e) - 1) : 0, half = mask >> 1;
+    // Output for diff d = max - in: one value per d, so with fewer distinct d
+    // than columns compute each d once.
+    auto out_of = [&](int d) -> int8_t {
+      const int32_t ex = t.exp0[d];
+      if (ex < 0) return -128;
+      const int32_t unsat =
+          fast_e ? fast_rdbpot(fast_srdhm(shifted_scale, ex), e, mask, half)
+                 : gemmlowp::RoundingDivideByPOT(
+                       (FixedPoint0::FromRaw(shifted_scale) * FixedPoint0::FromRaw(ex)).raw(), e);
+      int32_t v = unsat - 128;
+      v = v > 127 ? 127 : v;
+      v = v < -128 ? -128 : v;
+      return (int8_t)v;
+    };
+    const int range = max_in_row - min_in_row;
+    const int nd = range < t.ncut ? range + 1 : t.ncut;   // d values needing a multiply
+    if (nd < depth) {
+      int8_t olut[256];
+      for (int d = 0; d < nd; ++d) olut[d] = out_of(d);
+      for (int d = nd; d <= range; ++d) olut[d] = -128;
+      for (int c = 0; c < depth; ++c) out[c] = olut[max_in_row - in[c]];
     } else {
-      for (int c = 0; c < depth; ++c) {
-        const int32_t ex = t.exp0[max_in_row - in[c]];
-        if (ex < 0) {
-          out[c] = -128;
-          continue;
-        }
-        const int32_t unsat = gemmlowp::RoundingDivideByPOT(
-            (FixedPoint0::FromRaw(shifted_scale) * FixedPoint0::FromRaw(ex)).raw(), e);
-        int32_t v = unsat - 128;
-        v = v > 127 ? 127 : v;
-        v = v < -128 ? -128 : v;
-        out[c] = (int8_t)v;
-      }
+      for (int c = 0; c < depth; ++c) out[c] = out_of(max_in_row - in[c]);
     }
   }
   return true;
@@ -426,20 +436,85 @@ bool fast_mean_int8(const int8_t* input_data, int32_t input_zero_point, float in
   for (int i = 0; i < output_num_dims; ++i) num_outputs *= (size_t)output_dims[i];
   if (num_outputs != rows) return false;
 
-  // Verbatim from reference_ops::QuantizedMeanOrSum (compute_sum == false).
-  const size_t num_elements_in_axis = (size_t)depth;
-  const float scale = input_scale / output_scale;
-  const float bias = -input_zero_point * scale;
   for (size_t idx = 0; idx < num_outputs; ++idx) {
-    const int8_t* in = input_data + idx * num_elements_in_axis;
+    const int8_t* in = input_data + idx * (size_t)depth;
     int32_t sum = 0;
     for (int k = 0; k < depth; ++k) sum += in[k];
-    float float_mean = static_cast<float>(sum) / static_cast<float>(num_elements_in_axis);
-    float result = tflite::TfLiteMin(
-        tflite::TfLiteRound(float_mean * scale + bias) + output_zero_point,
-        static_cast<float>(std::numeric_limits<int8_t>::max()));
-    result = tflite::TfLiteMax(result, static_cast<float>(std::numeric_limits<int8_t>::min()));
-    output_data[idx] = static_cast<int8_t>(result);
+    output_data[idx] = fast_mean_quantize(sum, (size_t)depth, input_zero_point, input_scale,
+                                          output_zero_point, output_scale);
+  }
+  return true;
+}
+
+int8_t fast_mean_quantize(int32_t sum, size_t num_elements_in_axis, int32_t input_zero_point,
+                          float input_scale, int32_t output_zero_point, float output_scale) {
+  // Verbatim from reference_ops::QuantizedMeanOrSum (compute_sum == false).
+  const float scale = input_scale / output_scale;
+  const float bias = -input_zero_point * scale;
+  float float_mean = static_cast<float>(sum) / static_cast<float>(num_elements_in_axis);
+  float result = tflite::TfLiteMin(
+      tflite::TfLiteRound(float_mean * scale + bias) + output_zero_point,
+      static_cast<float>(std::numeric_limits<int8_t>::max()));
+  result = tflite::TfLiteMax(result, static_cast<float>(std::numeric_limits<int8_t>::min()));
+  return static_cast<int8_t>(result);
+}
+
+// ---------------------------------------------------------------------------
+// TRANSPOSE, int8, trailing dimensions in place
+// ---------------------------------------------------------------------------
+bool fast_transpose_int8(const tflite::TransposeParams& p, const RuntimeShape& is,
+                         const int8_t* in, const RuntimeShape& os, int8_t* out) {
+  if (!kFastOpsEnabled) return false;
+  const int n = p.perm_count;
+  if (n < 1 || n > tflite::kTransposeMaxDimensions || is.DimensionsCount() != n ||
+      os.DimensionsCount() != n)
+    return false;
+  for (int j = 0; j < n; ++j)
+    if (p.perm[j] < 0 || p.perm[j] >= n || os.Dims(j) != is.Dims(p.perm[j])) return false;
+  const size_t total = (size_t)is.FlatSize();
+  if (total == 0) return true;
+  if ((size_t)os.FlatSize() != total) return false;
+  if (in < out + total && out < in + total) return false;   // overlap: reference
+
+  int k = n;           // dims [k, n) keep their place
+  size_t block = 1;
+  while (k > 0 && p.perm[k - 1] == k - 1) {
+    --k;
+    block *= (size_t)is.Dims(k);
+  }
+  if (k == 0) {
+    memcpy(out, in, total);
+    return true;
+  }
+  if (block < 8) return false;
+
+  size_t istride[tflite::kTransposeMaxDimensions];
+  size_t s = 1;
+  for (int d = n - 1; d >= 0; --d) {
+    istride[d] = s;
+    s *= (size_t)is.Dims(d);
+  }
+  int od[tflite::kTransposeMaxDimensions], idx[tflite::kTransposeMaxDimensions];
+  size_t st[tflite::kTransposeMaxDimensions];
+  for (int j = 0; j < k; ++j) {
+    od[j] = os.Dims(j);
+    st[j] = istride[p.perm[j]];
+    idx[j] = 0;
+  }
+  // Output blocks in order; ioff follows the matching input block.
+  size_t ioff = 0;
+  const size_t blocks = total / block;
+  for (size_t b = 0; b < blocks; ++b) {
+    memcpy(out, in + ioff, block);
+    out += block;
+    for (int j = k - 1; j >= 0; --j) {
+      if (++idx[j] < od[j]) {
+        ioff += st[j];
+        break;
+      }
+      ioff -= st[j] * (size_t)(od[j] - 1);
+      idx[j] = 0;
+    }
   }
   return true;
 }

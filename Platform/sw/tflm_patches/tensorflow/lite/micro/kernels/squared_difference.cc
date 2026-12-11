@@ -19,6 +19,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "fast_ops.h"  // AAML final project: fast int8 CPU kernels (Platform/sw/project)
+#include "fusion.h"    // AAML final project: fused int8 op chains (Platform/sw/project)
 #include "tensorflow/lite/micro/micro_context.h"
 #include "tensorflow/lite/micro/micro_log.h"
 
@@ -128,6 +129,10 @@ TfLiteStatus SquaredDifferencePrepare(TfLiteContext* context,
   }
 
   data->requires_broadcast = !HaveSameShapes(input1, input2);
+  // AAML final project: register the int8 parameters with fusion.h.
+  if (input1->type == kTfLiteInt8) {
+    aaml_fusion_register_arith(node, kAamlSqDiff, data->arithmetic_params);
+  }
 
   micro_context->DeallocateTempTfLiteTensor(input1);
   micro_context->DeallocateTempTfLiteTensor(input2);
@@ -237,6 +242,8 @@ TfLiteStatus SquaredDifferenceEval(TfLiteContext* context, TfLiteNode* node) {
   } else if (output->type == kTfLiteInt32) {
     EvalSquaredDifference<int32_t>(context, node, data, input1, input2, output);
   } else if (output->type == kTfLiteInt8) {
+    // AAML final project: done by a fused chain (fusion.h)?
+    if (aaml_fusion_eval(context, node)) return kTfLiteOk;
     EvalQuantizedSquaredDifference<int8_t>(context, node, data, input1, input2,
                                            output);
   } else {
