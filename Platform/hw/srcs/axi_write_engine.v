@@ -30,7 +30,7 @@ module axi_write_engine (
     output reg          M_AXI_AWVALID,
     input               M_AXI_AWREADY,
 
-    // AXI4 W channel（WSTRB 固定 4'b1111，留在 NPU.v）
+    // AXI4 W channel（WSTRB 由 gemm_engine 給）
     output     [31:0]   M_AXI_WDATA,
     output              M_AXI_WLAST,
     output              M_AXI_WVALID,

@@ -12,13 +12,21 @@
 //     COMPUTE：A entry 0..M·E-1 依序送進 dot_array（E = ceil(K/P)），每列的結果寫進 C buffer
 //     WRITE_C：axi_write_engine 把 M words 寫到 C + n·ldc·4
 //   最後一個 token 的 BRESP 收到才回 response。
+//
+// Opt 3 的 int8 模式（cmd_q8_i = 1，NPU 的 RUN_Q8）：
+//   LOAD_A 之前先讀 M 個 int32 bias 進 bias buffer（有 bias 時；phase 算 LOAD_A）。
+//   COMPUTE 時 dot_array 的結果加上 bias[m] 送進 requant_unit，6 個 cycle 後的 int8 寫進 C buffer
+//   的第 (C + n·ldc) mod 4 + m 個 byte，M 個都寫完才離開 COMPUTE。
+//   WRITE_C 寫 ceil(((C + n·ldc) mod 4 + M) / 4) 個 words，第一個和最後一個 beat 用 WSTRB 遮掉這列以外的 bytes。
+//   ldc 的單位是 byte，C 可以是任何 byte address。
 // phase_o 告訴 NPU.v 現在在哪個 phase，給 4 個 cycle counter 用（START 也算進該 phase）。
 //
 // Buffer 排法：一個 entry 是同一列的 P 個連續 bytes，每列從新的 entry 開始，
 // 第 m 列的 word j 寫到 entry m·E + j/(P/4) 的 slot j%(P/4)，用 counter 算，不用除法。
 //
 // 前提：參數已經由 NPU.v 檢查過（M 1–256、K 1–2048、M·K4 ≤ 65536、N 1–4096、
-// M ≤ ldc ≤ 4096、offset 在 [-128, 128]、三個 address word aligned）。
+// M ≤ ldc ≤ 4096、offset 在 [-128, 128]、A、B word aligned，int32 模式 C 也 word aligned；
+// int8 模式 bias word aligned、shift 在 [-31, 0]、act_min ≤ act_max）。
 module gemm_engine #(
     parameter P = 32                            // dot_array 的 lanes，4–64
 ) (
@@ -34,9 +42,17 @@ module gemm_engine #(
     input      [ 8:0]           cmd_m_i,        // 1–256
     input      [11:0]           cmd_k_i,        // 1–2048
     input      [12:0]           cmd_n_i,        // 1–4096
-    input      [12:0]           cmd_ldc_i,      // M–4096（words）
+    input      [12:0]           cmd_ldc_i,      // M–4096（RUN 單位 word，RUN_Q8 單位 byte）
     input      signed [8:0]     cmd_a_off_i,
     input      signed [8:0]     cmd_b_off_i,
+    input                       cmd_q8_i,       // 1：int8 模式（RUN_Q8）
+    input      [31:0]           cmd_bias_addr_i,
+    input                       cmd_bias_en_i,  // int8 模式才有意義
+    input      [30:0]           cmd_mult_i,
+    input      [ 4:0]           cmd_rshift_i,   // -shift，0–31
+    input      signed [7:0]     cmd_out_off_i,
+    input      signed [7:0]     cmd_act_min_i,
+    input      signed [7:0]     cmd_act_max_i,
 
     output                      busy_o,
     output     [ 3:0]           phase_o,        // {WRITE_C, COMPUTE, LOAD_B, LOAD_A}，最多一個是 1
@@ -60,6 +76,7 @@ module gemm_engine #(
     output                      M_AXI_AWVALID,
     input                       M_AXI_AWREADY,
     output     [31:0]           M_AXI_WDATA,
+    output     [ 3:0]           M_AXI_WSTRB,
     output                      M_AXI_WLAST,
     output                      M_AXI_WVALID,
     input                       M_AXI_WREADY,
@@ -89,6 +106,8 @@ module gemm_engine #(
     localparam STATE_C_START = 4'd6;
     localparam STATE_C_RUN   = 4'd7;
     localparam STATE_RESP    = 4'd8;
+    localparam STATE_BIAS_START = 4'd9;
+    localparam STATE_BIAS_RUN   = 4'd10;
 
     localparam ERR_OK    = 2'b00;
     localparam ERR_READ  = 2'b10;
@@ -107,9 +126,18 @@ module gemm_engine #(
     reg [LANE_W-1:0]    lanes_last_r;       // 最後一個 entry 的有效 lanes，K - (E-1)·P
     reg [16:0]          a_bytes_r;          // M·K4
     reg [12:0]          n_last_r;           // N - 1
-    reg [14:0]          c_stride_r;         // ldc·4 bytes
+    reg [14:0]          c_stride_r;         // 下一個 token 的 C 差幾個 bytes：RUN 是 ldc·4，RUN_Q8 是 ldc
     reg signed [8:0]    a_off_r;
     reg signed [8:0]    b_off_r;
+    reg                 q8_r;
+    reg [31:0]          bias_addr_r;
+    reg                 bias_en_r;
+    reg [30:0]          rq_mult_r;
+    reg [ 4:0]          rq_rshift_r;
+    reg [30:0]          rq_mask_r;          // 2^e - 1
+    reg signed [7:0]    rq_out_off_r;
+    reg signed [7:0]    rq_act_min_r;
+    reg signed [7:0]    rq_act_max_r;
 
     reg [12:0]          n_cnt_r;            // 目前的 token
     reg                 eng_done_seen_r;    // 這個 read phase 的 axi_read_engine 已經成功結束
@@ -132,18 +160,21 @@ module gemm_engine #(
     wire in_compute = (state_r == STATE_COMPUTE);
     wire in_c_start = (state_r == STATE_C_START);
     wire in_c_run   = (state_r == STATE_C_RUN);
+    wire in_bias_start = (state_r == STATE_BIAS_START);
+    wire in_bias_run   = (state_r == STATE_BIAS_RUN);
 
     assign cmd_ready_o = in_idle;
     assign busy_o      = !in_idle;
-    assign phase_o     = {in_c_start || in_c_run, in_compute, in_b_start || in_b_run, in_a_start || in_a_run};
+    assign phase_o     = {in_c_start || in_c_run, in_compute, in_b_start || in_b_run,
+                          in_a_start || in_a_run || in_bias_start || in_bias_run};
     assign rsp_valid_o = (state_r == STATE_RESP);
 
     wire cmd_fire = cmd_valid_i && cmd_ready_o;
 
-    // ---------------- AXI read（LOAD_A 與 LOAD_B 共用） ----------------
-    wire        rd_start = in_a_start || in_b_start;
-    wire [31:0] rd_addr  = in_a_start ? a_addr_r : b_addr_r;
-    wire [16:0] rd_bytes = in_a_start ? a_bytes_r : {5'd0, k4_r};
+    // ---------------- AXI read（bias、LOAD_A 與 LOAD_B 共用） ----------------
+    wire        rd_start = in_a_start || in_b_start || in_bias_start;
+    wire [31:0] rd_addr  = in_bias_start ? bias_addr_r : (in_a_start ? a_addr_r : b_addr_r);
+    wire [16:0] rd_bytes = in_bias_start ? {6'd0, m_r, 2'b00} : (in_a_start ? a_bytes_r : {5'd0, k4_r});
 
     wire        eng_done;
     wire        eng_err;
@@ -329,21 +360,92 @@ module gemm_engine #(
         .result_valid_o (res_valid)
     );
 
-    // ---------------- C buffer：一個 token 的 M 個結果 ----------------
-    // asynchronous read，WDATA 跟著 index 直接變，用 LUTRAM。
-    reg [ 8:0] res_cnt_r;       // 已寫進 C buffer 的結果
-    reg [ 7:0] c_idx_r;         // WRITE_C：下一個要寫的 C[m]
+    // ---------------- bias buffer（int8 模式）：M 個 int32，LOAD_A 之前讀進來 ----------------
+    reg [ 8:0] bias_w_r;        // 已寫進 bias buffer 的 words
 
-    (* ram_style = "distributed" *) reg [31:0] c_mem [0:255];
+    (* ram_style = "distributed" *) reg [31:0] bias_mem [0:255];
 
-    wire c_wr_en = in_compute && res_valid;
+    wire bias_wr_en = in_bias_run && beat_v_r;
 
     always @(posedge clk) begin
-        if (c_wr_en)
-            c_mem[res_cnt_r[7:0]] <= res;
+        if (bias_wr_en)
+            bias_mem[bias_w_r[7:0]] <= beat_d_r;
     end
 
-    wire [31:0] c_rd_data = c_mem[c_idx_r];
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            bias_w_r <= 9'd0;
+        else if (in_bias_start)
+            bias_w_r <= 9'd0;
+        else if (bias_wr_en)
+            bias_w_r <= bias_w_r + 9'd1;
+    end
+
+    // ---------------- requant_unit（int8 模式） ----------------
+    reg  [ 8:0] res_cnt_r;      // COMPUTE 收到的 dot_array 結果，也是下一個結果的 m
+
+    wire        res_take = in_compute && res_valid;
+    wire [31:0] bias_rd  = bias_en_r ? bias_mem[res_cnt_r[7:0]] : 32'd0;
+    wire        rq_valid;
+    wire [ 7:0] rq_q;
+
+    requant_unit u_requant_unit (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .valid_i   (res_take && q8_r),
+        .acc_i     (res),
+        .bias_i    (bias_rd),
+        .mult_i    (rq_mult_r),
+        .rshift_i  (rq_rshift_r),
+        .mask_i    (rq_mask_r),
+        .out_off_i (rq_out_off_r),
+        .act_min_i (rq_act_min_r),
+        .act_max_i (rq_act_max_r),
+        .valid_o   (rq_valid),
+        .q_o       (rq_q)
+    );
+
+    // ---------------- C buffer：一個 token 的 M 個結果 ----------------
+    // 4 個 byte lane 各一塊 LUTRAM，asynchronous read，WDATA 跟著 index 直接變。
+    // int32 模式：結果 m 寫進 word m 的 4 個 lanes。
+    // int8 模式：結果 m 寫進 byte c_pos = (C + n·ldc) mod 4 + m，也就是 word c_pos/4 的 lane c_pos%4，
+    //            這樣 word 0 就是這列第一個 AXI beat。
+    reg  [ 8:0] c_pos_r;        // int8 模式：下一個結果的 byte 位置，0–258
+    reg  [ 8:0] q_cnt_r;        // int8 模式：已寫進 C buffer 的結果
+    reg  [ 7:0] c_idx_r;        // WRITE_C：下一個要寫的 word
+
+    wire        c_wr32  = res_take && !q8_r;
+    wire [ 7:0] c_wr_idx = q8_r ? {1'b0, c_pos_r[8:2]} : res_cnt_r[7:0];
+    wire [31:0] c_wr_data = q8_r ? {4{rq_q}} : res;
+    wire [ 3:0] c_lane_we = c_wr32 ? 4'b1111 :
+                            (rq_valid ? (4'b0001 << c_pos_r[1:0]) : 4'b0000);
+    wire [31:0] c_rd_data;
+
+    genvar gl;
+    generate
+        for (gl = 0; gl < 4; gl = gl + 1) begin : g_c_lane
+            (* ram_style = "distributed" *) reg [7:0] lane_mem [0:255];
+
+            always @(posedge clk) begin
+                if (c_lane_we[gl])
+                    lane_mem[c_wr_idx] <= c_wr_data[8*gl +: 8];
+            end
+
+            assign c_rd_data[8*gl +: 8] = lane_mem[c_idx_r];
+        end
+    endgenerate
+
+    // WRITE_C 的 words 和 WSTRB。int8 模式：這列從 byte c_off 開始、到 c_off + M - 1 結束。
+    wire [ 1:0] c_off      = c_addr_r[1:0];
+    wire [ 9:0] c_end      = {8'd0, c_off} + {1'b0, m_r} - 10'd1;     // 這列最後一個 byte 的位置
+    wire [ 7:0] c_last_idx = c_end[9:2];                               // 最後一個 word
+    wire [10:0] wr_len     = q8_r ? {3'd0, c_last_idx} + 11'd1 : {2'd0, m_r};
+    wire [ 3:0] strb_first = 4'b1111 << c_off;
+    wire [ 3:0] strb_last  = 4'b1111 >> (2'd3 - c_end[1:0]);
+
+    assign M_AXI_WSTRB = !q8_r ? 4'b1111 :
+                         ((c_idx_r == 8'd0) ? strb_first : 4'b1111) &
+                         ((c_idx_r == c_last_idx) ? strb_last : 4'b1111);
 
     // ---------------- AXI write（WRITE_C） ----------------
     wire wr_done;
@@ -356,7 +458,7 @@ module gemm_engine #(
         .rst_n         (rst_n),
         .start_i       (in_c_start),
         .addr_i        (c_addr_r),
-        .len_i         ({2'd0, m_r}),
+        .len_i         (wr_len),
         .busy_o        (),
         .done_o        (wr_done),
         .err_o         (wr_err),
@@ -380,12 +482,22 @@ module gemm_engine #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             res_cnt_r <= 9'd0;
+            c_pos_r   <= 9'd0;
+            q_cnt_r   <= 9'd0;
             c_idx_r   <= 8'd0;
         end else begin
             if (in_b_start)
                 res_cnt_r <= 9'd0;
-            else if (c_wr_en)
+            else if (res_take)
                 res_cnt_r <= res_cnt_r + 9'd1;
+
+            if (in_b_start) begin
+                c_pos_r <= {7'd0, c_off};
+                q_cnt_r <= 9'd0;
+            end else if (rq_valid) begin
+                c_pos_r <= c_pos_r + 9'd1;
+                q_cnt_r <= q_cnt_r + 9'd1;
+            end
 
             if (in_c_start)
                 c_idx_r <= 8'd0;
@@ -398,6 +510,7 @@ module gemm_engine #(
     // 每個 read phase 要等兩件事：axi_read_engine 成功結束，以及最後一筆資料真的寫進 buffer。
     wire eng_ok_seen = eng_done_seen_r || (eng_done && !eng_err);
     wire eng_failed  = eng_done && eng_err;
+    wire bias_complete = eng_ok_seen && (bias_w_r == m_r);
     wire a_complete  = eng_ok_seen && (w_row_r == m_r);
     wire b_complete  = eng_ok_seen && (w_row_r == 9'd1);
     wire n_last      = (n_cnt_r == n_last_r);
@@ -418,6 +531,15 @@ module gemm_engine #(
             c_stride_r      <= 15'd0;
             a_off_r         <= 9'sd0;
             b_off_r         <= 9'sd0;
+            q8_r            <= 1'b0;
+            bias_addr_r     <= 32'd0;
+            bias_en_r       <= 1'b0;
+            rq_mult_r       <= 31'd0;
+            rq_rshift_r     <= 5'd0;
+            rq_mask_r       <= 31'd0;
+            rq_out_off_r    <= 8'sd0;
+            rq_act_min_r    <= 8'sd0;
+            rq_act_max_r    <= 8'sd0;
             n_cnt_r         <= 13'd0;
             eng_done_seen_r <= 1'b0;
             rsp_err_o       <= ERR_OK;
@@ -435,12 +557,38 @@ module gemm_engine #(
                         lanes_last_r <= lanes_calc;
                         a_bytes_r    <= a_bytes_calc[16:0];
                         n_last_r     <= cmd_n_i - 13'd1;
-                        c_stride_r   <= {cmd_ldc_i, 2'b00};
+                        c_stride_r   <= cmd_q8_i ? {2'd0, cmd_ldc_i} : {cmd_ldc_i, 2'b00};
                         a_off_r      <= cmd_a_off_i;
                         b_off_r      <= cmd_b_off_i;
+                        q8_r         <= cmd_q8_i;
+                        bias_addr_r  <= cmd_bias_addr_i;
+                        bias_en_r    <= cmd_q8_i && cmd_bias_en_i;
+                        rq_mult_r    <= cmd_mult_i;
+                        rq_rshift_r  <= cmd_rshift_i;
+                        rq_mask_r    <= ~(31'h7FFF_FFFF << cmd_rshift_i);
+                        rq_out_off_r <= cmd_out_off_i;
+                        rq_act_min_r <= cmd_act_min_i;
+                        rq_act_max_r <= cmd_act_max_i;
                         n_cnt_r      <= 13'd0;
                         rsp_err_o    <= ERR_OK;
-                        state_r      <= STATE_A_START;
+                        state_r      <= (cmd_q8_i && cmd_bias_en_i) ? STATE_BIAS_START : STATE_A_START;
+                    end
+                end
+
+                STATE_BIAS_START: begin
+                    eng_done_seen_r <= 1'b0;
+                    state_r         <= STATE_BIAS_RUN;
+                end
+
+                STATE_BIAS_RUN: begin
+                    if (eng_done && !eng_err)
+                        eng_done_seen_r <= 1'b1;
+
+                    if (eng_failed) begin
+                        rsp_err_o <= ERR_READ;
+                        state_r   <= STATE_RESP;
+                    end else if (bias_complete) begin
+                        state_r <= STATE_A_START;
                     end
                 end
 
@@ -478,9 +626,9 @@ module gemm_engine #(
                     end
                 end
 
-                // M 個結果都寫進 C buffer 才開始寫回
+                // M 個結果都寫進 C buffer 才開始寫回（int8 模式要等 requant_unit 的 M 個輸出）
                 STATE_COMPUTE: begin
-                    if (res_cnt_r == m_r)
+                    if (q8_r ? (q_cnt_r == m_r) : (res_cnt_r == m_r))
                         state_r <= STATE_C_START;
                 end
 

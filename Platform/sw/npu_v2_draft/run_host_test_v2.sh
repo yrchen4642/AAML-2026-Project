@@ -19,6 +19,7 @@ ${OUT}_san > /dev/null && echo "ASan/UBSan: clean"
 
 caught=0; total=0
 for mut in MUT_NO_MASK MUT_LDC_IGNORED MUT_SWAP_OFS MUT_NO_OFS_CHECK MUT_LIMIT_M \
+           MUT_Q8_SINGLE_ROUND MUT_Q8_NO_BIAS MUT_Q8_NO_CLAMP MUT_Q8_LDC_WORDS MUT_Q8_SHIFT_POS \
            MUT_CNT_ON_ERR MUT_CNT_IDX_WRAP; do
   total=$((total + 1))
   g++ $FLAGS -D$mut $SRCS -o ${OUT}_mut
