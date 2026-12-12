@@ -42,6 +42,8 @@ bool aaml_fusion_eval(TfLiteContext*, const TfLiteNode*) { return false; }
 bool aaml_fusion_fc(TfLiteContext*, const TfLiteNode*, const tflite::FullyConnectedParams&) {
   return false;
 }
+bool aaml_fusion_bmm_target(TfLiteContext*, const TfLiteNode*, int8_t**, int*) { return false; }
+void aaml_fusion_bmm_done(const TfLiteNode*) {}
 #else
 
 extern const uint8_t g_model[];   // generated model_data.c (board and host model)
@@ -189,7 +191,7 @@ bool addlike_outq(OutQ* o, const Reg& r) {
 // ---------------------------------------------------------------------------
 // Graph and plan
 // ---------------------------------------------------------------------------
-enum GroupKind { kLnTail = 1, kSqdMean, kAttn, kFcHeads };
+enum GroupKind { kLnTail = 1, kSqdMean, kAttn, kFcHeads, kBmmOut };
 
 struct Group {
   uint8_t kind;
@@ -502,6 +504,37 @@ bool try_fc_heads(int i) {
   return add_group(g);
 }
 
+// BMM_OUT at op i: BATCH_MATMUL [1, Hn, N, H] -> TRANSPOSE [0, 2, 1, 3] ->
+// RESHAPE [..., N, Hn * H]. The BMM writes each head's [N][H] slice straight
+// into the RESHAPE output with row stride Hn * H.
+bool try_bmm_out(int i) {
+  using namespace tflite;
+  if (!is_op(i, BuiltinOperator_BATCH_MATMUL, 2) || !is_op(i + 1, BuiltinOperator_TRANSPOSE, 2) ||
+      !is_op(i + 2, BuiltinOperator_RESHAPE, 2))
+    return false;
+  const int bo = out_t(i), to = out_t(i + 1), ro = out_t(i + 2);
+  if (in_t(i + 1, 0) != bo || in_t(i + 2, 0) != to) return false;
+  if (!is_int8(bo) || !is_int8(to) || !is_int8(ro) || !private_to(bo, 1) || !private_to(to, 1))
+    return false;
+  int32_t perm[4];
+  if (!const_i32(in_t(i + 1, 1), perm, 4) || perm[0] != 0 || perm[1] != 2 || perm[2] != 1 ||
+      perm[3] != 3)
+    return false;
+  if (rank(bo) != 4 || dim(bo, 0) != 1) return false;
+  const int Hn = dim(bo, 1), N = dim(bo, 2), H = dim(bo, 3);
+  if (Hn < 1 || N < 1 || H < 1 || flat(ro) != (long)Hn * N * H || last_dim(ro) != Hn * H)
+    return false;
+  Group g = {};
+  g.kind = kBmmOut;
+  g.first = (int16_t)i;
+  g.last = (int16_t)(i + 2);
+  g.out = ro;
+  g.fc_rows = N;
+  g.fc_heads = Hn;
+  g.fc_head = H;
+  return add_group(g);
+}
+
 void build_plan() {
   g_st.planned = true;
   memset(g_role, 0, sizeof(g_role));
@@ -539,6 +572,7 @@ void build_plan() {
     if (try_sqd_mean(op)) { aaml_fusion_stats.sqd_mean++; continue; }
     if (try_attn(op)) { aaml_fusion_stats.attn++; continue; }
     if (try_fc_heads(op)) { aaml_fusion_stats.fc_heads++; continue; }
+    if (try_bmm_out(op)) { aaml_fusion_stats.bmm_out++; continue; }
   }
 }
 
@@ -885,7 +919,8 @@ bool aaml_fusion_eval(TfLiteContext* context, const TfLiteNode* node) {
     return true;
   }
   g.done = false;
-  if (!aaml_fusion_enabled || g.kind == kFcHeads) return false;   // FC_HEADS: aaml_fusion_fc
+  // FC_HEADS / BMM_OUT: the FC / BMM kernel itself (aaml_fusion_fc, _bmm_target)
+  if (!aaml_fusion_enabled || g.kind == kFcHeads || g.kind == kBmmOut) return false;
   bool ok = false;
   switch (g.kind) {
     case kLnTail:  ok = run_ln_tail(context, g); break;
@@ -945,4 +980,49 @@ bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
   return true;
 }
 
+namespace {
+Group* bmm_group(const TfLiteNode* node) {
+  if (!kFusionBuilt || node == nullptr || node->outputs == nullptr || node->outputs->size < 1)
+    return nullptr;
+  if (!g_st.planned) build_plan();
+  const int t = node->outputs->data[0];
+  if (t < 0 || t >= kMaxTensors) return nullptr;
+  const int op = g_op_of_out[t];
+  if (op < 0 || g_role[op] != 1) return nullptr;
+  Group& g = g_groups[g_group_of_op[op]];
+  return g.kind == kBmmOut ? &g : nullptr;
+}
+}  // namespace
+
+// BMM_OUT: where the BMM may write its output directly (RESHAPE's output,
+// rows heads * H apart). The memory planner may let it share bytes with the
+// BMM's inputs (this BMM is their last use): the caller must read all of
+// both inputs before writing (npu_bmm_int8_kn_batch with stage_all).
+bool aaml_fusion_bmm_target(TfLiteContext* context, const TfLiteNode* node, int8_t** out,
+                            int* heads) {
+  Group* g = bmm_group(node);
+  if (g == nullptr) return false;
+  g->done = false;
+  if (!aaml_fusion_enabled || node->inputs == nullptr || node->inputs->size != 2) return false;
+  TfLiteEvalTensor* eo = T(context, g->out);
+  TfLiteEvalTensor* eb = T(context, node->outputs->data[0]);   // the BMM's own output
+  if (!eo || !eb || eb->dims == nullptr || eb->dims->size != 4) return false;
+  const long n = (long)g->fc_rows * g->fc_heads * g->fc_head;
+  if (eval_flat(eo) != n || eb->dims->data[0] != 1 || eb->dims->data[1] != g->fc_heads ||
+      eb->dims->data[2] != g->fc_rows || eb->dims->data[3] != g->fc_head)
+    return false;
+  *out = (int8_t*)eo->data.raw;
+  *heads = g->fc_heads;
+  return true;
+}
+
+// The BMM wrote the whole RESHAPE output: TRANSPOSE and RESHAPE skip.
+void aaml_fusion_bmm_done(const TfLiteNode* node) {
+  Group* g = bmm_group(node);
+  if (g == nullptr) return;
+  g->done = true;
+  aaml_fusion_stats.fused_calls++;
+}
+
 #endif  // TFLM_MODEL_ENABLED
+

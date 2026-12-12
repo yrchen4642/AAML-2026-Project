@@ -590,8 +590,9 @@ Opt 3 上板的 per-op profile（sample 0，787M cycles）裡，NPU 以外的 el
 | SQD_MEAN | `SQUARED_DIFFERENCE(x, mean)` #8 → `MEAN` #9 | 17 | 每種 mean 值建一張 256 格的表（列依 mean 分組，同 mean 的列共用），直接加總，不寫 [125, 512] 的中間結果 |
 | ATTN | `MUL(s, k1)` #24 → `ADD(·, mask)` #25 → `ADD(·, k2)` #26 → `SOFTMAX` #27 | 8 | 純量和 mask 合成「每種 mask 值一張 int8 表」，查表後直接做 Softmax |
 | FC_HEADS | `FULLY_CONNECTED` #20 → `RESHAPE [1,125,8,64]` #21 → `TRANSPOSE [0,2,1,3]` #22 | 24 | NPU 把每個 head 的 64 欄直接寫到 TRANSPOSE 輸出裡該 head 的位置（`npu_fc_int8_heads`，見 13.9） |
+| BMM_OUT | `BATCH_MATMUL` #31 → `TRANSPOSE [0,2,1,3]` #32 → `RESHAPE [1,125,512]` #33 | 8 | NPU 把每個 head 的 [125][64] 以列間距 512 直接寫進 RESHAPE 輸出（`npu_bmm_int8_kn_batch`，見 13.10） |
 
-每次 inference 共 66 組，跳過 157 個 op。
+每次 inference 共 74 組，跳過 173 個 op。
 
 LN_TAIL 第一版每個元素做 5 次 requantize（一個大迴圈），上板反而比不融合慢（每組 17.5M）：5 組 OutQ 參數放不進暫存器，迴圈裡一直 spill。現在的寫法（每組約 10.3M）：
 
@@ -603,7 +604,7 @@ LN_TAIL 第一版每個元素做 5 次 requantize（一個大迴圈），上板�
 
 ### 13.3 怎麼接進 TFLM
 
-- FC_HEADS 不走登記：`fully_connected.cc` 的 int8 Eval 先呼叫 `aaml_fusion_fc()`，帶著它本來要用的 `FullyConnectedParams`；`reshape.cc`、`transpose.cc` 的 int8 Eval 一開始呼叫 `aaml_fusion_eval()`，FC 寫好了就跳過。
+- FC_HEADS 不走登記：`fully_connected.cc` 的 int8 Eval 先呼叫 `aaml_fusion_fc()`，帶著它本來要用的 `FullyConnectedParams`；`reshape.cc`、`transpose.cc` 的 int8 Eval 一開始呼叫 `aaml_fusion_eval()`，FC 寫好了就跳過。BMM_OUT 同樣：`batch_matmul.cc` 問 `aaml_fusion_bmm_target()` 要寫到哪裡，寫完呼叫 `aaml_fusion_bmm_done()`。
 - 每個 patched kernel（`add.cc`、`sub.cc`、`mul_common.cc`、`squared_difference.cc`、`softmax.cc`、`reduce_common.cc`）在 Prepare 最後把 Eval 會用的參數登記給 `fusion.cc`（`aaml_fusion_register_*`），所以融合用的就是 TFLM 自己算的 multiplier、shift、offset，不用重算。
 - 每個 kernel 的 int8 Eval 一開始呼叫 `aaml_fusion_eval()`：
   - 是某組的第一個 op：算完整組，寫出最後一個 op 的輸出，回傳 true。
@@ -622,10 +623,10 @@ LN_TAIL 第一版每個元素做 5 次 requantize（一個大迴圈），上板�
 
 ### 13.5 測試
 
-- `make -C project_tests/host_model golden`（`HOST_DEFINES=-DNPU_SW_EMU=1`）：5 / 5 PASS，logits 和不融合時每個 bit 都一樣；stderr 的 `fusion:` 一行顯示 66 組、157 個 op 被跳過。
+- `make -C project_tests/host_model golden`（`HOST_DEFINES=-DNPU_SW_EMU=1`）：5 / 5 PASS，logits 和不融合時每個 bit 都一樣；stderr 的 `fusion:` 一行顯示 74 組、173 個 op 被跳過。
 - 和不融合的版本（`-DAAML_NO_FUSION`）比 400 筆隨機輸入（`compare_random.sh`）：logits 全部相同。
-- 逐個 op 的 dump（`fusion_diff.py`）：358 個 op 裡 201 個輸出每個 byte 都一樣；不一樣的 157 個剛好是被跳過的中間結果（MUL 59、SUB 17、SQD 17、ADD 16、FULLY_CONNECTED 24、RESHAPE 24），每組的輸出（17 個 MEAN、17 個 ADD、8 個 SOFTMAX、24 個 TRANSPOSE）都一樣。
-- `host_test`：`npu_fc_int8_heads` 和原始 FC 迴圈 + 換排列比對（BERT 的 [125,512]×[512,512] H=64、要複製 A/B 的、H 比 A tile 大的、不能用的情況），770 / 770。
+- 逐個 op 的 dump（`fusion_diff.py`）：358 個 op 裡 185 個輸出每個 byte 都一樣；不一樣的 173 個剛好是被跳過的中間結果（MUL 59、SUB 17、SQD 17、ADD 16、FULLY_CONNECTED 24、RESHAPE 24、BATCH_MATMUL 8、TRANSPOSE 8），每組的輸出（17 個 MEAN、17 個 ADD、8 個 SOFTMAX、24 個 TRANSPOSE、8 個 RESHAPE）都一樣。
+- `host_test`：`npu_fc_int8_heads` 和原始 FC 迴圈 + 換排列比對（BERT 的 [125,512]×[512,512] H=64、要複製 A/B 的、H 比 A tile 大的、不能用的情況）；`npu_bmm_int8_kn` / `_kn_batch` 和直接的迴圈比對（BERT #31、K 不是 4 的倍數、列間距、輸出蓋在輸入上的三種位置），782 / 782。
 - `run_host_test.sh` 照舊全部通過（`fast_ops` 拆出 `fast_softmax_rows`、`fast_mean_quantize`）。
 
 ### 13.6 開關
@@ -653,22 +654,22 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + LN_TAIL 改成逐列 pass | 580.3M | −25.8% |
 | + Softmax 每列查表 | 567.0M | −27.5% |
 | + TRANSPOSE 整塊複製 | 542.5M | −30.7% |
-| + FC_HEADS、SQD_MEAN 依 mean 共用表 | **513.7M** | **−34.4%** |
+| + FC_HEADS、SQD_MEAN 依 mean 共用表 | 513.7M | −34.4% |
+| + BMM #31 不轉置 V、BMM_OUT | **503.9M** | **−35.6%** |
 
-最後一版各型別的 cycles（sample 0 的 profile，517.4M）：
+最後一版各型別的 cycles（sample 0 的 profile，507.3M）：
 
 | op | 個數 | cycles | 說明 |
 |---|---|---|---|
-| MUL | 60 | 220.0M | 幾乎都是 LN_TAIL（17 × 約 10.3M）和 ATTN（8 × 約 8–9M）的第一個 op |
-| FULLY_CONNECTED | 50 | 141.6M | NPU；FC_HEADS 的 24 個每個多約 0.12M（見 13.9） |
-| ADD | 67 | 67.1M | 大多是 residual add（16 × 約 4M） |
-| BATCH_MATMUL | 16 | 34.2M | NPU |
+| MUL | 60 | 220.1M | 幾乎都是 LN_TAIL（17 × 約 10.3M）和 ATTN（8 × 約 8–9M）的第一個 op |
+| FULLY_CONNECTED | 50 | 141.4M | NPU；FC_HEADS 的 24 個每個多約 0.12M（見 13.9） |
+| ADD | 67 | 67.2M | 大多是 residual add（16 × 約 4M） |
 | SQUARED_DIFFERENCE | 17 | 31.7M | SQD_MEAN（共用表前 43.1M） |
-| MEAN | 34 | 12.7M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
-| TRANSPOSE | 32 | 3.6M | 只剩 attention 輸出的 8 個（#32）；Q/K/V 的 24 個跳過 |
-| RESHAPE | 33 | 2.8M | 同上 |
+| BATCH_MATMUL | 16 | 30.3M | #23（Q·Kᵀ）8 × 0.55M；#31（機率 × V）8 × 3.2M，大多是複製（見 13.10） |
+| MEAN | 34 | 12.9M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
+| TRANSPOSE / RESHAPE | 32 / 33 | 44k / 39k | 32 個 TRANSPOSE 和 32 個 RESHAPE 都跳過（原本合計 43.4M） |
 
-5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 39.5 s。
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s。
 
 ### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
 
@@ -680,4 +681,23 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
   - 找組時檢查 RESHAPE 第一維是 1、perm 常數是 `[0, 2, 1, 3]`、`Hn × H == M`，FC 輸出和 RESHAPE 輸出只被下一個 op 用到。
   - 執行時：TRANSPOSE 輸出的位址在 FC 執行時就固定了。planner 只可能讓它和「生命在這組結束」的 tensor 重疊，也就是 FC 的輸入（這個 FC 是它最後一個使用者時，例如 V）和 FC、RESHAPE 的輸出。後兩者不寫；FC 輸入是 NPU 正在讀的，所以執行時檢查兩段位址，有重疊就不融合。
   - NPU 出錯（可能已寫了一部分）就回 false：FC 照常寫自己的輸出，RESHAPE、TRANSPOSE 照常跑，把 TRANSPOSE 輸出整個重寫。
-- 反方向（attention 輸出 BMM #31 → TRANSPOSE #32 → RESHAPE #33 → FC）還沒做，剩下的 3.6M + 2.8M 就是這 8 組。
+- 反方向（attention 輸出 BMM #31 → TRANSPOSE #32 → RESHAPE #33）見 13.10。
+
+### 13.10 attention 輸出：BMM #31 不轉置 V，直接寫出 RESHAPE 後的排列（BMM_OUT）
+
+`BMM #31` 是 機率 [8,125,125] × V [8,125,64]（`adj_y = false`）。原本的流程：
+
+1. TFLM 的 `TransposeRowsColumns` 先用通用的 `reference_ops::Transpose` 把整個 V 轉成 [8,64,125]（約 1M）。
+2. 每個 head 的 V 轉置和機率的 K = 125 不是 4 的倍數，NPU 路徑再各複製成列寬 128。
+3. 輸出 [8,125,64] 再經 `TRANSPOSE #32`、`RESHAPE #33` 搬成 [125,512]（約 0.8M）。
+
+現在（`tflm_patches/.../batch_matmul.cc` → `npu_bmm_int8_kn_batch`）：
+
+- int8、`adj_x = adj_y = false`、batch 維度一樣時，不呼叫 `TransposeRowsColumns`。`build_yt` 直接從 V 轉置寫進 `g_Apad`（列寬 K4），第 1、2 步合成一次複製；機率照舊複製進 `g_Bpad`。
+- `matrix_times_vectors` 多了 `padded`（A / B 已經是列寬 K4，不用再複製）和 `ldo`（輸出列間距，只用 RUN_Q8）。
+- BMM_OUT（`fusion.cc`）：圖上是 BMM → TRANSPOSE [0,2,1,3] → RESHAPE [..., N, Hn·H] 時，`aaml_fusion_bmm_target()` 給出 RESHAPE 輸出的位址，第 b 個 head 寫到 `out + b·64`、列間距 512。TRANSPOSE 和 RESHAPE 跳過。
+- **輸出和輸入重疊**：memory planner 把 RESHAPE 輸出放在機率的同一段記憶體（這個 BMM 是機率的最後一個使用者；實際位址：輸出從機率的第 63488 byte 開始）。所以 `stage_all`：第一次 RUN 前先把 8 個 head 的機率全部複製到 `g_Bpad`（128 KB）、V 轉置全部寫到 `g_Apad`（剛好 64 KB），之後 NPU 只讀這兩份。放不下就什麼都不寫、回 false，照原本流程跑。
+  - cache：複製時經過 cache 讀，CPU 剛寫的（dirty）機率也讀得到；之後 `out_prepare` 把輸出範圍裡的整行 inval，丟掉的只是已經複製走的舊輸入。
+  - NPU 中途出錯時原本的輸入可能已經被蓋掉，不能退回原本流程：改用 CPU 從 `g_Apad` / `g_Bpad` 把剩下的 head 算完（TFLM 的 `MultiplyByQuantizedMultiplier`，結果一樣）。
+- 板子：BMM #31 從 3.72M 降到 3.23M，TRANSPOSE #32 + RESHAPE #33 從 0.79M 降到約 2.5k，每層合計省約 1.3M。BMM #31 剩下的大多是 `build_yt`（逐 byte、跳著 64 byte 讀）和機率的複製，NPU 計算只占一小部分。
+

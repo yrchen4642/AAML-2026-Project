@@ -27,6 +27,8 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include "fusion.h"   // AAML final project: BMM_OUT (Platform/sw/project)
+#include "npu_api.h"  // AAML final project: NPU path (Platform/sw/project)
 
 namespace tflite {
 namespace {
@@ -453,6 +455,53 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
   return kTfLiteOk;
 }
 
+// AAML final project: int8, adj_x = adj_y = false, no broadcasting. Each
+// slice goes to the NPU with RHS as it is ([K][C]); npu_bmm_int8_kn builds
+// the transposed operand itself, so TransposeRowsColumns (a full generic
+// transpose of RHS every call) is skipped. false: nothing usable was written,
+// the caller runs the original path (which rewrites the whole output).
+bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
+                   const RuntimeShape& lhs_shape,
+                   const TfLiteEvalTensor& lhs, const RuntimeShape& rhs_shape,
+                   const TfLiteEvalTensor& rhs, TfLiteEvalTensor* output) {
+  if (data.quantization == nullptr) return false;
+  const int n = lhs_shape.DimensionsCount();
+  if (n < 2 || rhs_shape.DimensionsCount() != n) return false;
+  int batches = 1;
+  for (int i = 0; i < n - 2; ++i) {
+    if (lhs_shape.Dims(i) != rhs_shape.Dims(i)) return false;
+    batches *= lhs_shape.Dims(i);
+  }
+  const int R = lhs_shape.Dims(n - 2), K = lhs_shape.Dims(n - 1);
+  const int C = rhs_shape.Dims(n - 1);
+  if (rhs_shape.Dims(n - 2) != K ||
+      tflite::micro::GetTensorShape(output).FlatSize() != batches * R * C)
+    return false;
+  // TFLM's int8 path: the transposed RHS gets weights_offset (-rhs_zp), the
+  // LHS gets input_offset (-lhs_zp).
+  const NpuQuant q = {-data.quantization->rhs_zero_point, -data.quantization->lhs_zero_point,
+                      data.quantization->output_zero_point,
+                      data.quantization->output_multiplier, data.quantization->output_shift,
+                      data.quantization->output_activation_min,
+                      data.quantization->output_activation_max};
+  const int8_t* x = tflite::micro::GetTensorData<int8_t>(&lhs);
+  const int8_t* y = tflite::micro::GetTensorData<int8_t>(&rhs);
+  int8_t* out = tflite::micro::GetTensorData<int8_t>(output);
+  // BMM_OUT (fusion.cc): write [R][batches * C] (the TRANSPOSE [0, 2, 1, 3] +
+  // RESHAPE after this op) instead of [batches][R][C]. That buffer may share
+  // bytes with x or y, so every operand is staged before the first write.
+  int8_t* merged = nullptr;
+  int heads = 0;
+  const bool to_merged = aaml_fusion_bmm_target(context, node, &merged, &heads) &&
+                         heads == batches;
+  if (!npu_bmm_int8_kn_batch(x, y, to_merged ? merged : out, batches, R, C, K, q,
+                             to_merged ? (size_t)C : (size_t)R * C,
+                             to_merged ? batches * C : 0, to_merged))
+    return false;
+  if (to_merged) aaml_fusion_bmm_done(node);
+  return true;
+}
+
 // Perform a batch matrix multiply on
 // LHS <..., A, B>  X  RHS<..., B, C>
 // where the leading dimensions of LHS and RHS obey broadcasting rules
@@ -500,6 +549,12 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
       lhs_dims_count = orig_lhs_shape.DimensionsCount();
     }
   }
+
+  if (lhs->type == kTfLiteInt8 && rhs->type == kTfLiteInt8 &&
+      output->type == kTfLiteInt8 && !adj_x && !adj_y &&
+      AamlBmmInt8KN(context, node, *op_data, orig_lhs_shape, *lhs, orig_rhs_shape, *rhs,
+                    output))
+    return kTfLiteOk;
 
   TfLiteEvalTensor* rhs_tensor = adj_y ? const_cast<TfLiteEvalTensor*>(rhs)
                                        : op_data->rhs_transposed_tensor;

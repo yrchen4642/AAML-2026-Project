@@ -11,6 +11,8 @@
 //   ATTN      MUL(scores, scalar) -> ADD(., mask[C]) -> ADD(., scalar) -> SOFTMAX
 //   FC_HEADS  FULLY_CONNECTED -> RESHAPE [1, N, Hn, H] -> TRANSPOSE [0, 2, 1, 3]:
 //             the NPU writes the TRANSPOSE output directly (aaml_fusion_fc)
+//   BMM_OUT   BATCH_MATMUL -> TRANSPOSE [0, 2, 1, 3] -> RESHAPE: the NPU writes
+//             the RESHAPE output directly (aaml_fusion_bmm_target)
 //
 // Every intermediate value is rounded to int8 exactly as the TFLM reference
 // kernel does it, with the parameters the kernels computed in their own
@@ -61,10 +63,19 @@ bool aaml_fusion_eval(TfLiteContext* context, const TfLiteNode* node);
 bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
                     const tflite::FullyConnectedParams& params);
 
+// BMM_OUT (BATCH_MATMUL [1, Hn, N, H] -> TRANSPOSE [0, 2, 1, 3] -> RESHAPE
+// [..., N, Hn * H]): the BMM kernel asks where to write. true: *out is the
+// RESHAPE output, head b goes to out + b * H with rows Hn * H apart, and
+// *heads = Hn; after writing all of it the kernel calls aaml_fusion_bmm_done
+// (TRANSPOSE and RESHAPE then skip). false: write the BMM output as usual.
+bool aaml_fusion_bmm_target(TfLiteContext* context, const TfLiteNode* node, int8_t** out,
+                            int* heads);
+void aaml_fusion_bmm_done(const TfLiteNode* node);
+
 // Run-time switch (default true) and counters for the report.
 extern bool aaml_fusion_enabled;
 struct AamlFusionStats {
-  uint32_t ln_tail, sqd_mean, attn, fc_heads;   // chains found in the model
+  uint32_t ln_tail, sqd_mean, attn, fc_heads, bmm_out;   // chains found in the model
   uint32_t fused_calls, skipped_ops;  // since the last reset
 };
 extern AamlFusionStats aaml_fusion_stats;

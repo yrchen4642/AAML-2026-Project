@@ -320,6 +320,85 @@ static void test_fc_heads(int N, int K, int M, int H, int in_off, int w_off, boo
   report(ok, true, msg);
 }
 
+// npu_bmm_int8_kn: x [R][K] times y [K][C] (y not transposed), against plain loops.
+// ldo > 0: output rows ldo bytes apart; the bytes between rows stay untouched.
+static void test_bmm_kn(int R, int C, int K, int x_off, int y_off, bool want_used, int ldo = 0) {
+  FullyConnectedParams p = rand_params(false);
+  Buf8 x((size_t)R * K, x_off), y((size_t)K * C, y_off);
+  fill_i8(x.p(), (size_t)R * K);
+  fill_i8(y.p(), (size_t)K * C);
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  std::vector<int8_t> want((size_t)R * C);
+  for (int r = 0; r < R; ++r)
+    for (int c = 0; c < C; ++c) {
+      int32_t acc = 0;
+      for (int k = 0; k < K; ++k)
+        acc += (y.p()[(size_t)k * C + c] + q.a_offset) * (x.p()[(size_t)r * K + k] + q.b_offset);
+      int32_t v = MultiplyByQuantizedMultiplier(acc, q.output_multiplier, q.output_shift) +
+                  q.output_offset;
+      v = std::min(std::max(v, q.act_min), q.act_max);
+      want[(size_t)r * C + c] = (int8_t)v;
+    }
+  const int L = ldo > 0 ? ldo : C;
+  OutBuf out((size_t)(R - 1) * L + C, rnd(0, 3));
+  const bool used = npu_bmm_int8_kn(x.p(), y.p(), out.p(), R, C, K, q, ldo);
+  bool match = true;
+  if (used) {
+    const std::vector<int8_t> got = out.vec();
+    for (size_t i = 0; i < got.size(); ++i) {
+      const size_t r = i / L, c = i % L;
+      const int8_t e = c < (size_t)C ? want[r * C + c] : (int8_t)0x5a;
+      match = match && got[i] == e;
+    }
+  }
+  const bool ok = used == want_used && out.guards_ok() && match;
+  char msg[160];
+  snprintf(msg, sizeof msg, "BMM kn x[%d,%d]+%d y[%d,%d]+%d ldo=%d -> %s", R, K, x_off, K, C,
+           y_off, ldo, used ? "npu" : "not used");
+  report(ok, true, msg);
+}
+
+// npu_bmm_int8_kn_batch writing [R][batches * C] over its own inputs (as the
+// memory planner may place BMM_OUT's target): stage_all must read x and y
+// before the first write.
+static void test_bmm_kn_overlap(int batches, int R, int C, int K, long out_at) {
+  FullyConnectedParams p = rand_params(false);
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  const size_t nx = (size_t)batches * R * K, ny = (size_t)batches * K * C,
+               no = (size_t)batches * R * C;
+  // arena: [x][y], output placed at byte out_at (may cover x and / or y)
+  const size_t total = std::max(nx + ny, (size_t)out_at + no) + 16;
+  std::vector<int32_t> arena(total / 4 + 1);
+  int8_t* base = (int8_t*)arena.data();
+  int8_t* x = base;
+  int8_t* y = base + nx;
+  fill_i8(x, nx);
+  fill_i8(y, ny);
+  std::vector<int8_t> want(no);
+  for (int b = 0; b < batches; ++b)
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < C; ++c) {
+        int32_t acc = 0;
+        for (int k = 0; k < K; ++k)
+          acc += (y[(size_t)b * K * C + (size_t)k * C + c] + q.a_offset) *
+                 (x[(size_t)b * R * K + (size_t)r * K + k] + q.b_offset);
+        int32_t v = MultiplyByQuantizedMultiplier(acc, q.output_multiplier, q.output_shift) +
+                    q.output_offset;
+        v = std::min(std::max(v, q.act_min), q.act_max);
+        want[(size_t)r * batches * C + (size_t)b * C + c] = (int8_t)v;
+      }
+  int8_t* out = base + out_at;
+  const bool used = npu_bmm_int8_kn_batch(x, y, out, batches, R, C, K, q, (size_t)C,
+                                          batches * C, true);
+  const bool ok = used && std::equal(want.begin(), want.end(), out);
+  char msg[160];
+  snprintf(msg, sizeof msg, "BMM kn %d heads [%d,%d]x[%d,%d] -> [%d][%d] at +%ld over inputs", batches,
+           R, K, K, C, R, batches * C, out_at);
+  report(ok, true, msg);
+}
+
 // npu_requantize (fast path and its fallback) against TFLM's own
 // MultiplyByQuantizedMultiplier on edge and random accumulators. Left shifts
 // that would overflow are skipped: they are undefined behavior in TFLM.
@@ -553,6 +632,28 @@ int main(int argc, char** argv) {
     test_fc_heads(5, 32, 40, 7, 0, 0, false);       // M % H != 0
     npu_use_q8 = false;
     test_fc_heads(5, 32, 64, 16, 0, 0, false);      // RUN_Q8 off: no head split
+    npu_use_q8 = true;
+    g_bert_quant = bq;
+  }
+
+  // ---- BMM with the second operand [K][C] (attention probs x V) -------------
+  printf("== BMM second operand not transposed\n");
+  {
+    const bool bq = g_bert_quant;
+    g_bert_quant = true;
+    test_bmm_kn(125, 64, 125, 0, 0, true);    // BERT #31 slice
+    test_bmm_kn(9, 33, 40, 1, 3, true);       // K % 4 == 0, unaligned x
+    test_bmm_kn(300, 17, 7, 2, 0, true);      // K = 7 (padded to 8), odd sizes
+    test_bmm_kn(4, 300, 16, 0, 0, false);     // C > NPU_MAX_M: caller falls back
+    test_bmm_kn(125, 64, 125, 0, 0, true, 512);   // BERT #31 head into [125][512]
+    test_bmm_kn(7, 20, 30, 1, 2, true, 61);       // odd stride
+    test_bmm_kn(5, 20, 30, 0, 0, false, 10);      // ldo < C
+    test_bmm_kn_overlap(8, 125, 64, 125, 63488);  // BERT: target starts inside x (the probs)
+    test_bmm_kn_overlap(8, 125, 64, 125, 0);      // target == x
+    test_bmm_kn_overlap(3, 17, 9, 21, 900);       // covers the end of x and y
+    npu_use_q8 = false;
+    test_bmm_kn(6, 20, 30, 0, 1, true);       // RUN + CPU requantize
+    test_bmm_kn(6, 20, 30, 0, 1, false, 64);  // RUN cannot write with a row stride
     npu_use_q8 = true;
     g_bert_quant = bq;
   }

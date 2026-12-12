@@ -25,6 +25,8 @@
 #define NPU_API_H
 
 #include <stdint.h>
+#include <stddef.h>
+
 #include "npu_cmd.h"
 
 struct NpuQuant {
@@ -54,6 +56,22 @@ bool npu_fc_int8_heads(const int8_t* input, const int8_t* filter, const int32_t*
 //                     out[j * lhs_rows + i]
 bool npu_bmm_int8(const int8_t* lhs, const int8_t* rhs, int8_t* out,
                   int lhs_rows, int rhs_cols, int K, const NpuQuant& q);
+
+// batch_matmul slice whose second operand is [K][C] (not transposed, TFLM's
+// adj_y = false): x [R][K], y [K][C], out [R][C]; a_offset goes with y and
+// b_offset with x (as npu_bmm_int8 after TFLM's TransposeRowsColumns).
+// ldo > C (RUN_Q8 only): output rows ldo bytes apart, out[r*ldo + c]; used to
+// write one head's slice straight into [R][heads * C].
+bool npu_bmm_int8_kn(const int8_t* x, const int8_t* y, int8_t* out, int R, int C, int K,
+                     const NpuQuant& q, int ldo = 0);
+// All batches of such a BMM: x [batches][R][K], y [batches][K][C]; batch b's
+// output starts at out + b * out_bstride, rows ldo bytes apart (0: C).
+// stage_all: copy every operand into the driver's buffers before the first
+// RUN, so the output may overlap x and y; false without writing anything when
+// they do not fit (x: 256 KB padded, y: 64 KB padded).
+bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int batches, int R,
+                           int C, int K, const NpuQuant& q, size_t out_bstride, int ldo,
+                           bool stage_all);
 
 // out[n*M + m] = clamp(MultiplyByQuantizedMultiplier(C[n*M + m] + bias[m])
 //                      + output_offset), n < rows; bias may be nullptr.

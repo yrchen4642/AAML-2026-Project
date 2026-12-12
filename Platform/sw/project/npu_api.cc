@@ -283,19 +283,31 @@ static bool report_error(uint32_t status, int mc, int K, int nc, bool q8, NpuOpS
 
 // head > 0 (RUN_Q8 only): output split by blocks of `head` columns,
 // out[(m / head) * N * head + n * head + m % head], i.e. [M / head][N][head].
+enum { kPadA = 1, kPadB = 2 };
+
+// padded & kPadA / kPadB: A / B already has row stride K4 and is word
+// aligned (no copy, no clean: the caller cleaned it).
+// ldo > M (RUN_Q8 only, not with head): output row stride, out[n*ldo + m].
 static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, int K,
                                  const int8_t* B, int N, int8_t* out, const NpuQuant& q,
-                                 NpuOpStats& st, int head = 0) {
+                                 NpuOpStats& st, int head = 0, int padded = 0,
+                                 int ldo = 0) {
+  const bool a_padded = padded & kPadA, b_padded = padded & kPadB;
   if (K < 1 || K > NPU_MAX_K || M < 1 || M > NPU_MAX_LDC || N < 1) return false;
   if (head < 0 || (head > 0 && (M % head != 0 || !q8_ok(q)))) return false;
+  if (ldo == 0) ldo = M;
+  if (ldo < M || ldo > NPU_MAX_LDC || (ldo != M && (head > 0 || !q8_ok(q)))) return false;
   if (q.a_offset < NPU_OFS_MIN || q.a_offset > NPU_OFS_MAX ||
       q.b_offset < NPU_OFS_MIN || q.b_offset > NPU_OFS_MAX)
     return false;
   if ((uintptr_t)bias & 3u) return false;   // TFLM's int32 bias is always aligned
 
   const int K4 = npu_k4(K);
-  const bool copy_a = K4 != K || ((uintptr_t)A & 3u);
-  const bool copy_b = K4 != K || ((uintptr_t)B & 3u);
+  const int lda = a_padded ? K4 : K;
+  const bool copy_a = !a_padded && (K4 != K || ((uintptr_t)A & 3u));
+  if ((a_padded && ((uintptr_t)A & 3u)) || (b_padded && ((uintptr_t)B & 3u))) return false;
+  const int ldb = b_padded ? K4 : K;
+  const bool copy_b = !b_padded && (K4 != K || ((uintptr_t)B & 3u));
   const bool q8 = q8_ok(q);
 
   // Tiles: Mc rows of A per RUN (NPU limits); Nc vectors per chunk (NPU limit,
@@ -310,12 +322,12 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
   if (copy_b) Nc = min_i(Nc, NPU_BPAD_BYTES / K4);
 
   if (copy_a) st.a_copies++;
-  else        st.clean_lines += clean_operand(A, (uint32_t)M * K4);
+  else if (!a_padded) st.clean_lines += clean_operand(A, (uint32_t)M * K4);
   if (copy_b) st.b_copies++;
-  else        st.clean_lines += clean_operand(B, (uint32_t)N * K4);
+  else if (!b_padded) st.clean_lines += clean_operand(B, (uint32_t)N * K4);
 
   npu_set_ofs(q.a_offset, q.b_offset);
-  const uint32_t out_bytes = (uint32_t)N * M;
+  const uint32_t out_bytes = (uint32_t)(N - 1) * ldo + M;   // == N * M unless ldo > M
   if (q8) {
     if (bias) st.clean_lines += clean_operand(bias, (uint32_t)M * 4u);
     npu_set_qm(q.output_multiplier, q.output_shift);
@@ -326,17 +338,17 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
   bool ok = true;
   for (int n0 = 0; n0 < N && ok; n0 += Nc) {
     const int nc = min_i(Nc, N - n0);
-    const int8_t* b = B + (size_t)n0 * K;
+    const int8_t* b = B + (size_t)n0 * ldb;
     if (copy_b) {
       st.clean_lines += copy_rows((int8_t*)g_Bpad, b, nc, K, K4);
       b = (const int8_t*)g_Bpad;
     }
     npu_set_b(b);
-    npu_set_nl(nc, head > 0 ? head : M);   // ldc = M: bytes for RUN_Q8, words for RUN
+    npu_set_nl(nc, head > 0 ? head : ldo);   // ldc = M (or ldo): bytes for RUN_Q8, words for RUN
 
     for (int m0 = 0; m0 < M; m0 += Mc) {
       const int mc = min_i(Mc, M - m0);
-      const int8_t* a = A + (size_t)m0 * K;
+      const int8_t* a = A + (size_t)m0 * lda;
       if (copy_a) {
         st.clean_lines += copy_rows((int8_t*)g_Apad, a, mc, K, K4);
         a = (const int8_t*)g_Apad;
@@ -348,7 +360,7 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
       const uint64_t t0 = perf_get_mcycle64();
       if (q8) {
         npu_set_c(head > 0 ? out + (size_t)(m0 / head) * N * head + (size_t)n0 * head + m0 % head
-                           : out + (size_t)n0 * M + m0);
+                           : out + (size_t)n0 * ldo + m0);
         npu_set_bias(bias ? bias + m0 : nullptr);
         st.q8_runs++;
         status = npu_run_q8();
@@ -378,12 +390,13 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
 
 // Wraps one call: mcycle, phase counter deltas, call / fallback counts.
 static bool run_op(NpuOpStats& st, const int8_t* A, const int32_t* bias, int M, int K,
-                   const int8_t* B, int N, int8_t* out, const NpuQuant& q, int head = 0) {
+                   const int8_t* B, int N, int8_t* out, const NpuQuant& q, int head = 0,
+                   int padded = 0, int ldo = 0) {
   const uint64_t t0 = perf_get_mcycle64();
   npu_cnt_t c0, c1;
   npu_read_cnts(&c0);
   st.calls++;
-  const bool ok = matrix_times_vectors(A, bias, M, K, B, N, out, q, st, head);
+  const bool ok = matrix_times_vectors(A, bias, M, K, B, N, out, q, st, head, padded, ldo);
   if (!ok) st.fallbacks++;
   npu_read_cnts(&c1);
   for (int i = 0; i < NPU_NUM_CNT; ++i) st.cnt[i] += (uint32_t)(c1.c[i] - c0.c[i]);
@@ -412,4 +425,85 @@ bool npu_fc_int8_heads(const int8_t* input, const int8_t* filter, const int32_t*
 bool npu_bmm_int8(const int8_t* lhs, const int8_t* rhs, int8_t* out, int lhs_rows,
                   int rhs_cols, int K, const NpuQuant& q) {
   return run_op(npu_stats.bmm, lhs, nullptr, lhs_rows, K, rhs, rhs_cols, out, q);
+}
+
+// -----------------------------------------------------------------------------
+// batch_matmul with the second operand not transposed (TFLM adj_y = false):
+// for every batch b, out_b[r*ldo + c] = sum_k (y_b[k*C + c] + a_offset) *
+// (x_b[r*K + k] + b_offset), with x_b = x + b*R*K, y_b = y + b*K*C and
+// out_b = out + b*out_bstride. y_b^T is built straight into g_Apad with row
+// stride K4 (one transposing copy instead of TFLM's TransposeRowsColumns plus
+// the padded copy of A). When every batch fits, all of x goes to g_Bpad and
+// all of y^T to g_Apad before the first RUN; then the output may overlap the
+// inputs (stage_all requires that, else nothing is written and false).
+// -----------------------------------------------------------------------------
+static void build_yt(int8_t* a, const int8_t* y, int C, int K, int K4) {
+  for (int c = 0; c < C; ++c) {
+    int8_t* d = a + (size_t)c * K4;
+    const int8_t* src = y + c;
+    for (int k = 0; k < K; ++k) d[k] = src[(size_t)k * C];
+  }
+}
+
+bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int batches, int R,
+                           int C, int K, const NpuQuant& q, size_t out_bstride, int ldo,
+                           bool stage_all) {
+  if (batches < 1 || R < 1 || C < 1 || K < 1 || K > NPU_MAX_K || C > NPU_MAX_M) return false;
+  if (ldo != 0 && ldo < C) return false;
+  const int K4 = npu_k4(K);
+  const size_t ya = (size_t)C * K4, xb = (size_t)R * K4;
+  if (ya > NPU_APAD_BYTES) return false;
+  const bool all_y = ya * batches <= NPU_APAD_BYTES;
+  const bool all_x = xb * batches <= NPU_BPAD_BYTES;
+  if (stage_all && (!all_x || !all_y)) return false;
+  NpuOpStats& st = npu_stats.bmm;
+  int8_t* A = (int8_t*)g_Apad;
+  int8_t* B = (int8_t*)g_Bpad;
+  if (all_y) {
+    for (int b = 0; b < batches; ++b) build_yt(A + b * ya, y + (size_t)b * K * C, C, K, K4);
+    st.a_copies += batches;
+    st.clean_lines += cache_clean(A, (uint32_t)(ya * batches));
+  }
+  if (all_x) {
+    for (int b = 0; b < batches; ++b)
+      st.clean_lines += copy_rows(B + b * xb, x + (size_t)b * R * K, R, K, K4);
+    st.b_copies += batches;
+  }
+  for (int b = 0; b < batches; ++b) {
+    const int8_t* a = A + (all_y ? b * ya : 0);
+    if (!all_y) {
+      build_yt(A, y + (size_t)b * K * C, C, K, K4);
+      st.a_copies++;
+      st.clean_lines += cache_clean(A, (uint32_t)ya);
+    }
+    const int8_t* bx = all_x ? B + b * xb : x + (size_t)b * R * K;
+    if (run_op(st, a, nullptr, C, K, bx, R, out + b * out_bstride, q, 0,
+               kPadA | (all_x ? kPadB : 0), ldo))
+      continue;
+    if (!stage_all) return false;   // inputs untouched: the caller falls back
+    // Everything is staged, but the output may already have overwritten x or
+    // y: finish from the staged copies on the CPU (the failed RUN_Q8's output
+    // lines were invalidated by matrix_times_vectors).
+    const int L = ldo > 0 ? ldo : C;
+    for (int bb = b; bb < batches; ++bb)
+      for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c) {
+          const int8_t* av = A + bb * ya + (size_t)c * K4;
+          const int8_t* bv = B + bb * xb + (size_t)r * K4;
+          int32_t acc = 0;
+          for (int k = 0; k < K; ++k) acc += (av[k] + q.a_offset) * (bv[k] + q.b_offset);
+          int32_t v = tflite::MultiplyByQuantizedMultiplier(acc, q.output_multiplier,
+                                                            q.output_shift) + q.output_offset;
+          v = v < q.act_min ? q.act_min : v;
+          v = v > q.act_max ? q.act_max : v;
+          out[bb * out_bstride + (size_t)r * L + c] = (int8_t)v;
+        }
+    return true;
+  }
+  return true;
+}
+
+bool npu_bmm_int8_kn(const int8_t* x, const int8_t* y, int8_t* out, int R, int C, int K,
+                     const NpuQuant& q, int ldo) {
+  return npu_bmm_int8_kn_batch(x, y, out, 1, R, C, K, q, 0, ldo, false);
 }
