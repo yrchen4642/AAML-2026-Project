@@ -656,7 +656,8 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + TRANSPOSE 整塊複製 | 542.5M | −30.7% |
 | + FC_HEADS、SQD_MEAN 依 mean 共用表 | 513.7M | −34.4% |
 | + BMM #31 不轉置 V、BMM_OUT | 503.9M | −35.6% |
-| + FC 權重只 clean 一次、ATTN 機率直接交給 BMM、V 4×4 區塊轉置 | **487.4M** | **−37.7%** |
+| + FC 權重只 clean 一次、ATTN 機率直接交給 BMM、V 4×4 區塊轉置 | 487.4M | −37.7% |
+| + residual ADD 用 2D 表（13.12） | **469.4M** | **−40.0%** |
 
 BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一版見 13.11）：
 
@@ -670,7 +671,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 | MEAN | 34 | 12.9M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
 | TRANSPOSE / RESHAPE | 32 / 33 | 44k / 39k | 32 個 TRANSPOSE 和 32 個 RESHAPE 都跳過（原本合計 43.4M） |
 
-5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）。
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）。
 
 ### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
 
@@ -710,3 +711,20 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 - 板子（5 筆全部 PASS）：平均 487.4M（485.1M / 481.7M / 486.6M / 489.9M / 493.5M），5 筆合計 37.49 s。BMM #31 每層 3.23M → 1.39M，BATCH_MATMUL 合計 30.3M → 15.5M；ATTN 第一個 op 每層 8.09M → 8.30M（改寫成列寬 128）。
 - profile（sample 0，494.5M）：MUL 221.9M、FC 141.5M、ADD 67.3M、SQD 31.7M、BMM 15.5M、MEAN 12.9M、RSQRT 1.7M。
 - 測試：host_test 785/785（新增 staged 的 BMM 測試）、host model golden 5/5、和不融合版本 400 筆隨機輸入結果一樣、`fusion_diff.py 181` PASS；強制走 release(false) 的路徑也 golden PASS。
+
+### 13.12 residual ADD 用 2D 表（`fast_ops.cc` 的 `pair_lut_apply`）
+
+16 個 residual ADD（FC 輸出 + 上一個 LayerNorm 輸出，[125,512]）原本每個約 3.6–4.2M。原本已經用 256 格表處理兩個輸入的縮放，每個元素只剩 1 次 MBQM。
+
+- **觀察**（host dump，sample 1、3）：FC 那一邊只有 3–43 種值，LN 那一邊幾乎是全部 256 種。
+- **做法**：輸出只由 (a, b) 兩個 int8 決定，所以整個 op 可以看成一張 256×256 的 int8 表。
+  - 種類少的那一邊當列（row），每一列第一次用到時才算 256 格。每一格都用原本逐元素路徑的算式（t1、t2、combine、out8），所以結果完全一樣。
+  - 用前 512 個元素各算有幾種值，種類少的那一邊當列。兩邊都超過 64 種就不用表。
+  - 最多建 n/1024 列（每個 ADD 最多算 n/4 格）。超過時，已經寫好的元素照用，剩下的改走原本的逐元素路徑。
+  - 只在兩個輸入元素數相同（沒有 broadcast）時使用。
+- **為什麼只讀一遍**：第一版先掃一遍兩個輸入取值域、再查表，板子上幾乎沒變快（ADD 合計 67.3M → 62.5M，ADD #6 反而 4.2M → 5.2M）。從 profile 回推，一個 cache line miss 約 175 cycles；先掃一遍會讓 128 KB 的輸入從 DDR 讀兩次，多出來的 miss 抵掉了省下的計算。改成只讀一遍、需要時才建列。
+- **板子**（5 筆全部 PASS）：平均 469.4M（466.9M / 463.3M / 468.3M / 472.1M / 476.2M），5 筆合計 36.10 s。ADD 合計 67.3M → 48.6M，residual ADD 每個約 2.8M，其中約一半是 cache miss。
+- **測試**：
+  - `fast_ops_test` 5280/5280。新增 2D 表的測試：BERT 的值域、只能建 4 列的邊界、列數用完中途改走逐元素路徑、窄的一邊在 input 2、SUB / SQD 隨機，並用 `fast_pair_lut_uses()` 確認走的路徑。
+  - host model golden 5/5，每次 invoke 用表 16–17 次。
+  - 和不融合版本比對 400 筆隨機輸入，結果完全一樣。

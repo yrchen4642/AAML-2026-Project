@@ -31,6 +31,10 @@
 #include "fusion.h"
 #define HOST_HAS_FUSION 1
 #endif
+#if __has_include("fast_ops.h")
+#include "fast_ops.h"
+#define HOST_HAS_PAIR_LUT 1
+#endif
 
 extern "C" {
 extern const uint8_t g_model[];
@@ -207,6 +211,14 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
           "skipped ops %u\n",
           id, aaml_fusion_stats.ln_tail, aaml_fusion_stats.sqd_mean, aaml_fusion_stats.attn,
           aaml_fusion_stats.fc_heads, aaml_fusion_stats.bmm_out, aaml_fusion_stats.fused_calls, aaml_fusion_stats.skipped_ops);
+#endif
+#ifdef HOST_HAS_PAIR_LUT
+  {
+    static unsigned prev = 0;
+    const unsigned now = fast_pair_lut_uses();
+    fprintf(stderr, "invoke %u fast ops: 2-D value-range tables %u\n", id, now - prev);
+    prev = now;
+  }
 #endif
   TfLiteTensor* out = interp.output(0);
   if (out == nullptr || out->type != kTfLiteFloat32 ||

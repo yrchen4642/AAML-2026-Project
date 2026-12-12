@@ -22,6 +22,10 @@
 
 #include "tensorflow/lite/kernels/internal/types.h"
 
+// How many ADD / SUB / SQD calls ran entirely on the 2-D table (equal-size
+// inputs, one side with few values; see fast_ops.cc). For tests and stats.
+unsigned fast_pair_lut_uses();
+
 // reference_integer_ops::Add / BroadcastAdd4DSlow (int8)
 bool fast_add_int8(const tflite::ArithmeticParams& params,
                    const tflite::RuntimeShape& input1_shape, const int8_t* input1_data,

@@ -250,6 +250,38 @@ static void test_binary(Op op, std::vector<int> d1, std::vector<int> d2, Q a, Q 
   report(used && bad == 0, msg);
 }
 
+// Equal-size inputs with chosen value ranges: [lo1, hi1] and [lo2, hi2].
+// expect_lut: 1 the 2-D table path must be used, 0 must not, -1 either.
+// late_wide: the second half of input 1 spans all 256 values (the table runs
+// out of rows part way and the rest goes the per-element way).
+static void test_pair(Op op, std::vector<int> d1, std::vector<int> d2, Q a, Q b, Q o, bool relu,
+                      int lo1, int hi1, int lo2, int hi2, int expect_lut, const char* tag,
+                      bool late_wide = false) {
+  const RuntimeShape s1 = shape(d1), s2 = shape(d2), so = bcast_shape(s1, s2);
+  const ArithmeticParams p = params_for(op, a, b, o, relu);
+  std::vector<int8_t> x1(s1.FlatSize()), x2(s2.FlatSize());
+  for (auto& v : x1) v = (int8_t)rnd(lo1, hi1);
+  for (auto& v : x2) v = (int8_t)rnd(lo2, hi2);
+  x1[rnd(0, (int)x1.size() - 1)] = (int8_t)lo1;   // make sure both ends occur
+  x1[rnd(0, (int)x1.size() - 1)] = (int8_t)hi1;
+  x2[rnd(0, (int)x2.size() - 1)] = (int8_t)lo2;
+  x2[rnd(0, (int)x2.size() - 1)] = (int8_t)hi2;
+  if (late_wide)
+    for (size_t i = x1.size() / 2; i < x1.size(); ++i) x1[i] = (int8_t)rnd(-128, 127);
+  std::vector<int8_t> r(so.FlatSize()), f(so.FlatSize(), 0x55);
+  ref_binary(op, p, s1, x1.data(), s2, x2.data(), so, r.data());
+  const unsigned u0 = fast_pair_lut_uses();
+  const bool used = fast_binary(op, p, s1, x1.data(), s2, x2.data(), so, f.data());
+  const int lut = (int)(fast_pair_lut_uses() - u0);
+  int bad = 0;
+  for (size_t i = 0; i < r.size(); ++i) bad += r[i] != f[i];
+  char msg[220];
+  snprintf(msg, sizeof msg, "%s %s %s x %s a[%d,%d] b[%d,%d] lut=%d (%d mismatches)",
+           kOpName[op], tag, shape_str(s1).c_str(), shape_str(s2).c_str(), lo1, hi1, lo2, hi2,
+           lut, bad);
+  report(used && bad == 0 && (expect_lut < 0 || expect_lut == lut), msg);
+}
+
 // ---------------------------------------------------------------------------
 // Softmax and Mean
 // ---------------------------------------------------------------------------
@@ -379,6 +411,50 @@ int main(int argc, char** argv) {
     test_binary(op, d1, d2, a, b, o, op != kSqd && rnd(0, 4) == 0, "rnd");
   }
   printf("   %d cases\n", tests - t0);
+
+  // ---- 2-D table over the inputs' value ranges (residual ADDs) ----
+  printf("== ADD / SUB / SQD 2-D value-range table\n");
+  {
+    const int t2 = tests;
+    // BERT residual ADDs: FC side narrow, LN side full (sample 1: 3..43 x 170..256)
+    test_pair(kAdd, {125, 512}, {1, 125, 512}, {0.0842f, -54}, {0.0704f, -56}, {0.0842f, -54},
+              false, -75, -33, -125, 127, 1, "#35");
+    test_pair(kAdd, {1, 125, 512}, {1, 125, 512}, {0.23f, -65}, {0.0842f, -54}, {0.2f, -60},
+              false, -128, 127, -110, -108, 1, "#216-like");
+    test_pair(kAdd, {1, 125, 512}, {1, 125, 512}, {0.00666f, -35}, {0.00337f, -24},
+              {0.00666f, -35}, false, -128, 127, -128, 127, 0, "full x full");
+    // n = 4096: at most n / 1024 = 4 rows; 5 row values run out part way
+    test_pair(kAdd, {64, 64}, {64, 64}, {0.05f, 3}, {0.07f, -9}, {0.1f, 1}, false, 0, 3, -128,
+              127, 1, "4 rows");
+    test_pair(kAdd, {64, 64}, {64, 64}, {0.05f, 3}, {0.07f, -9}, {0.1f, 1}, false, -128, 127, 7,
+              10, 1, "4 rows, side 2");
+    test_pair(kAdd, {64, 64}, {64, 64}, {0.05f, 3}, {0.07f, -9}, {0.1f, 1}, false, 0, 4, -128,
+              127, 0, "5 rows");
+    test_pair(kAdd, {125, 512}, {125, 512}, {0.0842f, -54}, {0.0704f, -56}, {0.0842f, -54}, false,
+              -75, -33, -128, 127, 0, "late wide", true);
+    test_pair(kSub, {125, 512}, {125, 512}, {0.0842f, -54}, {0.0704f, -56}, {0.0842f, -54}, false,
+              -128, 127, -20, 20, 1, "SUB side 2");
+    test_pair(kAdd, {1000}, {1000}, {0.05f, 3}, {0.07f, -9}, {0.1f, 1}, false, 0, 0, 0, 0, 0,
+              "n < 2048");
+    test_pair(kAdd, {8, 512}, {8, 512}, {0.05f, 3}, {0.07f, -9}, {0.1f, 1}, false, 5, 5, -128, 127,
+              1, "one value");
+    for (int it = 0; it < 300; ++it) {
+      const Op op = (Op)(rnd(0, 2) == 0 ? kAdd : rnd(0, 1) ? kSub : kSqd);
+      const int rows = rnd(1, 140), cols = rnd(1, 600);
+      const Q a = {rndlog(1e-4f, 5.f), rnd(-128, 127)}, b = {rndlog(1e-4f, 5.f), rnd(-128, 127)};
+      Q o = {rndlog(1e-4f, 5.f), rnd(-128, 127)};
+      const double twice = 2.0 * std::max(a.scale, b.scale);
+      const double lim = op == kSqd ? twice * twice / (1 << 14) : twice / (1 << 20);
+      o.scale = std::max(o.scale, (float)(lim * 1.01));
+      const int w1 = rnd(0, 60), w2 = rnd(0, 255);
+      const int lo1 = rnd(-128, 127 - w1), lo2 = rnd(-128, 127 - w2);
+      const bool swap = rnd(0, 1);
+      test_pair(op, {rows, cols}, {rows, cols}, a, b, o, op != kSqd && rnd(0, 4) == 0,
+                swap ? lo2 : lo1, swap ? lo2 + w2 : lo1 + w1, swap ? lo1 : lo2,
+                swap ? lo1 + w1 : lo2 + w2, -1, "rnd");
+    }
+    printf("   %d cases\n", tests - t2);
+  }
 
   printf("== random softmax and mean\n");
   const int t1 = tests;

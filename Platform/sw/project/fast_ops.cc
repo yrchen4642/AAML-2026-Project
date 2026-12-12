@@ -10,7 +10,9 @@
 //     out = clamp(MBQM_small(raw, mo, sho) + out_off)
 //   s1 and s2 are taken from 256-entry tables built with TFLM's own function;
 //   the last MBQM uses fast_math.h. With a scalar input the whole op is a
-//   256-entry int8 table, built with TFLM's functions only.
+//   256-entry int8 table, built with TFLM's functions only. With equal-size
+//   inputs where one side takes few values, a 2-D int8 table whose rows are
+//   filled on first use; every entry is the per-element path's own result.
 // MUL: out = clamp(out_off + MBQM((x + off1) * (y + off2), mo, sho)); the
 //   MBQM is fast_math.h's, the loops walk the 4-D broadcast row by row instead
 //   of computing two 4-D indices per element.
@@ -177,6 +179,71 @@ struct AddLikeBody {
   }
 };
 
+// Same-size inputs where one side takes few values (BERT's residual ADDs:
+// the FC side spans 3..43 values, the LayerNorm side almost all 256). The op
+// becomes a 256 x 256 int8 table, rows = values of the narrow side, filled on
+// first use with the per-element path's own result (t1, t2, combine, out8),
+// so the result is identical. One pass over the data: scanning the value
+// ranges first would read both 64 KB inputs twice, and on this board a
+// cache-line miss costs about as much as the arithmetic it saves.
+const int kPairSample = 512;    // elements looked at to pick the row side
+const int kPairMaxRows = 64;    // more distinct values than this: no table
+struct PairLutState {
+  int8_t lut[256 * 256];        // [row value + 128][column value + 128]
+  uint8_t rowok[256];
+  unsigned uses;
+} g_pair;
+
+int distinct_values(const int8_t* x, int n) {
+  uint8_t seen[256];
+  memset(seen, 0, sizeof seen);
+  int k = 0;
+  for (int i = 0; i < n; ++i) {
+    const int v = x[i] + 128;
+    k += !seen[v];
+    seen[v] = 1;
+  }
+  return k;
+}
+
+// Returns how many leading elements were written (n when all were); the
+// caller finishes the rest the per-element way.
+template <int kKind>
+int pair_lut_apply(const int32_t* t1, const int32_t* t2, const OutStage& o, const int8_t* a,
+                   const int8_t* b, int8_t* out, int n) {
+  if (n < 4 * kPairSample) return 0;
+  const int da = distinct_values(a, kPairSample), db = distinct_values(b, kPairSample);
+  if (da > kPairMaxRows && db > kPairMaxRows) return 0;
+  const bool rows_a = da <= db;
+  const int8_t* r = rows_a ? a : b;   // row side
+  const int8_t* c = rows_a ? b : a;   // column side
+  const int32_t* tr = (rows_a ? t1 : t2) + 128;
+  const int32_t* tc = (rows_a ? t2 : t1) + 128;
+  // Row budget: at most n / 4 table entries computed.
+  const int max_rows = n / (4 * 256) < kPairMaxRows ? n / (4 * 256) : kPairMaxRows;
+  int8_t* lut = g_pair.lut + 128 * 256 + 128;   // lut[rv * 256 + cv], rv, cv in -128..127
+  uint8_t* rowok = g_pair.rowok + 128;
+  memset(g_pair.rowok, 0, sizeof g_pair.rowok);
+  int rows = 0;
+  for (int i = 0; i < n; ++i) {
+    const int rv = r[i];
+    if (!rowok[rv]) {
+      if (rows == max_rows) return i;
+      ++rows;
+      rowok[rv] = 1;
+      const int32_t sr = tr[rv];
+      int8_t* row = lut + rv * 256;
+      if (rows_a)
+        for (int cv = -128; cv <= 127; ++cv) row[cv] = out8<false>(combine<kKind>(sr, tc[cv]), o);
+      else
+        for (int cv = -128; cv <= 127; ++cv) row[cv] = out8<false>(combine<kKind>(tc[cv], sr), o);
+    }
+    out[i] = lut[rv * 256 + c[i]];
+  }
+  ++g_pair.uses;
+  return n;
+}
+
 template <int kKind>
 bool add_like(const ArithmeticParams& p, const RuntimeShape& s1, const int8_t* d1,
               const RuntimeShape& s2, const int8_t* d2, const RuntimeShape& so, int8_t* out) {
@@ -207,6 +274,17 @@ bool add_like(const ArithmeticParams& p, const RuntimeShape& s1, const int8_t* d
       lut[x + 128] = (int8_t)v;
     }
     return scalar_lut_apply(s1, d1, s2, d2, so, out, lut);
+  }
+  // Equal flat sizes of broadcast-compatible shapes: no dimension broadcasts,
+  // so the op is element-wise in flat order (walk's s1 == s2 case).
+  const int n = so.FlatSize();
+  if (s1.DimensionsCount() <= 4 && s2.DimensionsCount() <= 4 && so.DimensionsCount() <= 4 &&
+      s1.FlatSize() == n && s2.FlatSize() == n) {
+    const int done = pair_lut_apply<kKind>(t1, t2, body.o, d1, d2, out, n);
+    if (done > 0) {
+      body(d1 + done, 1, d2 + done, 1, out + done, n - done);
+      return true;
+    }
   }
   return walk(s1, d1, s2, d2, so, out, body);
 }
@@ -240,6 +318,8 @@ struct MulBody {
 };
 
 }  // namespace
+
+unsigned fast_pair_lut_uses() { return g_pair.uses; }
 
 bool fast_add_int8(const ArithmeticParams& params, const RuntimeShape& input1_shape,
                    const int8_t* input1_data, const RuntimeShape& input2_shape,
