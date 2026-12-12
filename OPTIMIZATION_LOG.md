@@ -11,9 +11,12 @@
 | 參考：Lab 2 mode 1 | Lab 2 的 NPU，`LOAD_A` + `MAC` | 5.71G | 2.29G | 3.42G | 上板 5/5 PASS |
 | Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.163 ns |
 | Opt 2 + `sw-v2` | P = 32：一個 cycle 32 個 MAC；software 換成 v2 driver 和 `fast_ops.cc` | 1.05G | 0.426G | 0.619G | 上板 5/5 PASS（`integration-v2`），完整 SoC post-route WNS +0.173 ns |
-| Opt 3 | requantize 搬進 NPU：bias、requantize、int8 寫回 | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.142 ns，尚待 driver（`npu_api.cc` 還是用 RUN） |
+| Opt 3 | requantize 搬進 NPU：bias、requantize、int8 寫回；driver 改用 `RUN_Q8` | 0.783G | – | – | 上板 5/5 PASS（`integration-v2` `ce3525d`），完整 SoC post-route WNS +0.142 ns |
+| Opt 3 + fusion | software：連續的 int8 op 合成一次算（`fusion.cc`），FC、BMM 直接寫出 TRANSPOSE、RESHAPE 之後的排列 | 0.469G | – | – | 上板 5/5 PASS（`integration-v2` `71f7494`） |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
+
+Opt 3 的兩列是張睿承用 Opt 3 的 bitstream 上板量的，total 是選單 `t` 五筆的平均（`Platform/sw/project/NPU_README.md` 第 13.8 節），沒有同一版的 FC + BMM 拆分。Driver 和 fusion 都是張睿承的 software，見下面 Opt 3 一節。
 
 Opt 2 那一列是 `integration-v2` 修正 `g_clean_once` 之後（`d0d8773`）上板量的（Opt 2 的 hardware 加上張睿承的 `sw-v2`）：total 是選單 `t` 五筆的平均，FC + BMM 和其他 op 是 `t` 之後再跑一次 sample 0 的 per-op profile。其他 op 從 3.42G 降到 0.62G 是 `sw-v2` 的 `fast_ops.cc`，不是 hardware；FC + BMM 也包含 CPU 做的 requantize。Opt 1 沒有和 `sw-v2` 一起上板。
 
@@ -309,7 +312,40 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - RTL 和 `hw-v2` 只差註解（README 的路徑）。
 - 結果：`run_host_test.sh` 的 model test 469 / 469、host test 737 / 737、fast ops 4,664 / 4,664、q8 example 371 / 371，ASan/UBSan 沒有錯，12 個 mutant 全部抓到；`run_v2_sim.sh` 全部 PASS，數字和 `hw-v2` 一樣；rv32 `make sw_build` 沒有 warning。`npu_api.cc` 沒動，所以現在的 driver 還是用 RUN。
 
-**上板：** 要等 driver 改用 `RUN_Q8`。`npu_api.cc` 是張睿承的檔案，交給他改。
+**Driver（張睿承，`ce3525d`，2026-12-11）：** `npu_api.cc` 照 `NPU_README.md` 第 12.5、12.6 節改用 `RUN_Q8`：
+
+- C 直接是 output tensor 裡的位置 `out + n0·M + m0`，ldc = M bytes；bias 每塊 tile 送 `bias + m0`，BMM 送 0；`SET_QM`、`SET_QO` 每次呼叫送一次。
+- 第一次 RUN 前 clean output 頭尾不完整的 line、inval 中間的 line；最後一次 RUN 之後 inval 整段，出錯時也一樣。
+- 量化參數不在第 12.3 節的範圍內就走原本的 RUN 加 CPU requantize。BERT 的 op 都在範圍內。
+- bias 在 `.rodata`，和 filter 一樣只 clean 第一次。`NPU_CLEAN_ONCE_SLOTS` 後來從 64 改成 160（`4ceedb6`），50 個 FC 的 filter 加 bias 共 100 段才放得下。
+
+**Fusion（張睿承，`e15d3e0`～`71f7494`，2026-12-12）：** 連續的 int8 op 由第一個 op 一次算完，後面的 op 偵測到已經算完就跳過，符合助教 2026-12-07 的說明。每次 inference 74 組、跳過 173 個 op，細節在 `NPU_README.md` 第 13 節。和 NPU 有關的兩種：
+
+- FC_HEADS：Q、K、V 的 FC 用 `RUN_Q8` 把每個 head 的 64 欄寫到 TRANSPOSE 輸出裡的位置（C = 該 head 區塊裡的位置，ldc = 64），RESHAPE 和 TRANSPOSE 跳過。一次 RUN 不能跨 head，所以 A tile 從 128 列變 64 列。
+- BMM_OUT：attention 輸出的 BMM 不呼叫 TFLM 的 `TransposeRowsColumns`，V 直接轉置進 `g_Apad`；每個 head 以列間距 512 寫進 RESHAPE 的輸出，TRANSPOSE 和 RESHAPE 跳過。memory planner 把這個輸出放在機率的同一段記憶體，所以第一次 RUN 前先把 8 個 head 的輸入全部複製走（`stage_all`）。
+- 兩種的 output 範圍都只有 NPU 在寫，輸入在第一次 RUN 前已經讀完，第 12.5 節的 clean / inval 規則照樣成立。BMM_OUT 每個 head 的範圍裡夾著其他 head 的欄位，那些欄位同樣是 NPU 寫的，inval 不會丟掉有用的資料。
+
+**上板（張睿承量，Opt 3 bitstream，選單 `t` 五筆平均，五筆都 PASS）：**
+
+| 版本 | cycles / inference | 和 Opt 2 比 |
+|---|---|---|
+| Opt 2 + `sw-v2`（`d0d8773` 之後） | 1,046.8M | – |
+| Opt 3 `RUN_Q8`，不融合 | 782.55M | −25.2% |
+| + LayerNorm、attention 的 op 融合，Softmax 每列查表，TRANSPOSE 整塊複製 | 542.5M | −48.2% |
+| + FC_HEADS，SQD_MEAN 依 mean 共用表 | 513.7M | −50.9% |
+| + BMM_OUT | 503.9M | −51.9% |
+| + FC 權重只 clean 一次，ATTN 機率直接交給 BMM，V 4 × 4 區塊轉置 | 487.4M | −53.4% |
+| + residual ADD 用 2D 表 | **469.4M** | **−55.2%** |
+
+- `RUN_Q8` 比 Opt 2 少了約 264M。CPU requantize 在 Opt 2 是 252.8M（sample 0），目前推測省下的大多是這部分，`RUN_Q8` 不融合那一版沒有 FC、BMM 的 profile 可以對。
+- 最後一版 469.4M 比 v1（6.37G）快 13.6 倍，比 Lab 2 mode 1（5.71G）快 12.2 倍。五筆合計 36.10 s。
+
+**Host 上重跑（2026-12-12，`71f7494`，沒有重新上板）：**
+
+- `run_host_test.sh`：model test 469 / 469、host test 785 / 785、fast ops 5,280 / 5,280、q8 example 371 / 371，ASan/UBSan 沒有錯，12 個 mutant 全部抓到。
+- rv32 `make sw_build` 沒有 warning。
+- host model（`HOST_DEFINES=-DNPU_SW_EMU=1`）：golden 5 / 5 PASS，logits 和合進 Opt 3 之前的 `db9e958` 每個 bit 都一樣；`compare_random.sh` 200 筆隨機輸入和 `db9e958` 全部一樣。
+- 每次 inference 613 次 RUN 都是 `RUN_Q8`（FC_HEADS 把 tile 切小，所以比 517 次多），沒有 fallback、沒有 error。
 
 ---
 
@@ -321,4 +357,7 @@ cd Platform/hw && bash tb/run_ras_eq.sh                              # CPU 的 R
 cd Platform/sw && bash project_tests/run_host_test.sh                # C model、driver、fast ops 測試和理想 cycle 估計（P = 32）
 cd Platform/sw && NPU_EMU_P=4 bash project_tests/run_host_test.sh    # 同上，P = 4（Opt 1）
 # Opt 3：run_v2_sim.sh 已經包含 requant_unit_tb 和 RUN_Q8 的測資；host test 的 npu_model_test 和 q8_example_test 包含 RUN_Q8
+cd Platform && make sw_build -j12                                    # 先產生 host model 要用的 TFLM tree（套好 tflm_patches）
+cd Platform/sw && make -C project_tests/host_model -j12 HOST_DEFINES=-DNPU_SW_EMU=1 && ../build/sw/host/host_model --golden
+cd Platform/sw && bash project_tests/host_model/compare_random.sh REF_BIN NEW_BIN 200   # 兩個 build 的 logits 每個 bit 都要一樣
 ```
