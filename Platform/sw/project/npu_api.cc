@@ -129,7 +129,9 @@ static inline uint32_t cache_inval(const void* p, uint32_t bytes) {
 // cbo is a no-op anyway.
 #if defined(__riscv) && !defined(NPU_HW_COHERENCE)
 extern "C" const char _srodata[], _erodata[];
-#define NPU_CLEAN_ONCE_SLOTS 64   // BERT-Medium has 50 FC filters
+// BERT-Medium: 50 FC filters + 50 biases (RUN_Q8 reads the bias in place too).
+// With 64 slots the last 18 FCs' weights were cleaned on every inference.
+#define NPU_CLEAN_ONCE_SLOTS 160
 // The count lives in the same struct as the slots: an int on its own goes to
 // .sbss, which crt0 does not zero (linker.ld clears .bss/.bss.*/COMMON only).
 static struct {
@@ -437,34 +439,66 @@ bool npu_bmm_int8(const int8_t* lhs, const int8_t* rhs, int8_t* out, int lhs_row
 // all of y^T to g_Apad before the first RUN; then the output may overlap the
 // inputs (stage_all requires that, else nothing is written and false).
 // -----------------------------------------------------------------------------
+// a[c*K4 + k] = y[k*C + c]. Word-aligned y with C % 4 == 0: 4x4 blocks, four
+// word loads (rows k..k+3, columns c..c+3) and four word stores (rows c..c+3
+// of a, columns k..k+3); a's rows are word aligned (K4 % 4 == 0).
+typedef uint32_t __attribute__((may_alias)) u32_alias;   // word access to int8 data
+
 static void build_yt(int8_t* a, const int8_t* y, int C, int K, int K4) {
+  int k0 = 0;
+  if (((uintptr_t)y & 3u) == 0 && (C & 3) == 0) {
+    for (; k0 + 4 <= K; k0 += 4) {
+      const u32_alias* r0 = (const u32_alias*)(y + (size_t)k0 * C);
+      const u32_alias* r1 = (const u32_alias*)((const int8_t*)r0 + C);
+      const u32_alias* r2 = (const u32_alias*)((const int8_t*)r1 + C);
+      const u32_alias* r3 = (const u32_alias*)((const int8_t*)r2 + C);
+      for (int c = 0; c < C; c += 4) {
+        const uint32_t w0 = r0[c >> 2], w1 = r1[c >> 2], w2 = r2[c >> 2], w3 = r3[c >> 2];
+        // little endian: byte j of wi is y[k0 + i][c + j]; output row c + j
+        // gets bytes (w0_j, w1_j, w2_j, w3_j)
+        const uint32_t t01l = (w0 & 0x00ff00ffu) | ((w1 & 0x00ff00ffu) << 8);   // j=0,2
+        const uint32_t t01h = ((w0 >> 8) & 0x00ff00ffu) | (w1 & 0xff00ff00u);  // j=1,3
+        const uint32_t t23l = (w2 & 0x00ff00ffu) | ((w3 & 0x00ff00ffu) << 8);
+        const uint32_t t23h = ((w2 >> 8) & 0x00ff00ffu) | (w3 & 0xff00ff00u);
+        u32_alias* d = (u32_alias*)(a + (size_t)c * K4 + k0);
+        const size_t s = (size_t)K4 >> 2;
+        d[0] = (t01l & 0xffffu) | (t23l << 16);
+        d[s] = (t01h & 0xffffu) | (t23h << 16);
+        d[2 * s] = (t01l >> 16) | (t23l & 0xffff0000u);
+        d[3 * s] = (t01h >> 16) | (t23h & 0xffff0000u);
+      }
+    }
+  }
   for (int c = 0; c < C; ++c) {
     int8_t* d = a + (size_t)c * K4;
     const int8_t* src = y + c;
-    for (int k = 0; k < K; ++k) d[k] = src[(size_t)k * C];
+    for (int k = k0; k < K; ++k) d[k] = src[(size_t)k * C];
   }
 }
 
 bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int batches, int R,
                            int C, int K, const NpuQuant& q, size_t out_bstride, int ldo,
-                           bool stage_all) {
+                           bool stage_all, const int8_t* x_staged) {
   if (batches < 1 || R < 1 || C < 1 || K < 1 || K > NPU_MAX_K || C > NPU_MAX_M) return false;
   if (ldo != 0 && ldo < C) return false;
   const int K4 = npu_k4(K);
   const size_t ya = (size_t)C * K4, xb = (size_t)R * K4;
   if (ya > NPU_APAD_BYTES) return false;
   const bool all_y = ya * batches <= NPU_APAD_BYTES;
-  const bool all_x = xb * batches <= NPU_BPAD_BYTES;
+  if (x_staged && ((uintptr_t)x_staged & 3u)) return false;
+  const bool all_x = x_staged || xb * batches <= NPU_BPAD_BYTES;
   if (stage_all && (!all_x || !all_y)) return false;
   NpuOpStats& st = npu_stats.bmm;
   int8_t* A = (int8_t*)g_Apad;
-  int8_t* B = (int8_t*)g_Bpad;
+  int8_t* B = x_staged ? (int8_t*)x_staged : (int8_t*)g_Bpad;
   if (all_y) {
     for (int b = 0; b < batches; ++b) build_yt(A + b * ya, y + (size_t)b * K * C, C, K, K4);
     st.a_copies += batches;
     st.clean_lines += cache_clean(A, (uint32_t)(ya * batches));
   }
-  if (all_x) {
+  if (x_staged) {   // written by the CPU (ATTN): only needs cleaning
+    st.clean_lines += cache_clean(B, (uint32_t)(xb * batches));
+  } else if (all_x) {
     for (int b = 0; b < batches; ++b)
       st.clean_lines += copy_rows(B + b * xb, x + (size_t)b * R * K, R, K, K4);
     st.b_copies += batches;
@@ -505,5 +539,5 @@ bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int ba
 
 bool npu_bmm_int8_kn(const int8_t* x, const int8_t* y, int8_t* out, int R, int C, int K,
                      const NpuQuant& q, int ldo) {
-  return npu_bmm_int8_kn_batch(x, y, out, 1, R, C, K, q, 0, ldo, false);
+  return npu_bmm_int8_kn_batch(x, y, out, 1, R, C, K, q, 0, ldo, false, nullptr);
 }

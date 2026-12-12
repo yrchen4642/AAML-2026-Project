@@ -362,7 +362,10 @@ static void test_bmm_kn(int R, int C, int K, int x_off, int y_off, bool want_use
 // npu_bmm_int8_kn_batch writing [R][batches * C] over its own inputs (as the
 // memory planner may place BMM_OUT's target): stage_all must read x and y
 // before the first write.
-static void test_bmm_kn_overlap(int batches, int R, int C, int K, long out_at) {
+// staged: x is handed over already padded (fusion.cc ATTN hand-off) and the
+// x tensor itself holds garbage.
+static void test_bmm_kn_overlap(int batches, int R, int C, int K, long out_at,
+                                bool staged = false) {
   FullyConnectedParams p = rand_params(false);
   const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
                       p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
@@ -390,12 +393,19 @@ static void test_bmm_kn_overlap(int batches, int R, int C, int K, long out_at) {
         want[(size_t)r * batches * C + (size_t)b * C + c] = (int8_t)v;
       }
   int8_t* out = base + out_at;
+  const int K4 = (K + 3) & ~3;
+  std::vector<int32_t> pad_store(((size_t)batches * R * K4 + 3) / 4);
+  int8_t* xs = (int8_t*)pad_store.data();
+  if (staged) {
+    for (int r = 0; r < batches * R; ++r) memcpy(xs + (size_t)r * K4, x + (size_t)r * K, K);
+    fill_i8(x, nx);   // the tensor was never written
+  }
   const bool used = npu_bmm_int8_kn_batch(x, y, out, batches, R, C, K, q, (size_t)C,
-                                          batches * C, true);
+                                          batches * C, true, staged ? xs : nullptr);
   const bool ok = used && std::equal(want.begin(), want.end(), out);
   char msg[160];
-  snprintf(msg, sizeof msg, "BMM kn %d heads [%d,%d]x[%d,%d] -> [%d][%d] at +%ld over inputs", batches,
-           R, K, K, C, R, batches * C, out_at);
+  snprintf(msg, sizeof msg, "BMM kn %d heads [%d,%d]x[%d,%d] -> [%d][%d] at +%ld over inputs%s",
+           batches, R, K, K, C, R, batches * C, out_at, staged ? ", x staged" : "");
   report(ok, true, msg);
 }
 
@@ -651,6 +661,9 @@ int main(int argc, char** argv) {
     test_bmm_kn_overlap(8, 125, 64, 125, 63488);  // BERT: target starts inside x (the probs)
     test_bmm_kn_overlap(8, 125, 64, 125, 0);      // target == x
     test_bmm_kn_overlap(3, 17, 9, 21, 900);       // covers the end of x and y
+    test_bmm_kn_overlap(8, 125, 64, 125, 63488, true);   // BERT with the ATTN hand-off
+    test_bmm_kn_overlap(2, 9, 12, 30, 100, true);        // blocked V^T + tail rows
+    test_bmm_kn(7, 20, 30, 0, 0, true);           // aligned y: 4x4 blocks + K tail
     npu_use_q8 = false;
     test_bmm_kn(6, 20, 30, 0, 1, true);       // RUN + CPU requantize
     test_bmm_kn(6, 20, 30, 0, 1, false, 64);  // RUN cannot write with a row stride

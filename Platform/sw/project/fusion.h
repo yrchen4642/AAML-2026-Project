@@ -72,6 +72,15 @@ bool aaml_fusion_bmm_target(TfLiteContext* context, const TfLiteNode* node, int8
                             int* heads);
 void aaml_fusion_bmm_done(const TfLiteNode* node);
 
+// ATTN -> BATCH_MATMUL hand-off: when an ATTN chain's output is read only by
+// a BATCH_MATMUL (first input), ATTN writes it to an internal buffer with rows
+// padded to the NPU's K4 stride instead of to the tensor. The BMM kernel asks
+// for it (non-null: *rows rows, *row_stride bytes apart) and then must call
+// aaml_fusion_staged_release(used): used = false writes the tensor first.
+const int8_t* aaml_fusion_staged_input(TfLiteContext* context, const TfLiteNode* node,
+                                       int* row_stride, int* rows);
+void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, bool used);
+
 // Run-time switch (default true) and counters for the report.
 extern bool aaml_fusion_enabled;
 struct AamlFusionStats {

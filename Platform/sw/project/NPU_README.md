@@ -655,9 +655,10 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + Softmax 每列查表 | 567.0M | −27.5% |
 | + TRANSPOSE 整塊複製 | 542.5M | −30.7% |
 | + FC_HEADS、SQD_MEAN 依 mean 共用表 | 513.7M | −34.4% |
-| + BMM #31 不轉置 V、BMM_OUT | **503.9M** | **−35.6%** |
+| + BMM #31 不轉置 V、BMM_OUT | 503.9M | −35.6% |
+| + FC 權重只 clean 一次、ATTN 機率直接交給 BMM、V 4×4 區塊轉置 | **487.4M** | **−37.7%** |
 
-最後一版各型別的 cycles（sample 0 的 profile，507.3M）：
+BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一版見 13.11）：
 
 | op | 個數 | cycles | 說明 |
 |---|---|---|---|
@@ -669,7 +670,7 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | MEAN | 34 | 12.9M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
 | TRANSPOSE / RESHAPE | 32 / 33 | 44k / 39k | 32 個 TRANSPOSE 和 32 個 RESHAPE 都跳過（原本合計 43.4M） |
 
-5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s。
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）。
 
 ### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
 
@@ -701,3 +702,11 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
   - NPU 中途出錯時原本的輸入可能已經被蓋掉，不能退回原本流程：改用 CPU 從 `g_Apad` / `g_Bpad` 把剩下的 head 算完（TFLM 的 `MultiplyByQuantizedMultiplier`，結果一樣）。
 - 板子：BMM #31 從 3.72M 降到 3.23M，TRANSPOSE #32 + RESHAPE #33 從 0.79M 降到約 2.5k，每層合計省約 1.3M。BMM #31 剩下的大多是 `build_yt`（逐 byte、跳著 64 byte 讀）和機率的複製，NPU 計算只占一小部分。
 
+### 13.11 FC 權重只 clean 一次、ATTN → BMM 直接交接、V 區塊轉置
+
+- **FC 權重只 clean 一次**：`NPU_CLEAN_ONCE_SLOTS` 從 64 改成 160。模型有 50 個 FC，權重 + bias 共 100 段，原本 64 格放不下，後面的 FC 每次 inference 都要重新 clean。第一次 inference（profile）看不出差別，效果在後面的 inference。
+- **ATTN 機率直接交給 BMM #31**（`fusion.cc` 的 `g_staged`）：ATTN 組的輸出只給 BATCH_MATMUL 當 input0 時（`to_bmm`），softmax 直接把每列寫進 `g_staged`，列寬 K4 = 128，就是 NPU 要的排列。BMM 用 `aaml_fusion_staged_input()` 拿到後，`npu_bmm_int8_kn_batch(..., x_staged)` 不用再把 125 KB 的機率複製進 `g_Bpad`，只做 clean。BMM 沒有用到（不符合條件、NPU 失敗）時，`aaml_fusion_staged_release(..., false)` 把資料複製回原本的 tensor，再走原本流程。
+- **`build_yt` 改成 4×4 區塊轉置**：每次讀 4 列各 4 byte（word），在暫存器裡轉置後寫 4 個 word，剩下的尾巴逐 byte。
+- 板子（5 筆全部 PASS）：平均 487.4M（485.1M / 481.7M / 486.6M / 489.9M / 493.5M），5 筆合計 37.49 s。BMM #31 每層 3.23M → 1.39M，BATCH_MATMUL 合計 30.3M → 15.5M；ATTN 第一個 op 每層 8.09M → 8.30M（改寫成列寬 128）。
+- profile（sample 0，494.5M）：MUL 221.9M、FC 141.5M、ADD 67.3M、SQD 31.7M、BMM 15.5M、MEAN 12.9M、RSQRT 1.7M。
+- 測試：host_test 785/785（新增 staged 的 BMM 測試）、host model golden 5/5、和不融合版本 400 筆隨機輸入結果一樣、`fusion_diff.py 181` PASS；強制走 release(false) 的路徑也 golden PASS。

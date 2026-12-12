@@ -69,9 +69,12 @@ bool npu_bmm_int8_kn(const int8_t* x, const int8_t* y, int8_t* out, int R, int C
 // stage_all: copy every operand into the driver's buffers before the first
 // RUN, so the output may overlap x and y; false without writing anything when
 // they do not fit (x: 256 KB padded, y: 64 KB padded).
+// x_staged (nullable): x already padded, batch b's row r at
+// x_staged + (b*R + r) * K4, word aligned, written by the CPU (it is cleaned
+// here, not copied); x is then not read.
 bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int batches, int R,
                            int C, int K, const NpuQuant& q, size_t out_bstride, int ldo,
-                           bool stage_all);
+                           bool stage_all, const int8_t* x_staged = nullptr);
 
 // out[n*M + m] = clamp(MultiplyByQuantizedMultiplier(C[n*M + m] + bias[m])
 //                      + output_offset), n < rows; bias may be nullptr.

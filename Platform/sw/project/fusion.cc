@@ -44,6 +44,10 @@ bool aaml_fusion_fc(TfLiteContext*, const TfLiteNode*, const tflite::FullyConnec
 }
 bool aaml_fusion_bmm_target(TfLiteContext*, const TfLiteNode*, int8_t**, int*) { return false; }
 void aaml_fusion_bmm_done(const TfLiteNode*) {}
+const int8_t* aaml_fusion_staged_input(TfLiteContext*, const TfLiteNode*, int*, int*) {
+  return nullptr;
+}
+void aaml_fusion_staged_release(TfLiteContext*, const TfLiteNode*, bool) {}
 #else
 
 extern const uint8_t g_model[];   // generated model_data.c (board and host model)
@@ -94,9 +98,18 @@ struct State {
   int num_groups;
   bool regs_init;
   bool planned;
+  // ATTN -> BATCH_MATMUL hand-off: tensor `staged_t` is held in g_staged
+  // (rows of staged_c bytes, staged_k4 apart) instead of in the arena.
+  bool staged;
+  int staged_t, staged_rows, staged_c, staged_k4;
   int pad[2];
 };
 State g_st;
+
+// ATTN output rows padded to the NPU's K4 stride, read by the next
+// BATCH_MATMUL in place (no copy). 128 KB: BERT's [8 * 125][128].
+const int kStagedBytes = 1 << 17;
+int8_t g_staged[kStagedBytes] __attribute__((aligned(64)));
 
 Reg* reg_for(const TfLiteNode* node, AamlOpKind kind) {
   if (!g_st.regs_init) {
@@ -207,6 +220,8 @@ struct Group {
   int8_t sqd_x_pos, mul_x_pos, add_a1_pos, add2_a2_pos;
   // FC_HEADS: x = FC input, out = TRANSPOSE output; rows, heads, head size
   int32_t fc_rows, fc_heads, fc_head;
+  // ATTN: the output's only reader is a BATCH_MATMUL (as its first input)
+  bool to_bmm;
 };
 
 Group g_groups[kMaxGroups];
@@ -455,6 +470,13 @@ bool try_attn(int i) {
   if (!reg_of(a1, kAamlMul) || !reg_of(a2, kAamlAdd) || !reg_of(a3, kAamlAdd) ||
       !reg_of(g.out, kAamlSoftmax))
     return false;
+  if (private_to(g.out, 1))
+    for (int j = i + 4; j < g_graph.nops; ++j)
+      if (n_in(j) >= 1 && in_t(j, 0) == g.out) {
+        g.to_bmm = opcode(j) == BuiltinOperator_BATCH_MATMUL && n_in(j) == 2 &&
+                   in_t(j, 1) != g.out;
+        break;
+      }
   return add_group(g);
 }
 
@@ -848,6 +870,24 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
   const int8_t* x = (const int8_t*)ex->data.raw;
   int8_t* out = (int8_t*)eo->data.raw;
   static int8_t v[kMaxDepth];
+  // Hand-off: the BATCH_MATMUL that reads this output takes it from
+  // g_staged, already in the NPU's padded layout; the tensor itself is
+  // written only if that BMM cannot use it (aaml_fusion_staged_release).
+  const int K4 = npu_k4(C);
+  g_st.staged = false;
+  if (g.to_bmm && (long)K4 * rows <= kStagedBytes) {
+    for (long r = 0; r < rows; ++r) {
+      const int8_t* xr = x + r * C;
+      for (int c = 0; c < C; ++c) v[c] = luts[lut_of_col[c]][xr[c] + 128];
+      if (!fast_softmax_rows(sp, v, g_staged + r * K4, 1, C)) return false;   // cannot fail
+    }
+    g_st.staged = true;
+    g_st.staged_t = g.out;
+    g_st.staged_rows = (int)rows;
+    g_st.staged_c = C;
+    g_st.staged_k4 = K4;
+    return true;
+  }
   const bool back = rows_backward(out, x);
   for (long k = 0; k < rows; ++k) {
     const long r = back ? rows - 1 - k : k;
@@ -919,6 +959,9 @@ bool aaml_fusion_eval(TfLiteContext* context, const TfLiteNode* node) {
     return true;
   }
   g.done = false;
+  // A hand-off from an earlier invocation must never be read: ATTN sets it
+  // again below only when it writes g_staged this time.
+  if (g.kind == kAttn) g_st.staged = false;
   // FC_HEADS / BMM_OUT: the FC / BMM kernel itself (aaml_fusion_fc, _bmm_target)
   if (!aaml_fusion_enabled || g.kind == kFcHeads || g.kind == kBmmOut) return false;
   bool ok = false;
@@ -1022,6 +1065,34 @@ void aaml_fusion_bmm_done(const TfLiteNode* node) {
   if (g == nullptr) return;
   g->done = true;
   aaml_fusion_stats.fused_calls++;
+}
+
+// ATTN -> BATCH_MATMUL hand-off. Non-null: this BMM's first input is held
+// in the returned buffer, rows *row_stride bytes apart (the tensor was not
+// written). The BMM must call aaml_fusion_staged_release either way.
+const int8_t* aaml_fusion_staged_input(TfLiteContext*, const TfLiteNode* node, int* row_stride,
+                                       int* rows) {
+  if (!g_st.staged || node == nullptr || node->inputs == nullptr || node->inputs->size < 1 ||
+      node->inputs->data[0] != g_st.staged_t)
+    return nullptr;
+  *row_stride = g_st.staged_k4;
+  *rows = g_st.staged_rows;
+  return g_staged;
+}
+
+// used = false: the BMM goes another way, so write the tensor from the
+// staged rows first.
+void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, bool used) {
+  if (!g_st.staged || node == nullptr || node->inputs == nullptr || node->inputs->size < 1 ||
+      node->inputs->data[0] != g_st.staged_t)
+    return;
+  g_st.staged = false;
+  if (used) return;
+  TfLiteEvalTensor* e = T(context, g_st.staged_t);
+  int8_t* dst = (int8_t*)e->data.raw;
+  for (int r = 0; r < g_st.staged_rows; ++r)
+    memcpy(dst + (size_t)r * g_st.staged_c, g_staged + (size_t)r * g_st.staged_k4,
+           (size_t)g_st.staged_c);
 }
 
 #endif  // TFLM_MODEL_ENABLED

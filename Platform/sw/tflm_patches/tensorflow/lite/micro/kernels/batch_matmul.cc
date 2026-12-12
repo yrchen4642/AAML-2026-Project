@@ -463,7 +463,8 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
 bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
                    const RuntimeShape& lhs_shape,
                    const TfLiteEvalTensor& lhs, const RuntimeShape& rhs_shape,
-                   const TfLiteEvalTensor& rhs, TfLiteEvalTensor* output) {
+                   const TfLiteEvalTensor& rhs, TfLiteEvalTensor* output,
+                   const int8_t* staged, int staged_stride, int staged_rows) {
   if (data.quantization == nullptr) return false;
   const int n = lhs_shape.DimensionsCount();
   if (n < 2 || rhs_shape.DimensionsCount() != n) return false;
@@ -494,9 +495,11 @@ bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
   int heads = 0;
   const bool to_merged = aaml_fusion_bmm_target(context, node, &merged, &heads) &&
                          heads == batches;
+  // ATTN hand-off (fusion.cc): LHS already padded to the NPU's stride.
+  if (staged && (staged_stride != ((K + 3) & ~3) || staged_rows != batches * R)) return false;
   if (!npu_bmm_int8_kn_batch(x, y, to_merged ? merged : out, batches, R, C, K, q,
                              to_merged ? (size_t)C : (size_t)R * C,
-                             to_merged ? batches * C : 0, to_merged))
+                             to_merged ? batches * C : 0, to_merged, staged))
     return false;
   if (to_merged) aaml_fusion_bmm_done(node);
   return true;
@@ -550,11 +553,21 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
     }
   }
 
+  // AAML final project: an ATTN chain may have left LHS in its own padded
+  // buffer instead of the tensor (fusion.cc hand-off); release it either way.
+  int staged_stride = 0, staged_rows = 0;
+  const int8_t* staged =
+      lhs->type == kTfLiteInt8
+          ? aaml_fusion_staged_input(context, node, &staged_stride, &staged_rows)
+          : nullptr;
   if (lhs->type == kTfLiteInt8 && rhs->type == kTfLiteInt8 &&
       output->type == kTfLiteInt8 && !adj_x && !adj_y &&
       AamlBmmInt8KN(context, node, *op_data, orig_lhs_shape, *lhs, orig_rhs_shape, *rhs,
-                    output))
+                    output, staged, staged_stride, staged_rows)) {
+    if (staged) aaml_fusion_staged_release(context, node, true);
     return kTfLiteOk;
+  }
+  if (staged) aaml_fusion_staged_release(context, node, false);   // writes LHS
 
   TfLiteEvalTensor* rhs_tensor = adj_y ? const_cast<TfLiteEvalTensor*>(rhs)
                                        : op_data->rhs_transposed_tensor;
