@@ -1,11 +1,3 @@
-# NPU 軟體端說明（Interface v2）
-
-> 2026-12-07 hardware 端提出 v2 草稿，2026-12-08 加上 `READ_CNT`（第 2.1 節）。RTL 在 `hw-v2` branch，simulation 通過，還沒上板。
-> 2026-12-09 software 端接進韌體：`project/npu_cmd.h`、`npu_api.cc`、`npu_emu.cc` 都是 v2，v1 的 packed 格式已經拿掉。
-> 2026-12-11 hardware 端加上 Opt 3：funct7 = 1 的指令，bias、requantize 和 int8 寫回都在 NPU 做（第 12 節）。funct7 = 0 的指令完全不變，現在的 `npu_api.cc` 還是用 RUN，改成 RUN_Q8 由 software 端做。
-> 本文件取代 v1 的 `NPU_README.md`。
-
----
 
 ## 1. 概覽：v1 到 v2 改了什麼
 
@@ -28,15 +20,15 @@ Bias 和 requantize 還是 software 做。
 |---|---|
 | `project/npu_cmd.h` | 指令編碼、status、限制、呼叫 NPU 的 wrapper |
 | `project/npu_api.h` / `npu_api.cc` | `npu_fc_int8`、`npu_bmm_int8`：tiling、padded 複製、cbo、requantize、統計 |
-| `project/fast_math.h` | bit-exact、不用分支的 `MultiplyByQuantizedMultiplier`（npu_api 和 fast_ops 共用） |
-| `project/fast_ops.h` / `fast_ops.cc` | NPU 以外的 int8 CPU op 快速版：ADD、SUB、MUL、SQUARED_DIFFERENCE、SOFTMAX、MEAN（第 10 節） |
-| `project/fusion.h` / `fusion.cc` | 把 LayerNorm 和 attention 裡連續的 int8 op 合成一次掃描，結果 bit-exact（第 13 節） |
-| `project/npu_emu.cc` | bit-exact C model，`-DNPU_SW_EMU` 時取代 hardware（沒定義時是空檔） |
+| `project/fast_math.h` | bit-exact、不用分支的 `MultiplyByQuantizedMultiplier` |
+| `project/fast_ops.h` / `fast_ops.cc` | NPU 以外的 int8 CPU op 快速版：ADD、SUB、MUL、SQUARED_DIFFERENCE、SOFTMAX、MEAN |
+| `project/fusion.h` / `fusion.cc` | 把 LayerNorm 和 attention 裡連續的 int8 op 合成一次掃描、讓 Q/K/V 的 FC 直接寫出 TRANSPOSE 後的排列，結果 bit-exact（第 13 節） |
+| `project/npu_emu.cc` | bit-exact C model，`-DNPU_SW_EMU` 時取代 hardware |
 | `project/platform_test.cc` | 板子選單 `a`：CPU load/store 和 NPU v2 自我測試 |
 | `project_tests/npu_model_test.cc` | host 端測 C model 本身，包含 RUN_Q8（第 12 節） |
 | `project_tests/host_test.cc` | host 端測 patch 後的 TFLM kernel → `npu_api.cc` → C model，對照原本的 reference 迴圈 |
 | `project_tests/fast_ops_test.cc` | host 端測 `fast_ops.cc`，對照沒改過的 TFLM reference kernel |
-| `project_tests/q8_example_test.cc` | FC/BMM 用 RUN_Q8 的範例流程，對照 TFLM reference 迴圈（第 12.6 節），給 `npu_api.cc` 參考 |
+| `project_tests/q8_example_test.cc` | FC/BMM 用 RUN_Q8 的範例流程，對照 TFLM reference 迴圈 |
 | `project_tests/run_host_test.sh` | 編譯並執行上面四個測試，另外跑 ASan/UBSan 和 12 個故意放錯的 mutant |
 
 ---
@@ -54,7 +46,7 @@ Bias 和 requantize 還是 software 做。
 | 4 | `RUN` | – | – | status |
 | 5 | `SET_NL` | N（向量數） | ldc（C 的 row stride，單位 word） | 0 |
 | 6 | `SET_OFS` | a_off（signed） | b_off（signed） | 0 |
-| 7 | `READ_CNT` | counter 編號（第 2.1 節） | – | counter 的值 |
+| 7 | `READ_CNT` | counter 編號 | – | counter 的值 |
 
 - **SET_\***：和 v1 一樣只存進 register，順序不限，RUN 之後值保留。所以同一個 FC 切成好幾塊 tile 時，`SET_NL`、`SET_OFS` 其實只要送一次。
 - **RUN 是 blocking**：N 個向量的 C 都寫回、收到最後一個 write response 才返回。
@@ -595,10 +587,11 @@ Opt 3 上板的 per-op profile（sample 0，787M cycles）裡，NPU 以外的 el
 | 名稱 | op（BERT 的第一層） | 個數 | 第一個 op 做什麼 |
 |---|---|---|---|
 | LN_TAIL | `MUL(rs, γ)` #12 → `MUL(x, ·)` #13、`MUL(mean, ·)` #14 → `SUB(β, ·)` #15 → `ADD` #16 | 17 | 逐列分幾個 pass 算到 #16 的輸出（見下面） |
-| SQD_MEAN | `SQUARED_DIFFERENCE(x, mean)` #8 → `MEAN` #9 | 17 | 每列建一張 256 格的表，直接加總，不寫 [125, 512] 的中間結果 |
+| SQD_MEAN | `SQUARED_DIFFERENCE(x, mean)` #8 → `MEAN` #9 | 17 | 每種 mean 值建一張 256 格的表（列依 mean 分組，同 mean 的列共用），直接加總，不寫 [125, 512] 的中間結果 |
 | ATTN | `MUL(s, k1)` #24 → `ADD(·, mask)` #25 → `ADD(·, k2)` #26 → `SOFTMAX` #27 | 8 | 純量和 mask 合成「每種 mask 值一張 int8 表」，查表後直接做 Softmax |
+| FC_HEADS | `FULLY_CONNECTED` #20 → `RESHAPE [1,125,8,64]` #21 → `TRANSPOSE [0,2,1,3]` #22 | 24 | NPU 把每個 head 的 64 欄直接寫到 TRANSPOSE 輸出裡該 head 的位置（`npu_fc_int8_heads`，見 13.9） |
 
-每次 inference 共 42 組，跳過 109 個 op。
+每次 inference 共 66 組，跳過 157 個 op。
 
 LN_TAIL 第一版每個元素做 5 次 requantize（一個大迴圈），上板反而比不融合慢（每組 17.5M）：5 組 OutQ 參數放不進暫存器，迴圈裡一直 spill。現在的寫法（每組約 10.3M）：
 
@@ -610,6 +603,7 @@ LN_TAIL 第一版每個元素做 5 次 requantize（一個大迴圈），上板�
 
 ### 13.3 怎麼接進 TFLM
 
+- FC_HEADS 不走登記：`fully_connected.cc` 的 int8 Eval 先呼叫 `aaml_fusion_fc()`，帶著它本來要用的 `FullyConnectedParams`；`reshape.cc`、`transpose.cc` 的 int8 Eval 一開始呼叫 `aaml_fusion_eval()`，FC 寫好了就跳過。
 - 每個 patched kernel（`add.cc`、`sub.cc`、`mul_common.cc`、`squared_difference.cc`、`softmax.cc`、`reduce_common.cc`）在 Prepare 最後把 Eval 會用的參數登記給 `fusion.cc`（`aaml_fusion_register_*`），所以融合用的就是 TFLM 自己算的 multiplier、shift、offset，不用重算。
 - 每個 kernel 的 int8 Eval 一開始呼叫 `aaml_fusion_eval()`：
   - 是某組的第一個 op：算完整組，寫出最後一個 op 的輸出，回傳 true。
@@ -628,9 +622,10 @@ LN_TAIL 第一版每個元素做 5 次 requantize（一個大迴圈），上板�
 
 ### 13.5 測試
 
-- `make -C project_tests/host_model golden`（`HOST_DEFINES=-DNPU_SW_EMU=1`）：5 / 5 PASS，logits 和不融合時每個 bit 都一樣；stderr 的 `fusion:` 一行顯示 42 組、109 個 op 被跳過。
+- `make -C project_tests/host_model golden`（`HOST_DEFINES=-DNPU_SW_EMU=1`）：5 / 5 PASS，logits 和不融合時每個 bit 都一樣；stderr 的 `fusion:` 一行顯示 66 組、157 個 op 被跳過。
 - 和不融合的版本（`-DAAML_NO_FUSION`）比 400 筆隨機輸入（`compare_random.sh`）：logits 全部相同。
-- 逐個 op 的 dump（`fusion_diff.py`）：358 個 op 裡 249 個輸出每個 byte 都一樣；不一樣的 109 個剛好是被跳過的中間結果（MUL 59、SUB 17、SQD 17、ADD 16），每組的輸出（17 個 MEAN、17 個 ADD、8 個 SOFTMAX）都一樣。
+- 逐個 op 的 dump（`fusion_diff.py`）：358 個 op 裡 201 個輸出每個 byte 都一樣；不一樣的 157 個剛好是被跳過的中間結果（MUL 59、SUB 17、SQD 17、ADD 16、FULLY_CONNECTED 24、RESHAPE 24），每組的輸出（17 個 MEAN、17 個 ADD、8 個 SOFTMAX、24 個 TRANSPOSE）都一樣。
+- `host_test`：`npu_fc_int8_heads` 和原始 FC 迴圈 + 換排列比對（BERT 的 [125,512]×[512,512] H=64、要複製 A/B 的、H 比 A tile 大的、不能用的情況），770 / 770。
 - `run_host_test.sh` 照舊全部通過（`fast_ops` 拆出 `fast_softmax_rows`、`fast_mean_quantize`）。
 
 ### 13.6 開關
@@ -657,17 +652,32 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + 融合（LN_TAIL 第一版） | 720.8M | −7.9% |
 | + LN_TAIL 改成逐列 pass | 580.3M | −25.8% |
 | + Softmax 每列查表 | 567.0M | −27.5% |
-| + TRANSPOSE 整塊複製 | **542.5M** | **−30.7%** |
+| + TRANSPOSE 整塊複製 | 542.5M | −30.7% |
+| + FC_HEADS、SQD_MEAN 依 mean 共用表 | **513.7M** | **−34.4%** |
 
-最後一版各型別的 cycles（sample 0 的 profile，546.8M）：
+最後一版各型別的 cycles（sample 0 的 profile，517.4M）：
 
 | op | 個數 | cycles | 說明 |
 |---|---|---|---|
-| MUL | 60 | 220.1M | 幾乎都是 LN_TAIL（17 × 10.3M）和 ATTN（8 × 9.4M）的第一個 op |
-| FULLY_CONNECTED | 50 | 138.7M | NPU |
-| ADD | 67 | 67.2M | 大多是 residual add（16 × 約 4M） |
-| SQUARED_DIFFERENCE | 17 | 43.1M | SQD_MEAN |
-| BATCH_MATMUL | 16 | 34.4M | NPU |
-| TRANSPOSE | 32 | 15.0M | 原本 31.7M |
-| MEAN | 34 | 13.1M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
-| RESHAPE | 33 | 11.7M | 複製 |
+| MUL | 60 | 220.0M | 幾乎都是 LN_TAIL（17 × 約 10.3M）和 ATTN（8 × 約 8–9M）的第一個 op |
+| FULLY_CONNECTED | 50 | 141.6M | NPU；FC_HEADS 的 24 個每個多約 0.12M（見 13.9） |
+| ADD | 67 | 67.1M | 大多是 residual add（16 × 約 4M） |
+| BATCH_MATMUL | 16 | 34.2M | NPU |
+| SQUARED_DIFFERENCE | 17 | 31.7M | SQD_MEAN（共用表前 43.1M） |
+| MEAN | 34 | 12.7M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
+| TRANSPOSE | 32 | 3.6M | 只剩 attention 輸出的 8 個（#32）；Q/K/V 的 24 個跳過 |
+| RESHAPE | 33 | 2.8M | 同上 |
+
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 39.5 s。
+
+### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
+
+每層的 Q、K、V 都是 `FC [125,512] → RESHAPE [1,125,8,64] → TRANSPOSE [0,2,1,3] → [1,8,125,64]`。值完全不變，只是位置：FC 輸出第 n 列第 m 欄最後在 `out[(m/64)*125*64 + n*64 + m%64]`。
+
+- `npu_fc_int8_heads()`（`npu_api.cc`）：`matrix_times_vectors` 多一個 `head` 參數。每次 RUN_Q8 的 C 位址設成該 head 區塊裡的位置，ldc = 64 byte。一次 RUN 不能跨兩個 head，所以 A tile 的列數取整除 64 的值（K = 512 時從 128 列變 64 列，每個 FC 的 RUN 從 4 次變 8 次，約多 0.12M）。只用 RUN_Q8；不能用時回 false，不做 CPU fallback。
+- cache 規則不變（第 12.5 節）：輸出整段 `[out, out + N*M)` 照樣在第一次 RUN 前 `out_prepare`、最後 inval。
+- `fusion.cc`：
+  - 找組時檢查 RESHAPE 第一維是 1、perm 常數是 `[0, 2, 1, 3]`、`Hn × H == M`，FC 輸出和 RESHAPE 輸出只被下一個 op 用到。
+  - 執行時：TRANSPOSE 輸出的位址在 FC 執行時就固定了。planner 只可能讓它和「生命在這組結束」的 tensor 重疊，也就是 FC 的輸入（這個 FC 是它最後一個使用者時，例如 V）和 FC、RESHAPE 的輸出。後兩者不寫；FC 輸入是 NPU 正在讀的，所以執行時檢查兩段位址，有重疊就不融合。
+  - NPU 出錯（可能已寫了一部分）就回 false：FC 照常寫自己的輸出，RESHAPE、TRANSPOSE 照常跑，把 TRANSPOSE 輸出整個重寫。
+- 反方向（attention 輸出 BMM #31 → TRANSPOSE #32 → RESHAPE #33 → FC）還沒做，剩下的 3.6M + 2.8M 就是這 8 組。

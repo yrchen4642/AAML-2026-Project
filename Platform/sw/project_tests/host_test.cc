@@ -286,6 +286,40 @@ static void test_q8_limits(int32_t mult, int shift, int32_t ofs, int32_t lo, int
   report(ok, true, msg);
 }
 
+// npu_fc_int8_heads: the FC output in [M / H][N][H] (RESHAPE + TRANSPOSE
+// [0, 2, 1, 3] of the plain [N][M]), against the original loops.
+static void test_fc_heads(int N, int K, int M, int H, int in_off, int w_off, bool want_used) {
+  FullyConnectedParams p = rand_params(rnd(0, 1));
+  Buf8 in((size_t)N * K, in_off), w((size_t)M * K, w_off);
+  fill_i8(in.p(), (size_t)N * K);
+  fill_i8(w.p(), (size_t)M * K);
+  std::vector<int32_t> bias(M);
+  for (auto& x : bias) x = rnd(-60000, 60000);
+  const bool with_bias = rnd(0, 3) != 0;
+  const int df[2] = {M, K}, dout[2] = {N, M};
+  RuntimeShape fs(2, df), os(2, dout);
+  std::vector<int8_t> plain((size_t)N * M), want((size_t)N * M);
+  orig_fc(p, fs, os, in.p(), w.p(), with_bias ? bias.data() : nullptr, plain.data());
+  if (H > 0 && M % H == 0)
+    for (int n = 0; n < N; ++n)
+      for (int m = 0; m < M; ++m)
+        want[(size_t)(m / H) * N * H + (size_t)n * H + m % H] = plain[(size_t)n * M + m];
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  OutBuf out((size_t)N * M, rnd(0, 3));
+  const NpuOpStats s0 = npu_stats.fc;
+  const bool used = npu_fc_int8_heads(in.p(), w.p(), with_bias ? bias.data() : nullptr, out.p(),
+                                      N, K, M, H, q);
+  const NpuOpStats d = op_delta(s0, npu_stats.fc);
+  const bool ok = used == want_used && out.guards_ok() &&
+                  (!used || (out.vec() == want && d.q8_runs == d.runs && d.runs > 0));
+  char msg[200];
+  snprintf(msg, sizeof msg, "FC heads in[%d,%d]+%d W[%d,%d]+%d H=%d shift=%d -> %s runs=%lu", N,
+           K, in_off, M, K, w_off, H, p.output_shift, used ? "npu" : "not used",
+           (unsigned long)d.runs);
+  report(ok, true, msg);
+}
+
 // npu_requantize (fast path and its fallback) against TFLM's own
 // MultiplyByQuantizedMultiplier on edge and random accumulators. Left shifts
 // that would overflow are skipped: they are undefined behavior in TFLM.
@@ -506,6 +540,22 @@ int main(int argc, char** argv) {
   npu_use_q8 = false;
   test_q8_limits(1518500250, -9, -3, -128, 127, false);       // RUN_Q8 switched off
   npu_use_q8 = true;
+
+  // ---- FC written split by heads (fusion.cc FC_HEADS) -------------------------
+  printf("== FC split by heads\n");
+  {
+    const bool bq = g_bert_quant;
+    g_bert_quant = true;                       // RUN_Q8-able quantization
+    test_fc_heads(125, 512, 512, 64, 0, 0, true);   // BERT Q / K / V
+    test_fc_heads(7, 40, 96, 32, 1, 2, true);       // copied A and B (K % 4, unaligned)
+    test_fc_heads(9, 64, 384, 128, 0, 0, true);     // H > the A tile: Mc divides H
+    test_fc_heads(300, 24, 60, 12, 3, 0, true);     // odd sizes, unaligned input
+    test_fc_heads(5, 32, 40, 7, 0, 0, false);       // M % H != 0
+    npu_use_q8 = false;
+    test_fc_heads(5, 32, 64, 16, 0, 0, false);      // RUN_Q8 off: no head split
+    npu_use_q8 = true;
+    g_bert_quant = bq;
+  }
 
   // ---- fallbacks, still correct ---------------------------------------------
   printf("== fallbacks\n");

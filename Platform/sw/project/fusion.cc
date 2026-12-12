@@ -26,6 +26,7 @@
 
 #include "fast_math.h"
 #include "fast_ops.h"
+#include "npu_api.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 
@@ -38,6 +39,9 @@ void aaml_fusion_register_arith(const TfLiteNode*, AamlOpKind, const tflite::Ari
 void aaml_fusion_register_softmax(const TfLiteNode*, const tflite::SoftmaxParams&) {}
 void aaml_fusion_register_mean(const TfLiteNode*, int32_t, float, int32_t, float, int) {}
 bool aaml_fusion_eval(TfLiteContext*, const TfLiteNode*) { return false; }
+bool aaml_fusion_fc(TfLiteContext*, const TfLiteNode*, const tflite::FullyConnectedParams&) {
+  return false;
+}
 #else
 
 extern const uint8_t g_model[];   // generated model_data.c (board and host model)
@@ -185,7 +189,7 @@ bool addlike_outq(OutQ* o, const Reg& r) {
 // ---------------------------------------------------------------------------
 // Graph and plan
 // ---------------------------------------------------------------------------
-enum GroupKind { kLnTail = 1, kSqdMean, kAttn };
+enum GroupKind { kLnTail = 1, kSqdMean, kAttn, kFcHeads };
 
 struct Group {
   uint8_t kind;
@@ -199,6 +203,8 @@ struct Group {
   // SQD_MEAN: x, mean, out; sqd_x_pos; ATTN: x = scores, k1, mask, k2, out
   int32_t k1, mask, k2;
   int8_t sqd_x_pos, mul_x_pos, add_a1_pos, add2_a2_pos;
+  // FC_HEADS: x = FC input, out = TRANSPOSE output; rows, heads, head size
+  int32_t fc_rows, fc_heads, fc_head;
 };
 
 Group g_groups[kMaxGroups];
@@ -450,6 +456,52 @@ bool try_attn(int i) {
   return add_group(g);
 }
 
+// Little-endian int32 contents of a constant tensor (perm / shape operands).
+bool const_i32(int t, int32_t* v, int n) {
+  if (t < 0 || !is_const(t) || tensor(t)->type() != tflite::TensorType_INT32) return false;
+  const flatbuffers::Vector<uint8_t>* d = g_graph.model->buffers()->Get(tensor(t)->buffer())->data();
+  if ((int)d->size() != 4 * n) return false;
+  for (int i = 0; i < n; ++i)
+    v[i] = (int32_t)((uint32_t)d->Get(4 * i) | (uint32_t)d->Get(4 * i + 1) << 8 |
+                     (uint32_t)d->Get(4 * i + 2) << 16 | (uint32_t)d->Get(4 * i + 3) << 24);
+  return true;
+}
+
+// FC_HEADS at op i: FULLY_CONNECTED -> RESHAPE [1, N, Hn, H] -> TRANSPOSE [0, 2, 1, 3].
+// The FC writes [Hn][N][H] straight into the TRANSPOSE output.
+bool try_fc_heads(int i) {
+  using namespace tflite;
+  if (i + 2 >= g_graph.nops || opcode(i) != BuiltinOperator_FULLY_CONNECTED || n_out(i) != 1 ||
+      n_in(i) < 2 || !is_op(i + 1, BuiltinOperator_RESHAPE, 2) ||
+      !is_op(i + 2, BuiltinOperator_TRANSPOSE, 2))
+    return false;
+  const int fo = out_t(i), ro = out_t(i + 1), to = out_t(i + 2);
+  if (in_t(i + 1, 0) != fo || in_t(i + 2, 0) != ro) return false;
+  if (!is_int8(in_t(i, 0)) || !is_int8(in_t(i, 1)) || !is_int8(fo) || !is_int8(ro) ||
+      !is_int8(to) || !private_to(fo, 1) || !private_to(ro, 1))
+    return false;
+  int32_t perm[4];
+  if (!const_i32(in_t(i + 2, 1), perm, 4) || perm[0] != 0 || perm[1] != 2 || perm[2] != 1 ||
+      perm[3] != 3)
+    return false;
+  if (rank(ro) != 4 || dim(ro, 0) != 1 || rank(to) != 4) return false;
+  const int N = dim(ro, 1), Hn = dim(ro, 2), H = dim(ro, 3);
+  const int M = last_dim(fo);
+  if (N < 1 || Hn < 1 || H < 1 || (long)Hn * H != M || flat(fo) != (long)N * M ||
+      dim(to, 0) != 1 || dim(to, 1) != Hn || dim(to, 2) != N || dim(to, 3) != H)
+    return false;
+  Group g = {};
+  g.kind = kFcHeads;
+  g.first = (int16_t)i;
+  g.last = (int16_t)(i + 2);
+  g.x = in_t(i, 0);
+  g.out = to;
+  g.fc_rows = N;
+  g.fc_heads = Hn;
+  g.fc_head = H;
+  return add_group(g);
+}
+
 void build_plan() {
   g_st.planned = true;
   memset(g_role, 0, sizeof(g_role));
@@ -486,6 +538,7 @@ void build_plan() {
     if (try_ln_tail(op)) { aaml_fusion_stats.ln_tail++; continue; }
     if (try_sqd_mean(op)) { aaml_fusion_stats.sqd_mean++; continue; }
     if (try_attn(op)) { aaml_fusion_stats.attn++; continue; }
+    if (try_fc_heads(op)) { aaml_fusion_stats.fc_heads++; continue; }
   }
 }
 
@@ -664,21 +717,35 @@ bool run_sqd_mean(TfLiteContext* ctx, const Group& g) {
   const Reg& rs = *reg_of(sq, kAamlSqDiff);
   const Reg& rm = *reg_of(g.out, kAamlMean);
   OutQ q;
-  if (!addlike_outq(&q, rs)) return false;
+  if (!addlike_outq(&q, rs) || q.q.left) return false;
   int32_t t_x[256], t_m[256];
   build_scaled(t_x, rs, g.sqd_x_pos);
   build_scaled(t_m, rs, g.sqd_x_pos == 1 ? 2 : 1);
   const int8_t* x = (const int8_t*)ex->data.raw;
   const int8_t* mean = (const int8_t*)em->data.raw;
   static int8_t res[kMaxRows];
+  static int16_t order[kMaxRows];
+  // Rows grouped by mean value (counting sort): the table depends only on
+  // the mean, so it is built once per distinct mean. Each row's result goes
+  // to res[r], so the order rows are done in does not matter.
+  int16_t start[257];
+  for (int v = 0; v <= 256; ++v) start[v] = 0;
+  for (long r = 0; r < R; ++r) ++start[mean[r] + 128 + 1];
+  for (int v = 0; v < 256; ++v) start[v + 1] = (int16_t)(start[v + 1] + start[v]);
+  for (long r = 0; r < R; ++r) order[start[mean[r] + 128]++] = (int16_t)r;
   int32_t lut[256];
-  for (long r = 0; r < R; ++r) {
-    // SQD output for every x value with this row's mean: (s1 - s2)^2 is the
-    // same whichever input x is.
-    const int32_t sm = t_m[mean[r] + 128];
-    for (int v = 0; v < 256; ++v) {
-      const int32_t d = g.sqd_x_pos == 1 ? t_x[v] - sm : sm - t_x[v];
-      lut[v] = outq(d * d, q);
+  int cur = 1000;
+  for (long k = 0; k < R; ++k) {
+    const long r = order[k];
+    if (mean[r] != cur) {
+      // SQD output for every x value with this mean: (s1 - s2)^2 is the
+      // same whichever input x is.
+      cur = mean[r];
+      const int32_t sm = t_m[cur + 128];
+      for (int v = 0; v < 256; ++v) {
+        const int32_t d = g.sqd_x_pos == 1 ? t_x[v] - sm : sm - t_x[v];
+        lut[v] = outq_t<false>(d * d, q);
+      }
     }
     const int8_t* xr = x + r * C;
     int32_t sum = 0;
@@ -818,7 +885,7 @@ bool aaml_fusion_eval(TfLiteContext* context, const TfLiteNode* node) {
     return true;
   }
   g.done = false;
-  if (!aaml_fusion_enabled) return false;
+  if (!aaml_fusion_enabled || g.kind == kFcHeads) return false;   // FC_HEADS: aaml_fusion_fc
   bool ok = false;
   switch (g.kind) {
     case kLnTail:  ok = run_ln_tail(context, g); break;
@@ -826,6 +893,53 @@ bool aaml_fusion_eval(TfLiteContext* context, const TfLiteNode* node) {
     case kAttn:    ok = run_attn(context, g); break;
   }
   if (!ok) return false;
+  g.done = true;
+  aaml_fusion_stats.fused_calls++;
+  return true;
+}
+
+// FC_HEADS: called by the FC kernel's int8 Eval instead of aaml_fusion_eval.
+bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
+                    const tflite::FullyConnectedParams& p) {
+  if (!kFusionBuilt) return false;
+  if (!g_st.planned) build_plan();
+  if (node == nullptr || node->outputs == nullptr || node->outputs->size < 1 ||
+      node->inputs == nullptr || node->inputs->size < 2)
+    return false;
+  const int t = node->outputs->data[0];
+  if (t < 0 || t >= kMaxTensors) return false;
+  const int op = g_op_of_out[t];
+  if (op < 0 || g_role[op] != 1) return false;
+  Group& g = g_groups[g_group_of_op[op]];
+  if (g.kind != kFcHeads) return false;
+  g.done = false;
+  if (!aaml_fusion_enabled) return false;
+
+  TfLiteEvalTensor* ein = T(context, node->inputs->data[0]);
+  TfLiteEvalTensor* ew = T(context, node->inputs->data[1]);
+  TfLiteEvalTensor* eb = node->inputs->size > 2 && node->inputs->data[2] >= 0
+                             ? T(context, node->inputs->data[2]) : nullptr;
+  TfLiteEvalTensor* eo = T(context, g.out);
+  if (!ein || !ew || !eo || ew->dims == nullptr || ew->dims->size != 2) return false;
+  const int M = ew->dims->data[0], K = ew->dims->data[1];
+  const long N = g.fc_rows;
+  if (M != g.fc_heads * g.fc_head || eval_flat(ein) != N * K || eval_flat(eo) != N * M ||
+      (eb && eval_flat(eb) != M))
+    return false;
+  const int8_t* in = (const int8_t*)ein->data.raw;
+  int8_t* out = (int8_t*)eo->data.raw;
+  // The NPU reads the input while it writes the output: they must not share
+  // bytes (the memory planner may overlap them when this FC is the input's
+  // last use).
+  const uintptr_t ib = (uintptr_t)in, ie = ib + (size_t)N * K;
+  const uintptr_t ob = (uintptr_t)out, oe = ob + (size_t)N * M;
+  if (ib < oe && ob < ie) return false;
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  if (!npu_fc_int8_heads(in, (const int8_t*)ew->data.raw,
+                         eb ? (const int32_t*)eb->data.raw : nullptr, out, (int)N, K, M,
+                         g.fc_head, q))
+    return false;   // the FC, RESHAPE and TRANSPOSE run as usual and rewrite it all
   g.done = true;
   aaml_fusion_stats.fused_calls++;
   return true;

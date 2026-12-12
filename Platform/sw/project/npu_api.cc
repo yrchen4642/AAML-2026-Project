@@ -281,10 +281,13 @@ static bool report_error(uint32_t status, int mc, int K, int nc, bool q8, NpuOpS
   return false;
 }
 
+// head > 0 (RUN_Q8 only): output split by blocks of `head` columns,
+// out[(m / head) * N * head + n * head + m % head], i.e. [M / head][N][head].
 static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, int K,
                                  const int8_t* B, int N, int8_t* out, const NpuQuant& q,
-                                 NpuOpStats& st) {
+                                 NpuOpStats& st, int head = 0) {
   if (K < 1 || K > NPU_MAX_K || M < 1 || M > NPU_MAX_LDC || N < 1) return false;
+  if (head < 0 || (head > 0 && (M % head != 0 || !q8_ok(q)))) return false;
   if (q.a_offset < NPU_OFS_MIN || q.a_offset > NPU_OFS_MAX ||
       q.b_offset < NPU_OFS_MIN || q.b_offset > NPU_OFS_MAX)
     return false;
@@ -297,7 +300,11 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
 
   // Tiles: Mc rows of A per RUN (NPU limits); Nc vectors per chunk (NPU limit,
   // g_Bpad when B is copied, and g_C for RUN). Every chunk runs all M tiles.
-  const int Mc = min_i(min_i(M, NPU_MAX_M), NPU_A_BUF_BYTES / K4);
+  int Mc = min_i(min_i(M, NPU_MAX_M), NPU_A_BUF_BYTES / K4);
+  if (head > 0) {   // one RUN must stay inside one block: Mc divides head
+    Mc = min_i(Mc, head);
+    while (head % Mc != 0) --Mc;
+  }
   int Nc = min_i(N, NPU_MAX_N);
   if (!q8) Nc = min_i(Nc, NPU_C_WORDS / M);
   if (copy_b) Nc = min_i(Nc, NPU_BPAD_BYTES / K4);
@@ -325,7 +332,7 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
       b = (const int8_t*)g_Bpad;
     }
     npu_set_b(b);
-    npu_set_nl(nc, M);   // ldc = M: bytes for RUN_Q8, words for RUN
+    npu_set_nl(nc, head > 0 ? head : M);   // ldc = M: bytes for RUN_Q8, words for RUN
 
     for (int m0 = 0; m0 < M; m0 += Mc) {
       const int mc = min_i(Mc, M - m0);
@@ -340,7 +347,8 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
       uint32_t status;
       const uint64_t t0 = perf_get_mcycle64();
       if (q8) {
-        npu_set_c(out + (size_t)n0 * M + m0);
+        npu_set_c(head > 0 ? out + (size_t)(m0 / head) * N * head + (size_t)n0 * head + m0 % head
+                           : out + (size_t)n0 * M + m0);
         npu_set_bias(bias ? bias + m0 : nullptr);
         st.q8_runs++;
         status = npu_run_q8();
@@ -370,12 +378,12 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
 
 // Wraps one call: mcycle, phase counter deltas, call / fallback counts.
 static bool run_op(NpuOpStats& st, const int8_t* A, const int32_t* bias, int M, int K,
-                   const int8_t* B, int N, int8_t* out, const NpuQuant& q) {
+                   const int8_t* B, int N, int8_t* out, const NpuQuant& q, int head = 0) {
   const uint64_t t0 = perf_get_mcycle64();
   npu_cnt_t c0, c1;
   npu_read_cnts(&c0);
   st.calls++;
-  const bool ok = matrix_times_vectors(A, bias, M, K, B, N, out, q, st);
+  const bool ok = matrix_times_vectors(A, bias, M, K, B, N, out, q, st, head);
   if (!ok) st.fallbacks++;
   npu_read_cnts(&c1);
   for (int i = 0; i < NPU_NUM_CNT; ++i) st.cnt[i] += (uint32_t)(c1.c[i] - c0.c[i]);
@@ -389,6 +397,13 @@ static bool run_op(NpuOpStats& st, const int8_t* A, const int32_t* bias, int M, 
 bool npu_fc_int8(const int8_t* input, const int8_t* filter, const int32_t* bias,
                  int8_t* output, int batches, int K, int M, const NpuQuant& q) {
   return run_op(npu_stats.fc, filter, bias, M, K, input, batches, output, q);
+}
+
+// fully_connected, output split by heads: output[(m/H)*batches*H + b*H + m%H]
+bool npu_fc_int8_heads(const int8_t* input, const int8_t* filter, const int32_t* bias,
+                       int8_t* output, int batches, int K, int M, int H, const NpuQuant& q) {
+  if (H < 1) return false;
+  return run_op(npu_stats.fc, filter, bias, M, K, input, batches, output, q, H);
 }
 
 // -----------------------------------------------------------------------------

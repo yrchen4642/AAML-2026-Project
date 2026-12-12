@@ -42,6 +42,14 @@ struct NpuQuant {
 bool npu_fc_int8(const int8_t* input, const int8_t* filter, const int32_t* bias,
                  int8_t* output, int batches, int K, int M, const NpuQuant& q);
 
+// The same with the output split into blocks of H columns (M % H == 0):
+// output[(m / H) * batches * H + b * H + m % H], i.e. [M / H][batches][H], the
+// layout of RESHAPE [batches, M / H, H] + TRANSPOSE [1, 0, 2]. RUN_Q8 only:
+// false (output possibly partly written) when it cannot be used; there is no
+// CPU fallback here, the caller runs the ops unfused.
+bool npu_fc_int8_heads(const int8_t* input, const int8_t* filter, const int32_t* bias,
+                       int8_t* output, int batches, int K, int M, int H, const NpuQuant& q);
+
 // batch_matmul slice: lhs [lhs_rows][K], rhs [rhs_cols][K],
 //                     out[j * lhs_rows + i]
 bool npu_bmm_int8(const int8_t* lhs, const int8_t* rhs, int8_t* out,

@@ -202,9 +202,10 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
 #endif
 #ifdef HOST_HAS_FUSION
   fprintf(stderr,
-          "invoke %u fusion: chains ln_tail %u sqd_mean %u attn %u, fused %u, skipped ops %u\n",
+          "invoke %u fusion: chains ln_tail %u sqd_mean %u attn %u fc_heads %u, fused %u, "
+          "skipped ops %u\n",
           id, aaml_fusion_stats.ln_tail, aaml_fusion_stats.sqd_mean, aaml_fusion_stats.attn,
-          aaml_fusion_stats.fused_calls, aaml_fusion_stats.skipped_ops);
+          aaml_fusion_stats.fc_heads, aaml_fusion_stats.fused_calls, aaml_fusion_stats.skipped_ops);
 #endif
   TfLiteTensor* out = interp.output(0);
   if (out == nullptr || out->type != kTfLiteFloat32 ||

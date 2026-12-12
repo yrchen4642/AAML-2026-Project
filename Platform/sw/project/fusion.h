@@ -1,7 +1,7 @@
 // =============================================================================
 // fusion.h  —  AAML 2026 Final Project: bit-exact fusion of BERT int8 op chains
 // =============================================================================
-// Three chains of consecutive int8 ops are computed in one pass by the first
+// Chains of consecutive int8 ops are computed in one pass by the first
 // op of the chain; the other ops of the chain then return without doing
 // anything (NPU_README.md section 13):
 //
@@ -9,6 +9,8 @@
 //             -> SUB(beta[C], .) -> ADD           (second half of LayerNorm)
 //   SQD_MEAN  SQUARED_DIFFERENCE(x, mean[R,1]) -> MEAN(last axis)
 //   ATTN      MUL(scores, scalar) -> ADD(., mask[C]) -> ADD(., scalar) -> SOFTMAX
+//   FC_HEADS  FULLY_CONNECTED -> RESHAPE [1, N, Hn, H] -> TRANSPOSE [0, 2, 1, 3]:
+//             the NPU writes the TRANSPOSE output directly (aaml_fusion_fc)
 //
 // Every intermediate value is rounded to int8 exactly as the TFLM reference
 // kernel does it, with the parameters the kernels computed in their own
@@ -52,10 +54,17 @@ void aaml_fusion_register_mean(const TfLiteNode* node, int32_t input_zp, float i
 // the kernel returns kTfLiteOk. false: run the op as usual.
 bool aaml_fusion_eval(TfLiteContext* context, const TfLiteNode* node);
 
+// FC_HEADS (FULLY_CONNECTED -> RESHAPE [1, N, Hn, H] -> TRANSPOSE [0, 2, 1, 3]):
+// called by the FC kernel's int8 Eval with the params it would use. true: the
+// NPU wrote the TRANSPOSE output directly (RESHAPE and TRANSPOSE then skip
+// through aaml_fusion_eval); false: run the FC as usual.
+bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
+                    const tflite::FullyConnectedParams& params);
+
 // Run-time switch (default true) and counters for the report.
 extern bool aaml_fusion_enabled;
 struct AamlFusionStats {
-  uint32_t ln_tail, sqd_mean, attn;   // chains found in the model
+  uint32_t ln_tail, sqd_mean, attn, fc_heads;   // chains found in the model
   uint32_t fused_calls, skipped_ops;  // since the last reset
 };
 extern AamlFusionStats aaml_fusion_stats;
