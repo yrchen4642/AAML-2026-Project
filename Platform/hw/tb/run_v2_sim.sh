@@ -3,11 +3,13 @@
 #   1. 用 software 的 C model（sw/project/npu_emu.cc）產生 NPU_tb 的測資
 #   2. dot_array_tb（P = 32、64、4）、axi_read_engine_tb、axi_write_engine_tb、requant_unit_tb（Opt 3）
 #   3. NPU_tb（v2 interface 和 Opt 3 的 RUN_Q8，含 C model 測資）
+#   4. ln_tb（Opt 5 的 LayerNorm，C model 測資由 gen_ln_vectors 產生）
 # 產生的檔案放在 $OUT（預設 /tmp/npu_v2_sim），不會留在 repo 裡。
 set -e
 OUT=${OUT:-/tmp/npu_v2_sim}
 SW=../sw/project
-V2="srcs/NPU.v srcs/gemm_engine.v srcs/dot_array.v srcs/tile_buffer.v srcs/axi_read_engine.v srcs/axi_write_engine.v srcs/requant_unit.v"
+V2="srcs/NPU.v srcs/gemm_engine.v srcs/dot_array.v srcs/tile_buffer.v srcs/axi_read_engine.v srcs/axi_write_engine.v srcs/requant_unit.v \
+    srcs/ln_engine.v srcs/ln_mbqm.v srcs/ln_mul.v srcs/ln_addsub.v srcs/ln_sqd.v srcs/ln_tail.v"
 mkdir -p "$OUT"
 
 g++ -std=c++11 -O2 -Wall -Wextra -DNPU_SW_EMU -I$SW tb/gen_v2_vectors.cc $SW/npu_emu.cc -o "$OUT/gen_v2_vectors"
@@ -45,6 +47,13 @@ check requant_unit_tb "$OUT/requant_unit_tb.log"
 iverilog -g2005 -o "$OUT/NPU_tb.vvp" tb/NPU_tb.v $V2
 vvp -n "$OUT/NPU_tb.vvp" +vectors="$OUT/npu_v2_vectors.txt" > "$OUT/NPU_tb.log"
 check NPU_tb "$OUT/NPU_tb.log"
+
+g++ -std=c++11 -O2 -Wall -Wextra -DNPU_SW_EMU -I$SW tb/gen_ln_vectors.cc $SW/npu_emu.cc -o "$OUT/gen_ln_vectors"
+"$OUT/gen_ln_vectors" "$OUT/ln_vectors.txt" | grep -v "^\[NPU EMU\]"
+iverilog -g2005 -o "$OUT/ln_tb.vvp" tb/ln_tb.v $V2
+vvp -n "$OUT/ln_tb.vvp" +vectors="$OUT/ln_vectors.txt" > "$OUT/ln_tb.log"
+grep "^NOTE" "$OUT/ln_tb.log" || true
+check ln_tb "$OUT/ln_tb.log"
 
 verilator --lint-only -Wall --top-module NPU $V2
 echo "verilator lint: clean"

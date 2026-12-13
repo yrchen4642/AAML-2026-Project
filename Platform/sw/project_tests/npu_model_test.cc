@@ -8,6 +8,11 @@
 // RUN_Q8 (Opt 3, NPU_README.md section 12) is checked against TFLM's own
 // MultiplyByQuantizedMultiplier: every K % 4, every C byte position, every
 // shift, the extremes of each parameter and both sides of every limit.
+// LayerNorm (Opt 5, NPU_README.md section 14) is checked against TFLM's own
+// int8 kernels (AddFunc, MulElementwise, SubElementwise, and
+// squared_difference.cc's SquaredDifference copied verbatim): the row sums
+// after pass 1 and 2 and every output byte, BERT's real parameters, random
+// parameters and shapes, and both sides of every limit.
 // Build/run: bash project_tests/run_host_test.sh   (from Platform/sw)
 // =============================================================================
 #include <cmath>
@@ -18,6 +23,9 @@
 #include <algorithm>
 
 #include "tensorflow/lite/kernels/internal/common.h"  // MultiplyByQuantizedMultiplier
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/mul.h"
+#include "tensorflow/lite/kernels/internal/reference/sub.h"
 #include "npu_cmd.h"
 
 static std::mt19937 rng(2026);
@@ -481,10 +489,375 @@ static void test_q8() {
 }
 
 
+// ---------------------------------------------------------------------------
+// Opt 5: LayerNorm
+// ---------------------------------------------------------------------------
+// One op's parameters in NPU_LN_F_* order:
+//   in1_ofs, in2_ofs, out_ofs, in1_mult, in1_shift, in2_mult, in2_shift, out_mult, out_shift
+struct LnOp {
+  int32_t f[NPU_LN_NUM_FIELDS];
+};
+struct LnCfg {
+  LnOp op[NPU_LN_NUM_OPS];
+};
+
+// BERT's residual ADD #35 + LayerNorm #36-#45 (layer 1 after attention),
+// computed from bert_medium_int8.tflite like TFLM's Prepare does.
+static const LnCfg kBertLn = {{
+    {{54, 56, -54, 1073741824, 0, 1795983735, -1, 1073741824, -18}},     // ADD
+    {{54, -11, -128, 1073741824, 0, 2020745576, -9, 2129629777, -19}},   // SQD
+    {{128, 128, -128, 0, 0, 0, 0, 1077952482, -7}},                      // MUL_A
+    {{54, 128, -85, 0, 0, 0, 0, 1390209304, -7}},                        // MUL_B
+    {{-11, 128, -48, 0, 0, 0, 0, 1715416755, -12}},                      // MUL_C
+    {{48, 48, -48, 2075160691, -1, 1073741824, 0, 1073741824, -18}},     // SUB
+    {{85, 48, -85, 1073741824, 0, 1637654111, -4, 1073741824, -18}},     // ADD_E
+}};
+
+static tflite::ArithmeticParams tf_params(const LnOp& o, int left_shift) {
+  tflite::ArithmeticParams p;
+  memset(&p, 0, sizeof(p));
+  p.input1_offset = o.f[NPU_LN_F_IN1_OFS];
+  p.input2_offset = o.f[NPU_LN_F_IN2_OFS];
+  p.output_offset = o.f[NPU_LN_F_OUT_OFS];
+  p.input1_multiplier = o.f[NPU_LN_F_IN1_MULT];
+  p.input1_shift = o.f[NPU_LN_F_IN1_SHIFT];
+  p.input2_multiplier = o.f[NPU_LN_F_IN2_MULT];
+  p.input2_shift = o.f[NPU_LN_F_IN2_SHIFT];
+  p.output_multiplier = o.f[NPU_LN_F_OUT_MULT];
+  p.output_shift = o.f[NPU_LN_F_OUT_SHIFT];
+  p.left_shift = left_shift;
+  p.quantized_activation_min = -128;
+  p.quantized_activation_max = 127;
+  return p;
+}
+
+static int8_t tf_add(const LnOp& o, int8_t a, int8_t b) {
+  return tflite::reference_integer_ops::AddFunc(a, b, tf_params(o, 20));
+}
+static int8_t tf_mul(const LnOp& o, int8_t a, int8_t b) {
+  int8_t out;
+  tflite::reference_integer_ops::MulElementwise(1, tf_params(o, 0), &a, &b, &out);
+  return out;
+}
+static int8_t tf_sub(const LnOp& o, int8_t a, int8_t b) {
+  int8_t out;
+  tflite::reference_ops::SubElementwise(1, tf_params(o, 20), &a, &b, &out);
+  return out;
+}
+// tensorflow/lite/micro/kernels/squared_difference.cc, SquaredDifference (not in a header).
+static int8_t tf_sqd(const LnOp& o, int8_t x, int8_t y) {
+  const tflite::ArithmeticParams params = tf_params(o, 7);
+  const int32_t input1_val = params.input1_offset + x;
+  const int32_t input2_val = params.input2_offset + y;
+  const int32_t shifted_input1_val = input1_val * (1 << params.left_shift);
+  const int32_t shifted_input2_val = input2_val * (1 << params.left_shift);
+  const int32_t scaled_input1_val = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+      shifted_input1_val, params.input1_multiplier, params.input1_shift);
+  const int32_t scaled_input2_val = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+      shifted_input2_val, params.input2_multiplier, params.input2_shift);
+  const int32_t raw_diff = scaled_input1_val - scaled_input2_val;
+  const int32_t squared_raw_diff = raw_diff * raw_diff;
+  const int32_t raw_output = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+                                 squared_raw_diff, params.output_multiplier, params.output_shift) +
+                             params.output_offset;
+  const int32_t clamped_output = std::min(params.quantized_activation_max,
+                                          std::max(params.quantized_activation_min, raw_output));
+  return static_cast<int8_t>(clamped_output);
+}
+
+static void ln_send_cfg(const LnCfg& cfg) {
+  for (int op = 0; op < NPU_LN_NUM_OPS; ++op)
+    for (int f = 0; f < NPU_LN_NUM_FIELDS; ++f) npu_ln_set(NPU_LN_Q(op, f), cfg.op[op].f[f]);
+}
+
+static int32_t rnd_mult() {
+  switch (rnd(0, 9)) {
+    case 0: return 0;
+    case 1: return 0x7FFFFFFF;
+    case 2: return 1 << 30;
+    default: return rnd(1 << 30, 0x7FFFFFFF);
+  }
+}
+static int32_t rnd_in_ofs() {
+  switch (rnd(0, 7)) {
+    case 0: return -128;
+    case 1: return 128;
+    default: return rnd(-128, 128);
+  }
+}
+static int32_t rnd_out_ofs() {
+  switch (rnd(0, 7)) {
+    case 0: return -128;
+    case 1: return 127;
+    default: return rnd(-128, 127);
+  }
+}
+
+// Random parameters within TFLM's own ranges. Input multipliers of
+// SQUARED_DIFFERENCE stay below 0.5 (shift <= -1), as TFLM's Prepare makes
+// them, so (s1 - s2)^2 cannot overflow int32 in the reference.
+static LnCfg rand_cfg() {
+  LnCfg c;
+  for (int op = 0; op < NPU_LN_NUM_OPS; ++op) {
+    int32_t* f = c.op[op].f;
+    f[NPU_LN_F_IN1_OFS] = rnd_in_ofs();
+    f[NPU_LN_F_IN2_OFS] = rnd_in_ofs();
+    f[NPU_LN_F_OUT_OFS] = rnd_out_ofs();
+    const int in_max = op == NPU_LN_OP_SQD ? -1 : 0;
+    f[NPU_LN_F_IN1_MULT] = rnd_mult();
+    f[NPU_LN_F_IN1_SHIFT] = rnd(-12, in_max);
+    f[NPU_LN_F_IN2_MULT] = rnd_mult();
+    f[NPU_LN_F_IN2_SHIFT] = rnd(-12, in_max);
+    f[NPU_LN_F_OUT_MULT] = rnd_mult();
+    const int r = rnd(0, 9);
+    f[NPU_LN_F_OUT_SHIFT] = r == 0 ? 0 : (r == 1 ? -31 : rnd(-20, -1));
+  }
+  return c;
+}
+
+// One LayerNorm: pass 1, 2, 3 with the row sums and every output byte checked.
+// means: 0 = from the pass 1 sums (like the CPU would), 1 = random.
+static void ln_case(const char* name, const LnCfg& cfg, int R, int C, bool add, int means) {
+  const int N = R * C;
+  Buf8 in1(N), in2(N), gamma(C), beta(C), out(N + 8);
+  fill_i8(in1.p(), N);
+  fill_i8(in2.p(), N);
+  fill_i8(gamma.p(), C);
+  fill_i8(beta.p(), C);
+  fill_i8(out.p(), N + 8);
+  std::vector<int8_t> guard(out.p() + N, out.p() + N + 8);
+
+  npu_ln_set_ptr(NPU_LN_IN1, in1.p());
+  npu_ln_set_ptr(NPU_LN_IN2, in2.p());
+  npu_ln_set_ptr(NPU_LN_OUT, out.p());
+  npu_ln_set_ptr(NPU_LN_GAMMA, gamma.p());
+  npu_ln_set_ptr(NPU_LN_BETA, beta.p());
+  npu_ln_set(NPU_LN_ROWS, R);
+  npu_ln_set(NPU_LN_COLS, C);
+  npu_ln_set(NPU_LN_FLAGS, add ? 1 : 0);
+  ln_send_cfg(cfg);
+
+  char what[160];
+  std::vector<int8_t> x(N), mean(R), rs(R);
+  bool ok = npu_ln_run(1) == NPU_STATUS_OK;
+  for (int r = 0; r < R; ++r) {
+    int32_t sum = 0;
+    for (int c = 0; c < C; ++c) {
+      const int e = r * C + c;
+      x[e] = add ? tf_add(cfg.op[NPU_LN_OP_ADD], in1.p()[e], in2.p()[e]) : in1.p()[e];
+      sum += x[e];
+    }
+    ok = ok && npu_ln_rd_sum(r) == sum;
+    const int32_t m = (int32_t)std::lround((double)sum / C);
+    mean[r] = (int8_t)(means == 0 ? std::min(127, std::max(-128, m)) : rnd(-128, 127));
+    npu_ln_set_mean(r, mean[r]);
+  }
+  snprintf(what, sizeof(what), "LN %s R=%d C=%d add=%d: pass 1 sums", name, R, C, add);
+  check(ok, what);
+
+  ok = npu_ln_run(2) == NPU_STATUS_OK;
+  for (int r = 0; r < R; ++r) {
+    int32_t sum = 0;
+    for (int c = 0; c < C; ++c) sum += tf_sqd(cfg.op[NPU_LN_OP_SQD], x[r * C + c], mean[r]);
+    ok = ok && npu_ln_rd_sum(r) == sum;
+    rs[r] = (int8_t)rnd(-128, 127);
+    npu_ln_set_rs(r, rs[r]);
+  }
+  snprintf(what, sizeof(what), "LN %s R=%d C=%d add=%d: pass 2 sums", name, R, C, add);
+  check(ok, what);
+
+  ok = npu_ln_run(3) == NPU_STATUS_OK;
+  int bad = 0;
+  for (int r = 0; r < R; ++r) {
+    for (int c = 0; c < C; ++c) {
+      const int e = r * C + c;
+      const int8_t m12 = tf_mul(cfg.op[NPU_LN_OP_MUL_A], rs[r], gamma.p()[c]);
+      const int8_t m13 = tf_mul(cfg.op[NPU_LN_OP_MUL_B], x[e], m12);
+      const int8_t m14 = tf_mul(cfg.op[NPU_LN_OP_MUL_C], mean[r], m12);
+      const int8_t s15 = tf_sub(cfg.op[NPU_LN_OP_SUB], beta.p()[c], m14);
+      const int8_t o = tf_add(cfg.op[NPU_LN_OP_ADD_E], m13, s15);
+      if (out.p()[e] != o) ++bad;
+    }
+  }
+  ok = ok && bad == 0 && std::equal(guard.begin(), guard.end(), out.p() + N);
+  snprintf(what, sizeof(what), "LN %s R=%d C=%d add=%d: pass 3 output (%d bytes differ)", name, R,
+           C, add, bad);
+  check(ok, what);
+}
+
+// A good configuration (R = 2, C = 8) plus one change; every pass must be
+// rejected without touching memory or S, and fixing the value must work again.
+// The buffers hold the largest accepted change (R = 128 with C = 4, or C = 512).
+const int kLnLimBytes = 1024;
+static Buf8 g_ln_in1(kLnLimBytes), g_ln_in2(kLnLimBytes), g_ln_g(kLnLimBytes), g_ln_b(kLnLimBytes),
+    g_ln_out(kLnLimBytes);
+
+static void ln_good_cfg() {
+  npu_ln_set_ptr(NPU_LN_IN1, g_ln_in1.p());
+  npu_ln_set_ptr(NPU_LN_IN2, g_ln_in2.p());
+  npu_ln_set_ptr(NPU_LN_OUT, g_ln_out.p());
+  npu_ln_set_ptr(NPU_LN_GAMMA, g_ln_g.p());
+  npu_ln_set_ptr(NPU_LN_BETA, g_ln_b.p());
+  npu_ln_set(NPU_LN_ROWS, 2);
+  npu_ln_set(NPU_LN_COLS, 8);
+  npu_ln_set(NPU_LN_FLAGS, 1);
+  ln_send_cfg(kBertLn);
+}
+
+static void ln_expect(bool good, const char* what) {
+  char msg[160];
+  int8_t before[kLnLimBytes];
+  memcpy(before, g_ln_out.p(), sizeof(before));
+  const int32_t s0 = npu_ln_rd_sum(0);
+  bool ok = true;
+  for (int pass = 1; pass <= 3; ++pass) {
+    const uint32_t st = npu_ln_run(pass);
+    ok = ok && st == (good ? NPU_STATUS_OK : NPU_STATUS_PARAM_ERR);
+  }
+  if (!good) ok = ok && memcmp(before, g_ln_out.p(), sizeof(before)) == 0 && npu_ln_rd_sum(0) == s0;
+  snprintf(msg, sizeof(msg), "LN limit: %s -> %s", what, good ? "accepted" : "rejected");
+  check(ok, msg);
+}
+
+static void ln_field(int op, int field, int32_t v, bool good, const char* what) {
+  char msg[160];
+  ln_good_cfg();
+  npu_ln_set(NPU_LN_Q(op, field), v);
+  snprintf(msg, sizeof(msg), "op %d field %d = %ld (%s)", op, field, (long)v, what);
+  ln_expect(good, msg);
+}
+
+static void test_ln() {
+  printf("== LayerNorm vs TFLM AddFunc / MulElementwise / SubElementwise / SquaredDifference\n");
+  fill_i8(g_ln_in1.p(), kLnLimBytes);
+  fill_i8(g_ln_in2.p(), kLnLimBytes);
+  fill_i8(g_ln_g.p(), kLnLimBytes);
+  fill_i8(g_ln_b.p(), kLnLimBytes);
+
+  // BERT's shape and parameters, with and without the residual ADD
+  ln_case("BERT", kBertLn, 125, 512, true, 0);
+  ln_case("BERT", kBertLn, 125, 512, false, 0);
+  ln_case("BERT rows=1", kBertLn, 1, 512, true, 0);
+  ln_case("BERT max", kBertLn, 128, 512, true, 1);
+  // random parameters and shapes
+  for (int i = 0; i < 120; ++i) {
+    const int R = rnd(0, 3) == 0 ? rnd(1, 4) : rnd(1, 128);
+    const int C = 4 * (rnd(0, 3) == 0 ? rnd(1, 4) : rnd(1, 128));
+    ln_case("random", rand_cfg(), R, C, rnd(0, 3) != 0, rnd(0, 1));
+  }
+
+  // limits
+  ln_good_cfg();
+  ln_expect(true, "good configuration");
+  const struct { uint32_t idx, v; bool good; const char* what; } base[] = {
+      {NPU_LN_ROWS, 0, false, "R = 0"},
+      {NPU_LN_ROWS, 1, true, "R = 1"},
+      {NPU_LN_ROWS, 128, true, "R = 128"},
+      {NPU_LN_ROWS, 129, false, "R = 129"},
+      {NPU_LN_ROWS, 0x80000001u, false, "R = 2^31 + 1"},
+      {NPU_LN_COLS, 0, false, "C = 0"},
+      {NPU_LN_COLS, 3, false, "C = 3"},
+      {NPU_LN_COLS, 4, true, "C = 4"},
+      {NPU_LN_COLS, 5, false, "C = 5"},
+      {NPU_LN_COLS, 6, false, "C = 6"},
+      {NPU_LN_COLS, 512, true, "C = 512"},
+      {NPU_LN_COLS, 516, false, "C = 516"},
+      {NPU_LN_COLS, 0x80000008u, false, "C = 2^31 + 8"},
+      {8, 0, true, "index 8 ignored"},
+      {15, 0xFFFFFFFFu, true, "index 15 ignored"},
+      {NPU_LN_Q(0, 9), 0xFFFFFFFFu, true, "field 9 ignored"},
+      {NPU_LN_Q(0, 15), 0xFFFFFFFFu, true, "field 15 ignored"},
+      {128, 0xFFFFFFFFu, true, "index 128 ignored"},
+      {0xFFFFFFFFu, 0xFFFFFFFFu, true, "index 2^32 - 1 ignored"},
+  };
+  for (const auto& b : base) {
+    ln_good_cfg();
+    if (b.idx == NPU_LN_ROWS) npu_ln_set(NPU_LN_COLS, 4);   // R = 128: 512 bytes
+    npu_ln_set(b.idx, (int32_t)b.v);
+    ln_expect(b.good, b.what);
+  }
+  const struct { int lo; const char* what; } addr[] = {
+      {NPU_LN_IN1, "in1"}, {NPU_LN_OUT, "out"}, {NPU_LN_GAMMA, "gamma"}, {NPU_LN_BETA, "beta"}};
+  Buf8 scratch(64);
+  for (const auto& a : addr) {
+    for (int lo = 1; lo < 4; ++lo) {
+      char msg[80];
+      ln_good_cfg();
+      npu_ln_set_ptr(a.lo, scratch.p() + lo);
+      snprintf(msg, sizeof(msg), "%s address + %d", a.what, lo);
+      ln_expect(false, msg);
+    }
+  }
+  ln_good_cfg();
+  npu_ln_set_ptr(NPU_LN_IN2, scratch.p() + 2);
+  ln_expect(false, "in2 address + 2 with ADD");
+  npu_ln_set(NPU_LN_FLAGS, 0);
+  ln_expect(true, "in2 address + 2 without ADD");
+
+  for (int op = 0; op < NPU_LN_NUM_OPS; ++op) {
+    for (int f = 0; f < NPU_LN_NUM_FIELDS; ++f) {
+      if (f == NPU_LN_F_IN1_OFS || f == NPU_LN_F_IN2_OFS) {
+        ln_field(op, f, -129, false, "in offset");
+        ln_field(op, f, -128, true, "in offset");
+        ln_field(op, f, 128, true, "in offset");
+        ln_field(op, f, 129, false, "in offset");
+      } else if (f == NPU_LN_F_OUT_OFS) {
+        ln_field(op, f, -129, false, "out offset");
+        ln_field(op, f, -128, true, "out offset");
+        ln_field(op, f, 127, true, "out offset");
+        ln_field(op, f, 128, false, "out offset");
+      } else if (f == NPU_LN_F_IN1_MULT || f == NPU_LN_F_IN2_MULT || f == NPU_LN_F_OUT_MULT) {
+        ln_field(op, f, -1, false, "mult");
+        ln_field(op, f, 0, true, "mult");
+        ln_field(op, f, 0x7FFFFFFF, true, "mult");
+        ln_field(op, f, (int32_t)0x80000000u, false, "mult");
+      } else {
+        ln_field(op, f, 1, false, "shift");
+        ln_field(op, f, 0, true, "shift");
+        ln_field(op, f, -31, true, "shift");
+        ln_field(op, f, -32, false, "shift");
+      }
+    }
+  }
+  // a bad value stays until the same field gets a good one
+  ln_good_cfg();
+  npu_ln_set(NPU_LN_Q(NPU_LN_OP_SUB, NPU_LN_F_OUT_SHIFT), 3);
+  npu_ln_set(NPU_LN_Q(NPU_LN_OP_ADD, NPU_LN_F_OUT_SHIFT), -18);
+  ln_expect(false, "bad SUB shift, then another field set");
+  npu_ln_set(NPU_LN_Q(NPU_LN_OP_SUB, NPU_LN_F_OUT_SHIFT), -18);
+  ln_expect(true, "bad SUB shift set again to -18");
+  // LN_RUN's pass
+  ln_good_cfg();
+  for (uint32_t pass : {0u, 4u, 5u, 0x101u, 0xFFFFFFFFu}) {
+    char msg[80];
+    snprintf(msg, sizeof(msg), "pass %lu", (unsigned long)pass);
+    check(npu_emu_ln_run(pass) == NPU_STATUS_PARAM_ERR, msg);
+  }
+  // rows >= 128: RD_SUM reads 0, SET_MEAN / SET_RS are ignored (no wrap to row 0)
+  ln_good_cfg();
+  check(npu_ln_run(1) == NPU_STATUS_OK, "LN pass 1 for the row checks");
+  check(npu_emu_ln_rd_sum(128) == 0 && npu_emu_ln_rd_sum(0xFFFFFFFFu) == 0, "LN RD_SUM row >= 128");
+  npu_ln_set_mean(0, 5);
+  npu_ln_set_rs(0, 7);
+  npu_emu_ln_set_mean(128, 99);
+  npu_emu_ln_set_rs(128, 99);
+  npu_ln_set(NPU_LN_ROWS, 1);
+  {
+    // pass 2 with MEAN[0] = 5 must match the reference: row 128 did not overwrite row 0
+    int32_t sum = 0;
+    const int8_t* in1 = g_ln_in1.p();
+    const int8_t* in2 = g_ln_in2.p();
+    for (int c = 0; c < 8; ++c)
+      sum += tf_sqd(kBertLn.op[NPU_LN_OP_SQD], tf_add(kBertLn.op[NPU_LN_OP_ADD], in1[c], in2[c]), 5);
+    check(npu_ln_run(2) == NPU_STATUS_OK && npu_ln_rd_sum(0) == sum, "LN SET_MEAN row 128 ignored");
+  }
+}
+
 int main() {
   test_model();
   test_counters();
   test_q8();
+  test_ln();
   printf("model test: %d / %d passed\n", tests - fails, tests);
   return fails ? 1 : 0;
 }

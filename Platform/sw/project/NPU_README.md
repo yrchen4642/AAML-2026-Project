@@ -25,17 +25,17 @@ Bias 和 requantize 還是 software 做。
 | `project/fusion.h` / `fusion.cc` | 把 LayerNorm 和 attention 裡連續的 int8 op 合成一次掃描、讓 Q/K/V 的 FC 直接寫出 TRANSPOSE 後的排列，結果 bit-exact（第 13 節） |
 | `project/npu_emu.cc` | bit-exact C model，`-DNPU_SW_EMU` 時取代 hardware |
 | `project/platform_test.cc` | 板子選單 `a`：CPU load/store 和 NPU v2 自我測試 |
-| `project_tests/npu_model_test.cc` | host 端測 C model 本身，包含 RUN_Q8（第 12 節） |
+| `project_tests/npu_model_test.cc` | host 端測 C model 本身，包含 RUN_Q8（第 12 節）和 LayerNorm（第 14 節） |
 | `project_tests/host_test.cc` | host 端測 patch 後的 TFLM kernel → `npu_api.cc` → C model，對照原本的 reference 迴圈 |
 | `project_tests/fast_ops_test.cc` | host 端測 `fast_ops.cc`，對照沒改過的 TFLM reference kernel |
 | `project_tests/q8_example_test.cc` | FC/BMM 用 RUN_Q8 的範例流程，對照 TFLM reference 迴圈 |
-| `project_tests/run_host_test.sh` | 編譯並執行上面四個測試，另外跑 ASan/UBSan 和 12 個故意放錯的 mutant |
+| `project_tests/run_host_test.sh` | 編譯並執行上面四個測試，另外跑 ASan/UBSan 和 15 個故意放錯的 mutant |
 
 ---
 
 ## 2. CFU 指令
 
-呼叫方式不變：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`。這一節的指令 funct7 送 0；funct7 = 1 是 Opt 3 的指令，見第 12 節。
+呼叫方式不變：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`。這一節的指令 funct7 送 0；funct7 = 1 是 Opt 3 的指令，見第 12 節；funct7 = 2 是 Opt 5 的 LayerNorm 指令，見第 14 節。
 
 | funct3 | 名稱 | rs1 | rs2 | rd |
 |---|---|---|---|---|
@@ -728,3 +728,154 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
   - `fast_ops_test` 5280/5280。新增 2D 表的測試：BERT 的值域、只能建 4 列的邊界、列數用完中途改走逐元素路徑、窄的一邊在 input 2、SUB / SQD 隨機，並用 `fast_pair_lut_uses()` 確認走的路徑。
   - host model golden 5/5，每次 invoke 用表 16–17 次。
   - 和不融合版本比對 400 筆隨機輸入，結果完全一樣。
+
+## 14. Opt 5：residual ADD 和 LayerNorm 在 NPU 做（funct7 = 2）
+
+> 2026-12-13，hardware 端提出。Opt 4 上板的 per-op profile（sample 0，416.95M）裡，LayerNorm 相關的 op 合計 251.5M，佔 60%：LN_TAIL 155.56M、residual ADD 49.14M、SQD_MEAN 31.78M、第一個 MEAN 12.78M、eps 的 ADD 加 RSQRT 2.28M。每個 LayerNorm 前面都是一個 residual ADD，它的輸出只給這個 LayerNorm 用，所以兩個一起做。MEAN 最後一步用 float（`QuantizedMeanOrSum`），RSQRT 一列只算一次，這兩步留在 CPU。funct7 = 0、1 的指令完全不變。RTL 在 `hw-v2`，simulation 通過，還沒合成；driver 還沒寫。
+
+### 14.1 指令
+
+funct7 的 bit 1 = 1 時是 LayerNorm 的指令，bit 0 不看，software 送 2。funct3 = 7 不管 funct7 都是 `READ_CNT`。
+
+| funct3 | 名稱（funct7 = 2） | rs1 | rs2 | rd |
+|---|---|---|---|---|
+| 0 | `LN_SET` | 參數編號（第 14.2 節） | 值 | 0 |
+| 1 | `LN_RUN` | pass：1、2 或 3 | – | status |
+| 2 | `LN_RD_SUM` | row（< 128，其他值回 0） | – | `S[row]`（int32） |
+| 3 | `LN_SET_MEAN` | row（< 128，其他值忽略） | `[7:0]` = mean（int8） | 0 |
+| 4 | `LN_SET_RS` | row（< 128，其他值忽略） | `[7:0]` = rs（int8） | 0 |
+| 5、6 | – | – | – | 0，不做事 |
+
+- `npu_cmd.h` 的 wrapper：`npu_ln_set(idx, v)`、`npu_ln_set_ptr(idx, p)`、`npu_ln_run(pass)`、`npu_ln_rd_sum(row)`、`npu_ln_set_mean(row, v)`、`npu_ln_set_rs(row, v)`。
+- 和其他 `SET_*` 一樣只存進 register，`LN_RUN` 之後保留，順序不限。同一個 LayerNorm 的三個 pass 只要送一次參數。
+- `LN_RUN` 是 blocking，status 和第 2 節一樣：0 成功、1 AXI 錯誤、2 參數不合法（不發 AXI request，NPU 裡的 X、S 不變）。
+- `NPU_IF_VERSION` = 4。
+
+### 14.2 參數（`LN_SET` 的 rs1）
+
+| idx | 內容 | 限制 |
+|---|---|---|
+| 0 `NPU_LN_IN1` | in1 的 byte address（R·C 個 int8） | word 對齊 |
+| 1 `NPU_LN_IN2` | in2 的 byte address，只有 residual ADD 開著才讀 | ADD 開著時 word 對齊 |
+| 2 `NPU_LN_OUT` | out 的 byte address（R·C 個 int8） | word 對齊 |
+| 3 `NPU_LN_GAMMA` | γ（C 個 int8） | word 對齊 |
+| 4 `NPU_LN_BETA` | β（C 個 int8） | word 對齊 |
+| 5 `NPU_LN_ROWS` | R | 1 ~ 128 |
+| 6 `NPU_LN_COLS` | C | 4 ~ 512，4 的倍數 |
+| 7 `NPU_LN_FLAGS` | bit 0 = 1：pass 1 做 residual ADD | 其他 bits 不看，送 0 |
+| `NPU_LN_Q(op, field)` = 16 + 16·op + field | 量化參數，見下面兩張表 | 見下表 |
+
+其他 idx（8–15、field 9–15、≥ 128）忽略。
+
+| op | 名稱 | in1 | in2 | 對應 BERT 第一層 |
+|---|---|---|---|---|
+| 0 | `NPU_LN_OP_ADD` | in1 | in2 | residual ADD #35 |
+| 1 | `NPU_LN_OP_SQD` | X | MEAN[r] | `SQUARED_DIFFERENCE` #37 |
+| 2 | `NPU_LN_OP_MUL_A` | RS[r] | γ[c] | `MUL` #41（m12） |
+| 3 | `NPU_LN_OP_MUL_B` | X | m12 | `MUL` #42（m13） |
+| 4 | `NPU_LN_OP_MUL_C` | MEAN[r] | m12 | `MUL` #43（m14） |
+| 5 | `NPU_LN_OP_SUB` | β[c] | m14 | `SUB` #44（s15） |
+| 6 | `NPU_LN_OP_ADD_E` | m13 | s15 | `ADD` #45（LayerNorm 的輸出） |
+
+| field | 內容（TFLM `ArithmeticParams` 的欄位） | 限制 |
+|---|---|---|
+| 0 `IN1_OFS` | `input1_offset`（= −zero point） | −128 ~ 128 |
+| 1 `IN2_OFS` | `input2_offset` | −128 ~ 128 |
+| 2 `OUT_OFS` | `output_offset` | −128 ~ 127 |
+| 3、4 `IN1_MULT`、`IN1_SHIFT` | `input1_multiplier`、`input1_shift` | 0 ~ 2³¹ − 1、−31 ~ 0 |
+| 5、6 `IN2_MULT`、`IN2_SHIFT` | `input2_multiplier`、`input2_shift` | 同上 |
+| 7、8 `OUT_MULT`、`OUT_SHIFT` | `output_multiplier`、`output_shift` | 同上 |
+
+- MUL 只用 field 0、1、2、7、8。
+- 每個 field 在 `LN_SET` 時檢查，記下「最後一次 SET 的值合不合法」。不合法的值要等同一個 field 再 SET 一個合法的值才會清掉。
+- activation 固定是 −128 ~ 127。TFLM 的 activation range 不是這個（例如 fused ReLU）的 op，driver 不能交給 NPU。
+- op 的 in1、in2 指的是上表 NPU 這邊的資料來源。TFLM 的 op 如果兩個 input 順序相反，參數也要跟著交換填。ADD、MUL、SQD 交換兩個 input 結果一樣；SUB 不行，in1 一定是 β。BERT 的 17 個 LayerNorm 都是上表的順序（從 model 檔確認過）。
+
+### 14.3 三個 pass 的語意
+
+NPU 裡有一塊 X buffer（R·C 個 int8，最多 64 KB）、每列一個 int32 的 S，以及 CPU 寫的每列一個 int8 的 MEAN、RS。e = r·C + c。
+
+```
+pass 1：for e：X[e] = (flags & 1) ? ADD(in1[e], in2[e]) : in1[e]
+        for r：S[r] = Σ_c X[r·C + c]
+pass 2：for r：S[r] = Σ_c SQD(X[r·C + c], MEAN[r])                     X 不變
+pass 3：m12 = MUL_A(RS[r], γ[c])
+        m13 = MUL_B(X[e], m12)
+        m14 = MUL_C(MEAN[r], m12)
+        s15 = SUB(β[c], m14)
+        X[e] = out[e] = ADD_E(m13, s15)
+```
+
+- 每個 op 都是 TFLM 的 int8 kernel：ADD、SUB 的 `left_shift` = 20，`SQUARED_DIFFERENCE` 的 `left_shift` = 7，MBQM 是兩次 rounding 的版本（和第 12.2 節一樣）。
+- S 是 int8 輸出直接加總（沒有減 zero point），TFLM 的 MEAN 只用到這個和：CPU 用 `fast_mean_quantize(S, C, ...)` 就得到和 MEAN op 一樣的 int8 值。
+- pass 3 會把 X 改成輸出。pass 3 出錯或要重做時，要從 pass 1 重來（MEAN、RS 還在，不用重送）。
+- `LN_RD_SUM` 讀 row ≥ R 的值沒有意義（是之前留下的值）。
+- in1、in2 在 pass 1 就讀完，γ、β 在 pass 3 一開始讀完，out 在 pass 3 最後才寫，所以 out 可以和 in1、in2 是同一塊 memory。
+- 最後一個 LayerNorm 後面接 `STRIDED_SLICE` 只取 CLS 那一列，R 可以直接設 1。
+
+### 14.4 Cache coherence
+
+| 時機 | 動作 | 範圍 |
+|---|---|---|
+| pass 1 之前 | `cbo.clean` | in1、in2 的 R·C bytes（CPU 沒寫過的可以省） |
+| 第一次用之前 | `cbo.clean` | γ、β（`.rodata`，和 FC 的 filter 一樣只要一次） |
+| pass 3 之前 | `cbo.clean` + `cbo.inval` | out：頭尾不完整的 line 先 clean 再 inval，中間完整的 line inval（和第 12.5 節一樣） |
+| pass 3 之後 | `cbo.inval` | out 的每一條 line |
+
+- pass 1 到 pass 3 之間 CPU 只讀寫 S、MEAN、RS（NPU 裡的 register），不碰 in1、in2、out。
+- 從 pass 3 開始到最後的 `cbo.inval` 之間，CPU 不能讀寫 out。
+
+### 14.5 driver 流程（`fusion.cc`）
+
+一組融合從 residual ADD 開始到 LayerNorm 最後的 ADD（第一層是 #35–#45）。量化參數直接用 TFLM Prepare 登記給 `fusion.cc` 的值（第 13.3 節），不用重算。
+
+```
+LN_SET：in1、in2、out、γ、β、R、C、flags = 1、7 個 op × 9 個 field   // 每組送一次
+clean in1、in2；第一次用時 clean γ、β
+npu_ln_run(1)
+for r：mean[r] = fast_mean_quantize(npu_ln_rd_sum(r), C, ...)          // 第一個 MEAN
+       npu_ln_set_mean(r, mean[r])
+npu_ln_run(2)
+for r：var = fast_mean_quantize(npu_ln_rd_sum(r), C, ...)              // 第二個 MEAN
+       rs[r] = RSQRT(ADD(var, eps))                                    // 和現在的 CPU 一樣
+       npu_ln_set_rs(r, rs[r])
+out 的頭尾 clean、中間 inval
+npu_ln_run(3)
+inval out
+```
+
+- 任何一步 status 不是 0，或參數不在第 14.2 節的範圍內，就整組交回原本的 CPU 路徑（`fusion.cc` 現在的 LN_TAIL、SQD_MEAN）。
+- BERT 的 17 個 LayerNorm 前面都是 ADD（embedding 的 #6 和 16 個 residual ADD），這個 ADD 的輸出只給 LayerNorm 用，flags 都送 1。沒有 ADD 的 LayerNorm 用 flags = 0、in1 = LayerNorm 的輸入。
+
+### 14.6 Hardware（`ln_engine.v`）
+
+- 一個 cycle 一個元素。pass 1：讀 in1 進 X（R·C/4 個 beats），ADD 開著時一邊讀 in2 一邊算；pass 2 沒有 AXI；pass 3：讀 γ、β（各 C/4 個 beats），算完再把 X 寫到 out（R·C/4 個 beats，一次最多 1024 words）。
+- X buffer 是 4 個 byte lane 的 BRAM（各 16384 × 8）。同一個元素一定先讀後寫，所以可以原地更新。
+- 運算：`ln_addsub.v`（ADD、SUB，3 個 MBQM）、`ln_sqd.v`（3 個 MBQM）、`ln_mul.v`（1 個 MBQM）、`ln_tail.v`（pass 3 的 5 個 op 串起來），MBQM 在 `ln_mbqm.v`。latency：pass 1 13、pass 2 14、pass 3 42 cycles。
+- AXI master 和 gemm_engine 共用，NPU 接收 `RUN` 或 `LN_RUN` 時切換（兩個 engine 這時都 idle）。`LN_RUN` 不改 `READ_CNT` 的 counter。
+- BRAM、DSP、timing 等合成後確認。
+
+### 14.7 Cycle 數
+
+RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 512、ADD 開著：
+
+| pass | cycles | 內容 |
+|---|---|---|
+| 1 | 80,498 | 讀 in1 16,000 words + 64,000 個元素（同時讀 in2） |
+| 2 | 64,048 | 64,000 個元素 |
+| 3 | 80,748 | 讀 γ、β 256 words + 64,000 個元素 + 寫 16,000 words |
+| 合計 | 225,294 | |
+
+- 目前推測：板子上 AXI 每個 burst 多約 50–60 cycles，每組約 24 萬 cycles，17 組約 4M；加上 CPU 每列的 MEAN、RSQRT、`LN_RD_SUM`、`LN_SET_*` 和 cbo，每筆 inference 從 251.5M 降到 10M 以下，總共約 175M。
+- pass 1 讀 in1 和 pass 3 寫 out 都沒有和元素迴圈重疊，各約 16,000 cycles。之後需要再快時可以讓兩者重疊。
+
+### 14.8 C model 與測試
+
+- **C model**：`npu_emu.cc` 照第 14.1–14.3 節寫，運算依定義重寫，沒有呼叫 TFLM。
+- **`npu_model_test`**：拿 C model 和 TFLM 自己的 kernel 比（`AddFunc`、`MulElementwise`、`SubElementwise`，`SQUARED_DIFFERENCE` 照抄 `squared_difference.cc`），S 和 out 的每個 byte 都比：BERT 的參數和大小（125 × 512 有無 ADD、R = 1、128 × 512）、120 組隨機參數和形狀；第 14.2 節每個限制的兩側、不認得的 idx、不合法的 field 之後再 SET 合法的值、pass 不是 1–3、row ≥ 128。新增 3 個 mutant（不檢查參數、SUB 反過來、S 寫錯列），都會 FAIL。
+- **RTL**（`Platform/hw`，`bash tb/run_v2_sim.sh`）：`gen_ln_vectors.cc` 用 C model 產生 52 個合法和 87 個不合法的 case，`ln_tb.v` 送給 NPU top 跑三個 pass，S、out 每個 byte 都一樣，不合法的三個 pass 都回 status 2、不發 AXI request。另外測：
+  - AXI 隨機 stall、out 跨 4 KiB、out 分好幾段寫、out 前後的 words 不被改
+  - R 或 B 回 SLVERR 時 status 1，重跑正常（pass 3 寫出錯時從 pass 1 重來）
+  - pass 之間插入 gemm 的 `RUN`：C 正確，X、S、MEAN、RS 不受影響
+  - `LN_SET` 打亂順序、只差高位的 idx、funct3 = 5、6
+- **RTL mutant**（手動跑，不在 script 裡）：rounding、S 寫錯列、row ≥ 128 wrap、MUL_C 的 mean 早一個 cycle、SUB 反過來、X 寫錯 lane、不檢查量化參數、idx 只看低位、ADD 關掉時的 bypass 少一個 cycle、讀錯誤回 OK、寫 out 每段從頭讀 X、out 位址算錯、gemm `RUN` 不切回 AXI，都會 FAIL。

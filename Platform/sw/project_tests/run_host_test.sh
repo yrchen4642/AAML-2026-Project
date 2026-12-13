@@ -1,7 +1,8 @@
 #!/bin/bash
 # Host tests of the NPU SW (interface v2), no board needed.
 # Run from Platform/sw:  bash project_tests/run_host_test.sh [-v]
-#   1. npu_model_test: the C model itself (project/npu_emu.cc), RUN and RUN_Q8
+#   1. npu_model_test: the C model itself (project/npu_emu.cc), RUN, RUN_Q8 and
+#      the Opt 5 LayerNorm commands
 #   2. host_test: patched TFLM kernels -> npu_api.cc -> C model, byte-exact
 #      against the original reference loops
 #   3. fast_ops_test: project/fast_ops.cc (ADD, SUB, MUL, SQUARED_DIFFERENCE,
@@ -51,7 +52,7 @@ echo "ASan/UBSan: clean"
 caught=0; total=0
 for mut in MUT_NO_MASK MUT_LDC_IGNORED MUT_SWAP_OFS MUT_NO_OFS_CHECK MUT_LIMIT_M \
            MUT_Q8_SINGLE_ROUND MUT_Q8_NO_BIAS MUT_Q8_NO_CLAMP MUT_Q8_LDC_WORDS MUT_Q8_SHIFT_POS \
-           MUT_CNT_ON_ERR MUT_CNT_IDX_WRAP; do
+           MUT_CNT_ON_ERR MUT_CNT_IDX_WRAP MUT_LN_NO_PARAM_CHECK MUT_LN_SUB_SWAP MUT_LN_SUM_ROW_SHIFT; do
   total=$((total + 1))
   g++ $FLAGS -D$mut $MODEL_SRCS -o ${OUT}_mut
   if ${OUT}_mut > ${OUT}_mut.log 2>&1; then

@@ -14,6 +14,7 @@
 | Opt 3 | requantize 搬進 NPU：bias、requantize、int8 寫回；driver 改用 `RUN_Q8` | 0.783G | – | – | 上板 5/5 PASS（`integration-v2` `ce3525d`），完整 SoC post-route WNS +0.142 ns |
 | Opt 3 + fusion | software：連續的 int8 op 合成一次算（`fusion.cc`），FC、BMM 直接寫出 TRANSPOSE、RESHAPE 之後的排列 | 0.469G | 0.149G | 0.319G | 上板 5/5 PASS（`integration-v2` `71f7494`） |
 | Opt 4 | P = 64：一個 cycle 64 個 MAC | 0.421G | 0.098G | 0.319G | 上板 5/5 PASS（`hw-v2` `7cb9b74`），完整 SoC post-route WNS +0.062 ns |
+| Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass） | 尚待上板 | – | – | RTL simulation 通過，還沒合成；driver 還沒寫 |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -403,6 +404,23 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 
 ---
 
+## Opt 5：residual ADD + LayerNorm 搬進 NPU
+
+**改了什麼：** 新增 funct7 = 2 的 5 個指令（`LN_SET`、`LN_RUN`、`LN_RD_SUM`、`LN_SET_MEAN`、`LN_SET_RS`）和 `ln_engine.v`。一個 LayerNorm 分三個 pass：pass 1 讀 in1、in2 做 residual ADD 存進 NPU 裡的 X buffer（64 KB），算每列的和；pass 2 算每列 `SQUARED_DIFFERENCE(x, mean)` 的和；pass 3 讀 γ、β，做 MUL、MUL、MUL、SUB、ADD 寫出 out。每個 op 都和 TFLM 的 int8 kernel bit-exact。MEAN 最後一步用 float、RSQRT 一列只算一次，留在 CPU，在 pass 之間用 `LN_RD_SUM` 讀和、用 `LN_SET_MEAN`、`LN_SET_RS` 寫回。規格在 `Platform/sw/project/NPU_README.md` 第 14 節。funct7 = 0、1 的指令不變。
+
+**為什麼：** Opt 4 上板 profile（sample 0，416.95M）裡 LayerNorm 相關的 op 合計 251.5M（60%）：LN_TAIL 155.56M、residual ADD 49.14M、SQD_MEAN 31.78M、第一個 MEAN 12.78M、eps + RSQRT 2.28M。17 個 LayerNorm 前面都是一個 ADD，輸出只給 LayerNorm 用（從 model 檔確認過），所以一起做。陳彥儒建議 residual ADD 一起做、softmax 先不放（他的 software 優化會讓 8 層裡 6 層的 softmax 只算一列）。
+
+**驗證（2026-12-13）：**
+
+- `run_host_test.sh`：`npu_model_test` 拿 C model 和 TFLM 的 `AddFunc`、`MulElementwise`、`SubElementwise`、`SquaredDifference` 比：BERT 的參數和大小、120 組隨機參數和形狀、每個限制的兩側，1,137 / 1,137。新增 3 個 C model mutant，都抓到。
+- `run_v2_sim.sh` 的 `ln_tb`：C model 產生的 52 個合法、87 個不合法的 case，S 和 out 每個 byte 都一樣；另外測 AXI stall、SLVERR、pass 之間插 gemm 的 `RUN`、row ≥ 128、不認得的 idx。手動跑 15 個 RTL mutant 全部抓到。
+- `NPU_tb` 改成 funct3 = 0–6 時 funct7[1] 送 0（原本亂數，現在 funct7[1] = 1 是 LN 指令）。
+- RTL simulation 的 cycles（memory model latency 3 cycles，R = 125、C = 512）：pass 1 80,498、pass 2 64,048、pass 3 80,748，合計 225,294。
+
+**預估：** 目前推測 17 組加上 CPU 的每列計算和 cbo，每筆 inference 從 251.5M 降到 10M 以下，總共約 175M。加上陳彥儒的 softmax 優化約 123M。
+
+---
+
 ## 怎麼重現
 
 ```bash
@@ -412,6 +430,7 @@ cd Platform/sw && bash project_tests/run_host_test.sh                # C model�
 cd Platform/sw && NPU_EMU_P=4 bash project_tests/run_host_test.sh    # 同上，P = 4（Opt 1）
 cd Platform/sw && NPU_EMU_P=64 bash project_tests/run_host_test.sh   # 同上，P = 64（Opt 4）
 # Opt 3：run_v2_sim.sh 已經包含 requant_unit_tb 和 RUN_Q8 的測資；host test 的 npu_model_test 和 q8_example_test 包含 RUN_Q8
+# Opt 5：run_v2_sim.sh 已經包含 ln_tb 和 gen_ln_vectors 的測資；host test 的 npu_model_test 包含 LayerNorm
 cd Platform && make sw_build -j12                                    # 先產生 host model 要用的 TFLM tree（套好 tflm_patches）
 cd Platform/sw && make -C project_tests/host_model -j12 HOST_DEFINES=-DNPU_SW_EMU=1 && ../build/sw/host/host_model --golden
 cd Platform/sw && bash project_tests/host_model/compare_random.sh REF_BIN NEW_BIN 200   # 兩個 build 的 logits 每個 bit 都要一樣

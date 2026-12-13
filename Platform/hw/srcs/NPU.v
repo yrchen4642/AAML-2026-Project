@@ -32,6 +32,16 @@
 // 不符合就回 status 2，不發任何 AXI request，C 不會被改到。
 // 通過的話交給 gemm_engine，等最後一個 token 的 BRESP 收到才回 NPU_done；AXI 出錯回 status 1。
 //
+// Opt 5（sw/project/NPU_README.md 第 14 節）：funct7 的 bit 1 = 1 時是 LayerNorm 的指令（不看 bit 0）：
+//   funct3 = 0  LN_SET      rs1 = 參數編號，rs2 = 值                          rd = 0
+//   funct3 = 1  LN_RUN      rs1 = pass（1、2、3），blocking                    rd = status
+//   funct3 = 2  LN_RD_SUM   rs1 = row（< 128，其他值回 0）                     rd = S[row]（int32）
+//   funct3 = 3  LN_SET_MEAN rs1 = row（< 128，其他值忽略），rs2[7:0] = mean     rd = 0
+//   funct3 = 4  LN_SET_RS   rs1 = row（< 128，其他值忽略），rs2[7:0] = rs       rd = 0
+//   funct3 = 5、6 不做事，rd = 0；funct3 = 7 不管 funct7 都是 READ_CNT。
+// LN_RUN 的檢查在 ln_engine（params_ok_o），不符合或 pass 不是 1–3 就回 status 2，不發 AXI request。
+// AXI master 由 gemm_engine 和 ln_engine 共用，最後一次接收的 RUN 是哪一種就接哪一個（兩個都 idle 時才切換）。
+//
 // 每條 CUSTOM-0 都會讓 CPU 停住直到 NPU_done，所以每個 NPU_start 都要剛好回一次 NPU_done。
 // CPU 的 EX stage 不檢查 NPU_done 屬於哪條 instruction，多出來的 NPU_done 會讓別的 instruction 提早完成。
 module NPU (
@@ -98,7 +108,7 @@ module NPU (
     input M_AXI_RVALID,
     output M_AXI_RREADY
 );
-    // AXI 的固定欄位；ADDR/LEN/VALID/READY、WDATA/WLAST 由 gemm_engine 驅動。
+    // AXI 的固定欄位；ADDR/LEN/VALID/READY、WDATA/WLAST 由 gemm_engine 或 ln_engine 驅動。
     assign M_AXI_AWSIZE  = 3'b010;     // 4 bytes per beat
     assign M_AXI_AWBURST = 2'b01;      // INCR
     assign M_AXI_AWLOCK  = 1'b0;
@@ -115,12 +125,13 @@ module NPU (
     assign M_AXI_ARQOS   = 4'b0000;
     assign M_AXI_ARUSER  = 16'h0000;
 
-    // 沒用到的 inputs：funct3 只看低 3 bits（CPU 也只送 inst[14:12]），funct7 只看 bit 0，RID 不使用。
+    // 沒用到的 inputs：funct3 只看低 3 bits（CPU 也只送 inst[14:12]），funct7 只看 bit 0、1，RID 不使用。
     /* verilator lint_off UNUSEDSIGNAL */
-    wire unused_inputs = &{1'b0, funct3_i[3], funct7_i[31:1], M_AXI_RID};
+    wire unused_inputs = &{1'b0, funct3_i[3], funct7_i[31:2], M_AXI_RID};
     /* verilator lint_on UNUSEDSIGNAL */
 
     wire f7_q8 = funct7_i[0];
+    wire f7_ln = funct7_i[1];
 
     localparam FUNCT3_SET_A   = 3'd0;
     localparam FUNCT3_SET_B   = 3'd1;
@@ -131,14 +142,21 @@ module NPU (
     localparam FUNCT3_SET_OFS = 3'd6;
     localparam FUNCT3_READ_CNT = 3'd7;
 
+    localparam FUNCT3_LN_SET      = 3'd0;     // funct7[1] = 1
+    localparam FUNCT3_LN_RUN      = 3'd1;
+    localparam FUNCT3_LN_RD_SUM   = 3'd2;
+    localparam FUNCT3_LN_SET_MEAN = 3'd3;
+    localparam FUNCT3_LN_SET_RS   = 3'd4;
+
     localparam STATUS_OK        = 32'd0;
     localparam STATUS_AXI_ERR   = 32'd1;
     localparam STATUS_PARAM_ERR = 32'd2;
 
-    localparam STATE_IDLE = 1'b0;
-    localparam STATE_RUN  = 1'b1;   // 等 gemm_engine 的 response
+    localparam STATE_IDLE   = 2'd0;
+    localparam STATE_RUN    = 2'd1;   // 等 gemm_engine 的 response
+    localparam STATE_LN_RUN = 2'd2;   // 等 ln_engine 的 response
 
-    reg state_r;
+    reg [1:0] state_r;
 
     // SET_* 存下來的值，RUN 之後仍然保留。全部存完整 32 bits，RUN 時才檢查範圍。
     reg [31:0] a_addr_r;
@@ -158,6 +176,9 @@ module NPU (
 
     reg        cmd_valid_r;
     reg        cmd_q8_r;        // 這次 RUN 是 RUN_Q8
+    reg        ln_valid_r;
+    reg [ 1:0] ln_pass_r;
+    reg        ln_sel_r;        // 1：AXI 接 ln_engine
 
     // ---------------- 參數檢查（和 C model 一樣） ----------------
     wire        m_ok       = (m_r != 32'd0) && (m_r <= 32'd256);
@@ -197,6 +218,24 @@ module NPU (
     wire [1:0] rsp_err;
     wire [3:0] phase;           // {WRITE_C, COMPUTE, LOAD_B, LOAD_A}
 
+    wire [31:0] g_araddr;
+    wire [ 7:0] g_arlen;
+    wire        g_arvalid;
+    wire        g_rready;
+    wire [31:0] g_awaddr;
+    wire [ 7:0] g_awlen;
+    wire        g_awvalid;
+    wire [31:0] g_wdata;
+    wire [ 3:0] g_wstrb;
+    wire        g_wlast;
+    wire        g_wvalid;
+    wire        g_bready;
+    wire        g_arready = M_AXI_ARREADY && !ln_sel_r;
+    wire        g_rvalid  = M_AXI_RVALID  && !ln_sel_r;
+    wire        g_awready = M_AXI_AWREADY && !ln_sel_r;
+    wire        g_wready  = M_AXI_WREADY  && !ln_sel_r;
+    wire        g_bvalid  = M_AXI_BVALID  && !ln_sel_r;
+
     /* verilator lint_off PINCONNECTEMPTY */
     gemm_engine #(
         .P (NPU_P)
@@ -226,29 +265,113 @@ module NPU (
         .phase_o       (phase),
         .rsp_valid_o   (rsp_valid),
         .rsp_err_o     (rsp_err),
-        .M_AXI_ARADDR  (M_AXI_ARADDR),
-        .M_AXI_ARLEN   (M_AXI_ARLEN),
-        .M_AXI_ARVALID (M_AXI_ARVALID),
-        .M_AXI_ARREADY (M_AXI_ARREADY),
+        .M_AXI_ARADDR  (g_araddr),
+        .M_AXI_ARLEN   (g_arlen),
+        .M_AXI_ARVALID (g_arvalid),
+        .M_AXI_ARREADY (g_arready),
         .M_AXI_RDATA   (M_AXI_RDATA),
         .M_AXI_RRESP   (M_AXI_RRESP),
         .M_AXI_RLAST   (M_AXI_RLAST),
-        .M_AXI_RVALID  (M_AXI_RVALID),
-        .M_AXI_RREADY  (M_AXI_RREADY),
-        .M_AXI_AWADDR  (M_AXI_AWADDR),
-        .M_AXI_AWLEN   (M_AXI_AWLEN),
-        .M_AXI_AWVALID (M_AXI_AWVALID),
-        .M_AXI_AWREADY (M_AXI_AWREADY),
-        .M_AXI_WDATA   (M_AXI_WDATA),
-        .M_AXI_WSTRB   (M_AXI_WSTRB),
-        .M_AXI_WLAST   (M_AXI_WLAST),
-        .M_AXI_WVALID  (M_AXI_WVALID),
-        .M_AXI_WREADY  (M_AXI_WREADY),
+        .M_AXI_RVALID  (g_rvalid),
+        .M_AXI_RREADY  (g_rready),
+        .M_AXI_AWADDR  (g_awaddr),
+        .M_AXI_AWLEN   (g_awlen),
+        .M_AXI_AWVALID (g_awvalid),
+        .M_AXI_AWREADY (g_awready),
+        .M_AXI_WDATA   (g_wdata),
+        .M_AXI_WSTRB   (g_wstrb),
+        .M_AXI_WLAST   (g_wlast),
+        .M_AXI_WVALID  (g_wvalid),
+        .M_AXI_WREADY  (g_wready),
         .M_AXI_BRESP   (M_AXI_BRESP),
-        .M_AXI_BVALID  (M_AXI_BVALID),
-        .M_AXI_BREADY  (M_AXI_BREADY)
+        .M_AXI_BVALID  (g_bvalid),
+        .M_AXI_BREADY  (g_bready)
     );
     /* verilator lint_on PINCONNECTEMPTY */
+
+    // ---------------- ln_engine（Opt 5） ----------------
+    wire [31:0] l_araddr;
+    wire [ 7:0] l_arlen;
+    wire        l_arvalid;
+    wire        l_rready;
+    wire [31:0] l_awaddr;
+    wire [ 7:0] l_awlen;
+    wire        l_awvalid;
+    wire [31:0] l_wdata;
+    wire        l_wlast;
+    wire        l_wvalid;
+    wire        l_bready;
+    wire        l_arready = M_AXI_ARREADY && ln_sel_r;
+    wire        l_rvalid  = M_AXI_RVALID  && ln_sel_r;
+    wire        l_awready = M_AXI_AWREADY && ln_sel_r;
+    wire        l_wready  = M_AXI_WREADY  && ln_sel_r;
+    wire        l_bvalid  = M_AXI_BVALID  && ln_sel_r;
+
+    wire        ln_idle_cmd  = (state_r == STATE_IDLE) && NPU_start && f7_ln;
+    wire        ln_row_ok    = (rs1_i[31:7] == 25'd0);
+    wire        ln_set       = ln_idle_cmd && (funct3_i[2:0] == FUNCT3_LN_SET);
+    wire        ln_mean_we   = ln_idle_cmd && (funct3_i[2:0] == FUNCT3_LN_SET_MEAN) && ln_row_ok;
+    wire        ln_rs_we     = ln_idle_cmd && (funct3_i[2:0] == FUNCT3_LN_SET_RS) && ln_row_ok;
+    wire [31:0] ln_sum;
+    wire        ln_params_ok;
+    wire        ln_rsp_valid;
+    wire [ 1:0] ln_rsp_err;
+    wire        ln_pass_ok   = (rs1_i == 32'd1) || (rs1_i == 32'd2) || (rs1_i == 32'd3);
+
+    /* verilator lint_off PINCONNECTEMPTY */
+    ln_engine u_ln_engine (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .set_valid_i   (ln_set),
+        .set_idx_i     (rs1_i),
+        .set_val_i     (rs2_i),
+        .mean_we_i     (ln_mean_we),
+        .rs_we_i       (ln_rs_we),
+        .row_i         (rs1_i[6:0]),
+        .row_val_i     (rs2_i[7:0]),
+        .sum_o         (ln_sum),
+        .params_ok_o   (ln_params_ok),
+        .cmd_valid_i   (ln_valid_r),
+        .cmd_pass_i    (ln_pass_r),
+        .cmd_ready_o   (),
+        .rsp_valid_o   (ln_rsp_valid),
+        .rsp_err_o     (ln_rsp_err),
+        .M_AXI_ARADDR  (l_araddr),
+        .M_AXI_ARLEN   (l_arlen),
+        .M_AXI_ARVALID (l_arvalid),
+        .M_AXI_ARREADY (l_arready),
+        .M_AXI_RDATA   (M_AXI_RDATA),
+        .M_AXI_RRESP   (M_AXI_RRESP),
+        .M_AXI_RLAST   (M_AXI_RLAST),
+        .M_AXI_RVALID  (l_rvalid),
+        .M_AXI_RREADY  (l_rready),
+        .M_AXI_AWADDR  (l_awaddr),
+        .M_AXI_AWLEN   (l_awlen),
+        .M_AXI_AWVALID (l_awvalid),
+        .M_AXI_AWREADY (l_awready),
+        .M_AXI_WDATA   (l_wdata),
+        .M_AXI_WLAST   (l_wlast),
+        .M_AXI_WVALID  (l_wvalid),
+        .M_AXI_WREADY  (l_wready),
+        .M_AXI_BRESP   (M_AXI_BRESP),
+        .M_AXI_BVALID  (l_bvalid),
+        .M_AXI_BREADY  (l_bready)
+    );
+    /* verilator lint_on PINCONNECTEMPTY */
+
+    // AXI master：ln_sel_r 只在兩個 engine 都 idle 時（接收 RUN 的那個 cycle）改變
+    assign M_AXI_ARADDR  = ln_sel_r ? l_araddr  : g_araddr;
+    assign M_AXI_ARLEN   = ln_sel_r ? l_arlen   : g_arlen;
+    assign M_AXI_ARVALID = ln_sel_r ? l_arvalid : g_arvalid;
+    assign M_AXI_RREADY  = ln_sel_r ? l_rready  : g_rready;
+    assign M_AXI_AWADDR  = ln_sel_r ? l_awaddr  : g_awaddr;
+    assign M_AXI_AWLEN   = ln_sel_r ? l_awlen   : g_awlen;
+    assign M_AXI_AWVALID = ln_sel_r ? l_awvalid : g_awvalid;
+    assign M_AXI_WDATA   = ln_sel_r ? l_wdata   : g_wdata;
+    assign M_AXI_WSTRB   = ln_sel_r ? 4'b1111   : g_wstrb;
+    assign M_AXI_WLAST   = ln_sel_r ? l_wlast   : g_wlast;
+    assign M_AXI_WVALID  = ln_sel_r ? l_wvalid  : g_wvalid;
+    assign M_AXI_BREADY  = ln_sel_r ? l_bready  : g_bready;
 
     // ---------------- phase cycle counters ----------------
     reg [31:0] cnt_load_a_r;
@@ -305,11 +428,17 @@ module NPU (
             qo_act_r    <= 32'd0;
             cmd_valid_r <= 1'b0;
             cmd_q8_r    <= 1'b0;
+            ln_valid_r  <= 1'b0;
+            ln_pass_r   <= 2'd0;
+            ln_sel_r    <= 1'b0;
         end else begin
             NPU_done <= 1'b0;
 
             if (cmd_valid_r && cmd_ready)
                 cmd_valid_r <= 1'b0;
+
+            // ln_engine 在 IDLE 時一定接收，所以只拉一個 cycle
+            ln_valid_r <= 1'b0;
 
             case (state_r)
                 STATE_IDLE: begin
@@ -318,6 +447,26 @@ module NPU (
                         NPU_out  <= STATUS_OK;
                         NPU_done <= 1'b1;
 
+                        if (funct3_i[2:0] == FUNCT3_READ_CNT) begin
+                            NPU_out <= cnt_rd;
+                        end else if (f7_ln) begin
+                            // LN_SET、LN_SET_MEAN、LN_SET_RS 由 ln_engine 在同一個 edge 寫入
+                            case (funct3_i[2:0])
+                                FUNCT3_LN_RUN: begin
+                                    if (ln_pass_ok && ln_params_ok) begin
+                                        NPU_done   <= 1'b0;
+                                        ln_valid_r <= 1'b1;
+                                        ln_pass_r  <= rs1_i[1:0];
+                                        ln_sel_r   <= 1'b1;
+                                        state_r    <= STATE_LN_RUN;
+                                    end else begin
+                                        NPU_out <= STATUS_PARAM_ERR;
+                                    end
+                                end
+                                FUNCT3_LN_RD_SUM: NPU_out <= ln_row_ok ? ln_sum : 32'd0;
+                                default: ;
+                            endcase
+                        end else begin
                         case (funct3_i[2:0])
                             FUNCT3_SET_A: begin
                                 if (f7_q8)
@@ -359,19 +508,30 @@ module NPU (
                                     NPU_done    <= 1'b0;
                                     cmd_valid_r <= 1'b1;
                                     cmd_q8_r    <= f7_q8;
+                                    ln_sel_r    <= 1'b0;
                                     state_r     <= STATE_RUN;
                                 end else begin
                                     NPU_out <= STATUS_PARAM_ERR;
                                 end
                             end
-                            FUNCT3_READ_CNT: NPU_out <= cnt_rd;
+                            default: ;
                         endcase
+                        end
                     end
                 end
 
                 STATE_RUN: begin
                     if (rsp_valid) begin
                         NPU_out  <= (rsp_err == 2'b00) ? STATUS_OK : STATUS_AXI_ERR;
+                        NPU_done <= 1'b1;
+                        state_r  <= STATE_IDLE;
+                    end
+                end
+
+                // ln_engine 回 response 的同一個 edge 回到 IDLE
+                STATE_LN_RUN: begin
+                    if (ln_rsp_valid) begin
+                        NPU_out  <= (ln_rsp_err == 2'b00) ? STATUS_OK : STATUS_AXI_ERR;
                         NPU_done <= 1'b1;
                         state_r  <= STATE_IDLE;
                     end

@@ -19,6 +19,17 @@
 // here from its definition (no TFLM code); npu_model_test.cc checks it against
 // TFLM itself.
 //
+// Opt 5 LayerNorm (funct7 = 2, NPU_README.md section 14): an internal X
+// buffer (R*C int8), row sums S, and the MEAN / RS rows written by the CPU.
+//   pass 1: X[e] = flags & 1 ? ADD(in1[e], in2[e]) : in1[e]; S[r] = sum of row r of X
+//   pass 2: S[r] = sum over c of SQD(X[r*C + c], MEAN[r]); X unchanged
+//   pass 3: m12 = MUL_A(RS[r], gamma[c]); m13 = MUL_B(X[e], m12);
+//           m14 = MUL_C(MEAN[r], m12); s15 = SUB(beta[c], m14);
+//           X[e] = out[e] = ADD_E(m13, s15)
+// Each op is TFLM's int8 kernel (ADD / SUB left_shift 20, SQUARED_DIFFERENCE
+// left_shift 7, activation [-128, 127]), written from the definitions.
+// LN_RUN does not change the READ_CNT counters.
+//
 // READ_CNT: the C model has no clock, so every OK RUN adds the ideal cycle
 // counts of the RTL: one 32-bit AXI beat per cycle for A, B and C, and one
 // step of the P-lane dot product per cycle. The RTL adds AXI latency and a
@@ -245,6 +256,169 @@ uint32_t npu_emu_run_q8(void) {
 #endif
       C[(size_t)n * ldc + m] = (int8_t)y;   // MUT_Q8_NO_CLAMP: wraps like a plain cast
     }
+  }
+  return NPU_STATUS_OK;
+}
+// ---------------------------------------------------------------------------
+// Opt 5: LayerNorm
+// ---------------------------------------------------------------------------
+static uintptr_t emu_ln_addr[5];                 // NPU_LN_IN1 .. NPU_LN_BETA
+static uint32_t  emu_ln_rows, emu_ln_cols, emu_ln_flags;
+static int32_t   emu_ln_q[NPU_LN_NUM_OPS][NPU_LN_NUM_FIELDS];
+static bool      emu_ln_bad[NPU_LN_NUM_OPS][NPU_LN_NUM_FIELDS];
+static int8_t    emu_ln_x[NPU_LN_MAX_ROWS * NPU_LN_MAX_COLS];
+static int32_t   emu_ln_s[NPU_LN_MAX_ROWS];
+static int8_t    emu_ln_mean[NPU_LN_MAX_ROWS], emu_ln_rs[NPU_LN_MAX_ROWS];
+
+static bool ln_field_ok(uint32_t field, int32_t v) {
+  switch (field) {
+    case NPU_LN_F_IN1_OFS:
+    case NPU_LN_F_IN2_OFS: return v >= NPU_LN_OFS_MIN && v <= NPU_LN_OFS_MAX;
+    case NPU_LN_F_OUT_OFS: return v >= -128 && v <= 127;
+    case NPU_LN_F_IN1_MULT:
+    case NPU_LN_F_IN2_MULT:
+    case NPU_LN_F_OUT_MULT: return v >= 0;
+    default: return v >= -31 && v <= 0;          // shifts
+  }
+}
+
+static void ln_store(uint32_t idx, uintptr_t addr, uint32_t val) {
+  if (idx <= 4) {
+    emu_ln_addr[idx] = addr;
+  } else if (idx == NPU_LN_ROWS) {
+    emu_ln_rows = val;
+  } else if (idx == NPU_LN_COLS) {
+    emu_ln_cols = val;
+  } else if (idx == NPU_LN_FLAGS) {
+    emu_ln_flags = val;
+  } else if (idx < 128 && (idx >> 4) >= 1 && (idx & 15u) < NPU_LN_NUM_FIELDS) {
+    const uint32_t op = (idx >> 4) - 1, field = idx & 15u;
+    emu_ln_q[op][field] = (int32_t)val;
+#ifdef MUT_LN_NO_PARAM_CHECK
+    emu_ln_bad[op][field] = !ln_field_ok(field, (int32_t)val) && false;   // bug: never rejected
+#else
+    emu_ln_bad[op][field] = !ln_field_ok(field, (int32_t)val);
+#endif
+  }
+  // other indices: ignored
+}
+
+void npu_emu_ln_set(uint32_t idx, uint32_t val) { ln_store(idx, (uintptr_t)val, val); }
+void npu_emu_ln_set_ptr(uint32_t idx, const void* p) {
+  ln_store(idx, (uintptr_t)p, (uint32_t)(uintptr_t)p);
+}
+
+uint32_t npu_emu_ln_rd_sum(uint32_t row) {
+  return row < NPU_LN_MAX_ROWS ? (uint32_t)emu_ln_s[row] : 0u;
+}
+void npu_emu_ln_set_mean(uint32_t row, uint32_t val) {
+  if (row < NPU_LN_MAX_ROWS) emu_ln_mean[row] = (int8_t)val;
+}
+void npu_emu_ln_set_rs(uint32_t row, uint32_t val) {
+  if (row < NPU_LN_MAX_ROWS) emu_ln_rs[row] = (int8_t)val;
+}
+
+static bool ln_params_ok(void) {
+  if (emu_ln_rows < 1 || emu_ln_rows > NPU_LN_MAX_ROWS) return false;
+  if (emu_ln_cols < 4 || emu_ln_cols > NPU_LN_MAX_COLS || (emu_ln_cols & 3u)) return false;
+  uintptr_t a = emu_ln_addr[NPU_LN_IN1] | emu_ln_addr[NPU_LN_OUT] | emu_ln_addr[NPU_LN_GAMMA] |
+                emu_ln_addr[NPU_LN_BETA];
+  if (emu_ln_flags & 1u) a |= emu_ln_addr[NPU_LN_IN2];
+  if (a & 3u) return false;
+  for (int op = 0; op < NPU_LN_NUM_OPS; ++op)
+    for (int f = 0; f < NPU_LN_NUM_FIELDS; ++f)
+      if (emu_ln_bad[op][f]) return false;
+  return true;
+}
+
+static int32_t ln_clamp8(int32_t v) { return v < -128 ? -128 : (v > 127 ? 127 : v); }
+
+// TFLM int8 MUL: clamp(MBQM((a + in1_off) * (b + in2_off)) + out_off)
+static int32_t ln_mul(int op, int32_t a, int32_t b) {
+  const int32_t* q = emu_ln_q[op];
+  const int32_t prod = (a + q[NPU_LN_F_IN1_OFS]) * (b + q[NPU_LN_F_IN2_OFS]);
+  return ln_clamp8((int32_t)((uint32_t)emu_mbqm(prod, q[NPU_LN_F_OUT_MULT], q[NPU_LN_F_OUT_SHIFT]) +
+                             (uint32_t)q[NPU_LN_F_OUT_OFS]));
+}
+
+// The scaled inputs of ADD / SUB / SQUARED_DIFFERENCE.
+static int32_t ln_scaled(int op, int which, int32_t v, int left_shift) {
+  const int32_t* q = emu_ln_q[op];
+  const int32_t ofs = which == 1 ? q[NPU_LN_F_IN1_OFS] : q[NPU_LN_F_IN2_OFS];
+  const int32_t mult = which == 1 ? q[NPU_LN_F_IN1_MULT] : q[NPU_LN_F_IN2_MULT];
+  const int32_t sh = which == 1 ? q[NPU_LN_F_IN1_SHIFT] : q[NPU_LN_F_IN2_SHIFT];
+  return emu_mbqm((v + ofs) * (1 << left_shift), mult, sh);
+}
+
+static int32_t ln_out(int op, int32_t raw) {
+  const int32_t* q = emu_ln_q[op];
+  return ln_clamp8((int32_t)((uint32_t)emu_mbqm(raw, q[NPU_LN_F_OUT_MULT], q[NPU_LN_F_OUT_SHIFT]) +
+                             (uint32_t)q[NPU_LN_F_OUT_OFS]));
+}
+
+static int32_t ln_add(int op, int32_t a, int32_t b) {
+  return ln_out(op, ln_scaled(op, 1, a, 20) + ln_scaled(op, 2, b, 20));
+}
+
+static int32_t ln_sub(int op, int32_t a, int32_t b) {
+#ifdef MUT_LN_SUB_SWAP
+  return ln_out(op, ln_scaled(op, 2, b, 20) - ln_scaled(op, 1, a, 20));   // bug: b - a
+#else
+  return ln_out(op, ln_scaled(op, 1, a, 20) - ln_scaled(op, 2, b, 20));
+#endif
+}
+
+static int32_t ln_sqd(int op, int32_t a, int32_t b) {
+  const int32_t d = ln_scaled(op, 1, a, 7) - ln_scaled(op, 2, b, 7);
+  return ln_out(op, (int32_t)((uint32_t)d * (uint32_t)d));                 // int32 wrap
+}
+
+uint32_t npu_emu_ln_run(uint32_t pass) {
+  if (pass < 1 || pass > 3 || !ln_params_ok()) {
+    printf("[NPU EMU] LN_RUN rejected pass=%lu R=%lu C=%lu flags=0x%lx\n", (unsigned long)pass,
+           (unsigned long)emu_ln_rows, (unsigned long)emu_ln_cols, (unsigned long)emu_ln_flags);
+    return NPU_STATUS_PARAM_ERR;  // no memory access, X / S unchanged
+  }
+  const int R = (int)emu_ln_rows, C = (int)emu_ln_cols;
+  if (pass == 1) {
+    const int8_t* in1 = (const int8_t*)emu_ln_addr[NPU_LN_IN1];
+    const int8_t* in2 = (const int8_t*)emu_ln_addr[NPU_LN_IN2];
+    for (int r = 0; r < R; ++r) {
+      int32_t sum = 0;
+      for (int c = 0; c < C; ++c) {
+        const int e = r * C + c;
+        const int32_t y = (emu_ln_flags & 1u) ? ln_add(NPU_LN_OP_ADD, in1[e], in2[e]) : in1[e];
+        emu_ln_x[e] = (int8_t)y;
+        sum += y;
+      }
+      emu_ln_s[r] = sum;
+    }
+  } else if (pass == 2) {
+    for (int r = 0; r < R; ++r) {
+      int32_t sum = 0;
+      for (int c = 0; c < C; ++c)
+        sum += ln_sqd(NPU_LN_OP_SQD, emu_ln_x[r * C + c], emu_ln_mean[r]);
+#ifdef MUT_LN_SUM_ROW_SHIFT
+      emu_ln_s[r + 1 < R ? r + 1 : r] = sum;                                // bug: wrong row
+#else
+      emu_ln_s[r] = sum;
+#endif
+    }
+  } else {
+    const int8_t* gamma = (const int8_t*)emu_ln_addr[NPU_LN_GAMMA];
+    const int8_t* beta = (const int8_t*)emu_ln_addr[NPU_LN_BETA];
+    int8_t* out = (int8_t*)emu_ln_addr[NPU_LN_OUT];
+    for (int r = 0; r < R; ++r) {
+      for (int c = 0; c < C; ++c) {
+        const int e = r * C + c;
+        const int32_t m12 = ln_mul(NPU_LN_OP_MUL_A, emu_ln_rs[r], gamma[c]);
+        const int32_t m13 = ln_mul(NPU_LN_OP_MUL_B, emu_ln_x[e], m12);
+        const int32_t m14 = ln_mul(NPU_LN_OP_MUL_C, emu_ln_mean[r], m12);
+        const int32_t s15 = ln_sub(NPU_LN_OP_SUB, beta[c], m14);
+        emu_ln_x[e] = (int8_t)ln_add(NPU_LN_OP_ADD_E, m13, s15);
+      }
+    }
+    for (int e = 0; e < R * C; ++e) out[e] = emu_ln_x[e];
   }
   return NPU_STATUS_OK;
 }
