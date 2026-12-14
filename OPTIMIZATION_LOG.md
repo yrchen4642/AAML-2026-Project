@@ -14,7 +14,7 @@
 | Opt 3 | requantize 搬進 NPU：bias、requantize、int8 寫回；driver 改用 `RUN_Q8` | 0.783G | – | – | 上板 5/5 PASS（`integration-v2` `ce3525d`），完整 SoC post-route WNS +0.142 ns |
 | Opt 3 + fusion | software：連續的 int8 op 合成一次算（`fusion.cc`），FC、BMM 直接寫出 TRANSPOSE、RESHAPE 之後的排列 | 0.469G | 0.149G | 0.319G | 上板 5/5 PASS（`integration-v2` `71f7494`） |
 | Opt 4 | P = 64：一個 cycle 64 個 MAC | 0.421G | 0.098G | 0.319G | 上板 5/5 PASS（`hw-v2` `7cb9b74`），完整 SoC post-route WNS +0.062 ns |
-| Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass） | 尚待上板 | – | – | RTL simulation 通過，還沒合成；driver 還沒寫 |
+| Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass） | 尚待上板 | – | – | simulation 通過，完整 SoC post-route WNS +0.151 ns；LN 還沒用的 firmware 上板 5/5 PASS（420.54M）；driver 還沒寫 |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -416,6 +416,35 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - `run_v2_sim.sh` 的 `ln_tb`：C model 產生的 52 個合法、87 個不合法的 case，S 和 out 每個 byte 都一樣；另外測 AXI stall、SLVERR、pass 之間插 gemm 的 `RUN`、row ≥ 128、不認得的 idx。手動跑 15 個 RTL mutant 全部抓到。
 - `NPU_tb` 改成 funct3 = 0–6 時 funct7[1] 送 0（原本亂數，現在 funct7[1] = 1 是 LN 指令）。
 - RTL simulation 的 cycles（memory model latency 3 cycles，R = 125、C = 512）：pass 1 80,498、pass 2 64,048、pass 3 80,748，合計 225,294。
+
+**完整 SoC 的 post-route（2026-12-14，`make prog`，`a5bdd04`）：timing 過了。**
+
+- WNS = +0.151 ns、WHS = +0.011 ns，沒有 endpoint 不過。報表裡有 `u_ln_engine`，確認是 Opt 5 的 RTL。
+- 最慢的是 reset：`cpu_psr` → CPU register file 的 async clear（recovery），0 層 logic，7.18 ns 裡 93% 是 routing。不是 reset 的最慢是 CPU 的 `m_EX_MEM` → instruction queue 的 CE，+0.190 ns，20 層 logic，和 Opt 4 最慢的 path 同一類（Opt 4 是 +0.062 ns）。
+- 報表列出的最慢 20 條 setup path 都在 CPU（+0.190 ~ +0.228 ns），所以 NPU 的 setup slack 至少 +0.228 ns。
+
+| 資源 | Opt 4 | Opt 5 | 多了 |
+|---|---|---|---|
+| NPU LUT | 2,991（LUTRAM 368） | 7,116（LUTRAM 656） | +4,125 |
+| NPU FF | 1,544 | 4,770 | +3,226 |
+| NPU BRAM | 32 RAMB36 + 16 RAMB18 | 48 RAMB36 + 16 RAMB18 | +16 RAMB36 |
+| NPU DSP | 80 | 120 | +40 |
+| 整個 SoC | 31,702 LUT（50%）、59 BRAM tile、84 DSP | 35,856 LUT（56.6%）、75 BRAM tile（55.6%）、124 DSP（51.7%） | +4,154 LUT、+16 BRAM tile、+40 DSP |
+
+- `ln_engine` 自己是 4,134 LUT（LUTRAM 288）、3,221 FF、16 RAMB36、40 DSP。16 個 RAMB36 是 64 KB 的 X buffer；LUTRAM 是 γ、β 和每列的 MEAN、RS、S。
+- 40 個 DSP 裡 38 個在 15 個 MBQM：ADD、SQD、SUB、ADD_E 各 3 個 MBQM，兩個輸入各 2 個 DSP、輸出 4 個；三個 MUL 各 1 個 MBQM、2 個 DSP。剩下 SQD 的平方 1 個、`ln_engine` 本身 1 個。
+- FF：`ln_engine` 本身 1,343（control、參數 register、AXI read/write engine 和 delay line），`ln_tail` 1,053，ADD 363，SQD 269。
+- FF 只用了 28%，DSP 和 BRAM 都在 56% 以下，之後要再放東西還有空間。
+
+**上板回歸（2026-12-14，劉冠璘的板子）：** Opt 5 的 bitstream 加上 `integration-v2` `38e50ff` 的 firmware，firmware 還沒呼叫 LN 指令，只確認多了 `ln_engine` 之後原本的 FC、BMM 沒有被影響。選單 `t` 五筆都 PASS。
+
+| | Opt 4 | Opt 5 bitstream | 差 |
+|---|---|---|---|
+| 五筆平均 | 420.75M | 420.54M | −0.21M（−0.05%） |
+| 五筆合計 | 32.37 s | 32.35 s | −0.02 s |
+
+- 每一筆都少 0.20–0.21M（−0.048% ~ −0.050%）。Firmware 的 source 和 Opt 4 那次一樣，原因尚待確認。
+- Log 在 integration 資料夾的 `Platform/build/board_logs/`（不在 git 裡）。
 
 **預估：** 目前推測 17 組加上 CPU 的每列計算和 cbo，每筆 inference 從 251.5M 降到 10M 以下，總共約 175M。加上陳彥儒的 softmax 優化約 123M。
 

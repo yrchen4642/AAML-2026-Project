@@ -731,7 +731,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 
 ## 14. Opt 5：residual ADD 和 LayerNorm 在 NPU 做（funct7 = 2）
 
-> 2026-12-13，hardware 端提出。Opt 4 上板的 per-op profile（sample 0，416.95M）裡，LayerNorm 相關的 op 合計 251.5M，佔 60%：LN_TAIL 155.56M、residual ADD 49.14M、SQD_MEAN 31.78M、第一個 MEAN 12.78M、eps 的 ADD 加 RSQRT 2.28M。每個 LayerNorm 前面都是一個 residual ADD，它的輸出只給這個 LayerNorm 用，所以兩個一起做。MEAN 最後一步用 float（`QuantizedMeanOrSum`），RSQRT 一列只算一次，這兩步留在 CPU。funct7 = 0、1 的指令完全不變。RTL 在 `hw-v2`，simulation 通過，還沒合成；driver 還沒寫。
+> 2026-12-13，hardware 端提出。Opt 4 上板的 per-op profile（sample 0，416.95M）裡，LayerNorm 相關的 op 合計 251.5M，佔 60%：LN_TAIL 155.56M、residual ADD 49.14M、SQD_MEAN 31.78M、第一個 MEAN 12.78M、eps 的 ADD 加 RSQRT 2.28M。每個 LayerNorm 前面都是一個 residual ADD，它的輸出只給這個 LayerNorm 用，所以兩個一起做。MEAN 最後一步用 float（`QuantizedMeanOrSum`），RSQRT 一列只算一次，這兩步留在 CPU。funct7 = 0、1 的指令完全不變。RTL 在 `hw-v2`，simulation 通過，完整 SoC post-route WNS = +0.151 ns（`OPTIMIZATION_LOG.md` 的 Opt 5）；driver 還沒寫。
 
 ### 14.1 指令
 
@@ -853,7 +853,7 @@ inval out
 - X buffer 是 4 個 byte lane 的 BRAM（各 16384 × 8）。同一個元素一定先讀後寫，所以可以原地更新。
 - 運算：`ln_addsub.v`（ADD、SUB，3 個 MBQM）、`ln_sqd.v`（3 個 MBQM）、`ln_mul.v`（1 個 MBQM）、`ln_tail.v`（pass 3 的 5 個 op 串起來），MBQM 在 `ln_mbqm.v`。latency：pass 1 13、pass 2 14、pass 3 42 cycles。
 - AXI master 和 gemm_engine 共用，NPU 接收 `RUN` 或 `LN_RUN` 時切換（兩個 engine 這時都 idle）。`LN_RUN` 不改 `READ_CNT` 的 counter。
-- BRAM、DSP、timing 等合成後確認。
+- 完整 SoC post-route：`ln_engine` 用 4,134 LUT、3,221 FF、16 RAMB36（X buffer）、40 DSP，WNS = +0.151 ns，最慢的 path 都在 CPU。
 
 ### 14.7 Cycle 數
 
