@@ -41,6 +41,7 @@ enum AamlOpKind {
   kAamlSqDiff,
   kAamlSoftmax,
   kAamlMean,
+  kAamlRsqrt,
 };
 
 // Called at the end of each patched kernel's Prepare, with the parameters its
@@ -50,6 +51,9 @@ void aaml_fusion_register_arith(const TfLiteNode* node, AamlOpKind kind,
 void aaml_fusion_register_softmax(const TfLiteNode* node, const tflite::SoftmaxParams& params);
 void aaml_fusion_register_mean(const TfLiteNode* node, int32_t input_zp, float input_scale,
                                int32_t output_zp, float output_scale, int num_axis);
+// RSQRT int8 (elementwise.cc): OpDataAbsRsqrt's offsets, multiplier, shift.
+void aaml_fusion_register_rsqrt(const TfLiteNode* node, int32_t input_offset,
+                                int32_t output_offset, int32_t multiplier, int shift);
 
 // Called first thing in each patched kernel's int8 Eval. true: the op is done
 // (it computed its whole chain, or an earlier op of its chain already did);
@@ -85,6 +89,8 @@ void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, 
 extern bool aaml_fusion_enabled;
 struct AamlFusionStats {
   uint32_t ln_tail, sqd_mean, attn, fc_heads, bmm_out;   // chains found in the model
+  uint32_t ln_npu;                    // residual ADD + LayerNorm on the NPU (Opt 5)
+  uint32_t ln_staged;                 // LN_NPU inputs copied first (overlap out), since reset
   uint32_t fused_calls, skipped_ops;  // since the last reset
 };
 extern AamlFusionStats aaml_fusion_stats;

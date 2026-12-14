@@ -73,6 +73,7 @@ static void print_op_stats(const char* name, const NpuOpStats& s) {
 void npu_print_stats(void) {
   print_op_stats("fc", npu_stats.fc);
   print_op_stats("bmm", npu_stats.bmm);
+  print_op_stats("ln", npu_stats.ln);
 }
 
 // -----------------------------------------------------------------------------
@@ -541,3 +542,107 @@ bool npu_bmm_int8_kn(const int8_t* x, const int8_t* y, int8_t* out, int R, int C
                      const NpuQuant& q, int ldo) {
   return npu_bmm_int8_kn_batch(x, y, out, 1, R, C, K, q, 0, ldo, false, nullptr);
 }
+
+// -----------------------------------------------------------------------------
+// Opt 5: residual ADD + LayerNorm (NPU_README.md section 14.5)
+// -----------------------------------------------------------------------------
+static bool ln_field_ok(int field, int32_t v) {
+  switch (field) {
+    case NPU_LN_F_IN1_OFS:
+    case NPU_LN_F_IN2_OFS:   return v >= NPU_LN_OFS_MIN && v <= NPU_LN_OFS_MAX;
+    case NPU_LN_F_OUT_OFS:   return v >= -128 && v <= 127;
+    case NPU_LN_F_IN1_MULT:
+    case NPU_LN_F_IN2_MULT:
+    case NPU_LN_F_OUT_MULT:  return v >= 0;
+    default:                 return v >= -31 && v <= 0;   // shifts
+  }
+}
+
+static bool ln_is_mul(int op) {
+  return op == NPU_LN_OP_MUL_A || op == NPU_LN_OP_MUL_B || op == NPU_LN_OP_MUL_C;
+}
+static bool ln_mul_field(int f) {
+  return f == NPU_LN_F_IN1_OFS || f == NPU_LN_F_IN2_OFS || f == NPU_LN_F_OUT_OFS ||
+         f == NPU_LN_F_OUT_MULT || f == NPU_LN_F_OUT_SHIFT;
+}
+
+// NPU_LN_TEST_FAULT=p (host tests only): pass p runs, then reports an AXI
+// error, so the fallbacks run; for p = 3 out has been written by then.
+static inline uint32_t ln_run(int pass) {
+  uint32_t status = npu_ln_run(pass);
+#ifdef NPU_LN_TEST_FAULT
+  if (pass == NPU_LN_TEST_FAULT) status = 1;
+#endif
+  return status;
+}
+
+static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
+  const int R = j.rows, C = j.cols;
+  const uintptr_t align = (uintptr_t)j.in1 | (uintptr_t)j.out | (uintptr_t)j.gamma |
+                          (uintptr_t)j.beta | (j.add ? (uintptr_t)j.in2 : 0);
+  if (R < 1 || R > NPU_LN_MAX_ROWS || C < 4 || C > NPU_LN_MAX_COLS || (C & 3) || (align & 3) ||
+      !j.mean_of_sum || !j.rs_of_sum)
+    return NPU_LN_NOT_RUN;
+  for (int op = 0; op < NPU_LN_NUM_OPS; ++op)
+    for (int f = 0; f < NPU_LN_NUM_FIELDS; ++f)
+      if ((!ln_is_mul(op) || ln_mul_field(f)) && !ln_field_ok(f, j.q[op][f])) return NPU_LN_NOT_RUN;
+
+  npu_ln_set_ptr(NPU_LN_IN1, j.in1);
+  npu_ln_set_ptr(NPU_LN_IN2, j.add ? j.in2 : j.in1);
+  npu_ln_set_ptr(NPU_LN_OUT, j.out);
+  npu_ln_set_ptr(NPU_LN_GAMMA, j.gamma);
+  npu_ln_set_ptr(NPU_LN_BETA, j.beta);
+  npu_ln_set(NPU_LN_ROWS, R);
+  npu_ln_set(NPU_LN_COLS, C);
+  npu_ln_set(NPU_LN_FLAGS, j.add ? 1 : 0);
+  for (int op = 0; op < NPU_LN_NUM_OPS; ++op)
+    for (int f = 0; f < NPU_LN_NUM_FIELDS; ++f)
+      if (!ln_is_mul(op) || ln_mul_field(f)) npu_ln_set(NPU_LN_Q(op, f), j.q[op][f]);
+
+  const uint32_t n = (uint32_t)R * (uint32_t)C;
+  st.clean_lines += clean_operand(j.in1, n);
+  if (j.add) st.clean_lines += clean_operand(j.in2, n);
+  st.clean_lines += clean_operand(j.gamma, (uint32_t)C);
+  st.clean_lines += clean_operand(j.beta, (uint32_t)C);
+
+  // pass 1: X = ADD(in1, in2), S = row sums -> MEAN
+  uint64_t t0 = perf_get_mcycle64();
+  uint32_t status = ln_run(1);
+  st.run_cycles += perf_get_mcycle64() - t0;
+  st.runs++;
+  if (status != 0) { st.run_errors++; return NPU_LN_NOT_RUN; }
+  for (int r = 0; r < R; ++r) npu_ln_set_mean(r, j.mean_of_sum(j.ctx, npu_ln_rd_sum(r)));
+
+  // pass 2: S = row sums of SQD(X, MEAN) -> RS
+  t0 = perf_get_mcycle64();
+  status = ln_run(2);
+  st.run_cycles += perf_get_mcycle64() - t0;
+  st.runs++;
+  if (status != 0) { st.run_errors++; return NPU_LN_NOT_RUN; }
+  for (int r = 0; r < R; ++r) {
+    int8_t rs;
+    if (!j.rs_of_sum(j.ctx, npu_ln_rd_sum(r), &rs)) return NPU_LN_NOT_RUN;
+    npu_ln_set_rs(r, rs);
+  }
+
+  // pass 3 writes out behind the cache (section 14.4)
+  out_prepare(j.out, n, st);
+  t0 = perf_get_mcycle64();
+  status = ln_run(3);
+  st.run_cycles += perf_get_mcycle64() - t0;
+  st.runs++;
+  st.inval_lines += cache_inval(j.out, n);
+  if (status != 0) { st.run_errors++; return NPU_LN_OUT_BAD; }
+  return NPU_LN_OK;
+}
+
+int npu_layernorm(const NpuLnJob& job) {
+  NpuOpStats& st = npu_stats.ln;
+  const uint64_t t0 = perf_get_mcycle64();
+  st.calls++;
+  const int r = layernorm_body(job, st);
+  if (r != NPU_LN_OK) st.fallbacks++;
+  st.cycles += perf_get_mcycle64() - t0;
+  return r;
+}
+

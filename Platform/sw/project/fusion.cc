@@ -38,6 +38,7 @@ AamlFusionStats aaml_fusion_stats;
 void aaml_fusion_register_arith(const TfLiteNode*, AamlOpKind, const tflite::ArithmeticParams&) {}
 void aaml_fusion_register_softmax(const TfLiteNode*, const tflite::SoftmaxParams&) {}
 void aaml_fusion_register_mean(const TfLiteNode*, int32_t, float, int32_t, float, int) {}
+void aaml_fusion_register_rsqrt(const TfLiteNode*, int32_t, int32_t, int32_t, int) {}
 bool aaml_fusion_eval(TfLiteContext*, const TfLiteNode*) { return false; }
 bool aaml_fusion_fc(TfLiteContext*, const TfLiteNode*, const tflite::FullyConnectedParams&) {
   return false;
@@ -85,6 +86,9 @@ struct Reg {
   int32_t mean_in_zp, mean_out_zp;
   float mean_in_scale, mean_out_scale;
   int mean_num_axis;
+  // RSQRT (elementwise.cc OpDataAbsRsqrt)
+  int32_t rsq_in_zp, rsq_out_zp, rsq_mult;
+  int rsq_shift;
 };
 
 Reg g_regs[kMaxRegs];
@@ -204,7 +208,7 @@ bool addlike_outq(OutQ* o, const Reg& r) {
 // ---------------------------------------------------------------------------
 // Graph and plan
 // ---------------------------------------------------------------------------
-enum GroupKind { kLnTail = 1, kSqdMean, kAttn, kFcHeads, kBmmOut };
+enum GroupKind { kLnTail = 1, kSqdMean, kAttn, kFcHeads, kBmmOut, kLnNpu };
 
 struct Group {
   uint8_t kind;
@@ -222,6 +226,10 @@ struct Group {
   int32_t fc_rows, fc_heads, fc_head;
   // ATTN: the output's only reader is a BATCH_MATMUL (as its first input)
   bool to_bmm;
+  // LN_NPU: residual ADD in1 / in2 (x = its output), SQD output, variance,
+  // variance + eps, the eps constant's value and var's position in that ADD
+  int32_t in1, in2, sq, var, ve;
+  int8_t eps_val, eps_var_pos;
 };
 
 Group g_groups[kMaxGroups];
@@ -309,14 +317,13 @@ bool add_group(const Group& g) {
   return true;
 }
 
-// LN_TAIL at op i: MUL, MUL, MUL, SUB, ADD.
-bool try_ln_tail(int i) {
+// LN_TAIL at op i: MUL, MUL, MUL, SUB, ADD. Fills g's LN_TAIL fields.
+bool ln_tail_match(int i, Group& g) {
   using namespace tflite;
   if (!is_op(i, BuiltinOperator_MUL, 2) || !is_op(i + 1, BuiltinOperator_MUL, 2) ||
       !is_op(i + 2, BuiltinOperator_MUL, 2) || !is_op(i + 3, BuiltinOperator_SUB, 2) ||
       !is_op(i + 4, BuiltinOperator_ADD, 2))
     return false;
-  Group g = {};
   g.kind = kLnTail;
   g.first = (int16_t)i;
   g.last = (int16_t)(i + 4);
@@ -376,7 +383,32 @@ bool try_ln_tail(int i) {
   if (!ra || !rb || !rc || !rd || !re || !mul_outq(&o, *ra) || !mul_outq(&o, *rb) ||
       !mul_outq(&o, *rc) || !addlike_outq(&o, *rd) || !addlike_outq(&o, *re))
     return false;
-  return add_group(g);
+  return true;
+}
+
+bool try_ln_tail(int i) {
+  Group g = {};
+  return ln_tail_match(i, g) && add_group(g);
+}
+
+// MEAN op `op` reduces its input's last axis only: one constant int32 equal
+// to the last dimension (or -1).
+bool mean_last_axis(int op) {
+  using namespace tflite;
+  const int ax = in_t(op, 1);
+  if (!is_const(ax) || flat(ax) != 1 || tensor(ax)->type() != TensorType_INT32) return false;
+  const flatbuffers::Vector<uint8_t>* ab = g_graph.model->buffers()->Get(tensor(ax)->buffer())->data();
+  if (ab == nullptr || ab->size() < 4) return false;
+  int32_t axis;
+  memcpy(&axis, ab->data(), 4);
+  return axis == -1 || axis == rank(in_t(op, 0)) - 1;
+}
+
+// The MEAN's int8 path is QuantizedMeanOrSum (fast_mean_quantize) only when
+// input and output quantization differ (EvalIntegerMean).
+bool mean_quant_ok(const Reg* r) {
+  return r && r->mean_num_axis == 1 &&
+         !(r->mean_in_zp == r->mean_out_zp && r->mean_in_scale == r->mean_out_scale);
 }
 
 // SQD_MEAN at op i: SQUARED_DIFFERENCE(x, mean), MEAN(last axis).
@@ -402,14 +434,7 @@ bool try_sqd_mean(int i) {
     return false;
   }
   if (in_t(i + 1, 0) != sq || !private_to(sq, 1)) return false;
-  // axis: one constant int32 equal to the last dimension (or -1)
-  const int ax = in_t(i + 1, 1);
-  if (!is_const(ax) || flat(ax) != 1 || tensor(ax)->type() != TensorType_INT32) return false;
-  const flatbuffers::Vector<uint8_t>* ab = g_graph.model->buffers()->Get(tensor(ax)->buffer())->data();
-  if (ab->size() < 4) return false;
-  int32_t axis;
-  memcpy(&axis, ab->data(), 4);
-  if (axis != -1 && axis != rank(sq) - 1) return false;
+  if (!mean_last_axis(i + 1)) return false;
   g.out = out_t(i + 1);
   if (flat(g.out) != R) return false;
   const int ts[] = {g.x, g.mean, sq, g.out};
@@ -526,6 +551,129 @@ bool try_fc_heads(int i) {
   return add_group(g);
 }
 
+// ---------------------------------------------------------------------------
+// LN_NPU (Opt 5, NPU_README.md section 14): residual ADD + LayerNorm, 11 ops
+//   ADD(in1, in2) = x, MEAN(x) = mean, SQUARED_DIFFERENCE(x, mean) = sq,
+//   MEAN(sq) = var, ADD(var, eps) = ve, RSQRT(ve) = rs, then LN_TAIL.
+// The NPU does the ADD, the SQD row sums and LN_TAIL; the CPU does the two
+// MEANs' last step, the eps ADD and the RSQRT per row (TFLM's own math).
+// ---------------------------------------------------------------------------
+bool full_act(const Reg* r) { return r && r->act_min == -128 && r->act_max == 127; }
+
+// q[NPU op][field] in the NPU's operand order; swap: TFLM's input 1 is the
+// NPU's input 2 (ADD, MUL and SQD give the same result either way).
+void ln_put(int32_t* q, const Reg& r, bool swap, bool mul) {
+  q[NPU_LN_F_IN1_OFS] = swap ? r.in2_off : r.in1_off;
+  q[NPU_LN_F_IN2_OFS] = swap ? r.in1_off : r.in2_off;
+  q[NPU_LN_F_OUT_OFS] = r.out_off;
+  q[NPU_LN_F_IN1_MULT] = mul ? 0 : (swap ? r.in2_mult : r.in1_mult);
+  q[NPU_LN_F_IN1_SHIFT] = mul ? 0 : (swap ? r.in2_shift : r.in1_shift);
+  q[NPU_LN_F_IN2_MULT] = mul ? 0 : (swap ? r.in1_mult : r.in2_mult);
+  q[NPU_LN_F_IN2_SHIFT] = mul ? 0 : (swap ? r.in1_shift : r.in2_shift);
+  q[NPU_LN_F_OUT_MULT] = r.out_mult;
+  q[NPU_LN_F_OUT_SHIFT] = r.out_shift;
+}
+
+// The NPU parameters of an LN_NPU group; false when the TFLM parameters are
+// outside what the NPU does (section 14.2: offsets, multipliers >= 0, shifts
+// in [-31, 0], activation -128..127, left_shift 20 / 7).
+bool ln_npu_params(const Group& g, int32_t q[NPU_LN_NUM_OPS][NPU_LN_NUM_FIELDS]) {
+  const Reg* radd = reg_of(g.x, kAamlAdd);
+  const Reg* rsqd = reg_of(g.sq, kAamlSqDiff);
+  const Reg* ra = reg_of(g.m12, kAamlMul);
+  const Reg* rb = reg_of(g.m13, kAamlMul);
+  const Reg* rc = reg_of(g.m14, kAamlMul);
+  const Reg* rd = reg_of(g.s15, kAamlSub);
+  const Reg* re = reg_of(g.out, kAamlAdd);
+  if (!full_act(radd) || !full_act(rsqd) || !full_act(ra) || !full_act(rb) || !full_act(rc) ||
+      !full_act(rd) || !full_act(re))
+    return false;
+  if (radd->left_shift != 20 || rsqd->left_shift != 7 || rd->left_shift != 20 ||
+      re->left_shift != 20)
+    return false;
+  ln_put(q[NPU_LN_OP_ADD], *radd, false, false);
+  ln_put(q[NPU_LN_OP_SQD], *rsqd, g.sqd_x_pos != 1, false);
+  ln_put(q[NPU_LN_OP_MUL_A], *ra, g.a_rs_pos != 1, true);
+  ln_put(q[NPU_LN_OP_MUL_B], *rb, g.b_x_pos != 1, true);
+  ln_put(q[NPU_LN_OP_MUL_C], *rc, g.c_mean_pos != 1, true);
+  ln_put(q[NPU_LN_OP_SUB], *rd, false, false);           // SUB(beta, m14): beta is input 1
+  ln_put(q[NPU_LN_OP_ADD_E], *re, g.e_m13_pos != 1, false);
+  for (int op = 0; op < NPU_LN_NUM_OPS; ++op) {
+    const int32_t* v = q[op];
+    if (v[NPU_LN_F_IN1_OFS] < NPU_LN_OFS_MIN || v[NPU_LN_F_IN1_OFS] > NPU_LN_OFS_MAX ||
+        v[NPU_LN_F_IN2_OFS] < NPU_LN_OFS_MIN || v[NPU_LN_F_IN2_OFS] > NPU_LN_OFS_MAX ||
+        v[NPU_LN_F_OUT_OFS] < -128 || v[NPU_LN_F_OUT_OFS] > 127)
+      return false;
+    for (int f = NPU_LN_F_IN1_MULT; f <= NPU_LN_F_OUT_SHIFT; f += 2)
+      if (v[f] < 0 || v[f + 1] < -31 || v[f + 1] > 0) return false;
+  }
+  return true;
+}
+
+bool try_ln_npu(int i) {
+#ifdef AAML_NO_LN_NPU
+  (void)i;
+  return false;
+#else
+  using namespace tflite;
+  if (i + 10 >= g_graph.nops) return false;
+  if (!is_op(i, BuiltinOperator_ADD, 2) || !is_op(i + 1, BuiltinOperator_MEAN, 2) ||
+      !is_op(i + 2, BuiltinOperator_SQUARED_DIFFERENCE, 2) ||
+      !is_op(i + 3, BuiltinOperator_MEAN, 2) || !is_op(i + 4, BuiltinOperator_ADD, 2) ||
+      !is_op(i + 5, BuiltinOperator_RSQRT, 1))
+    return false;
+  Group g = {};
+  if (!ln_tail_match(i + 6, g)) return false;
+  g.kind = kLnNpu;
+  g.first = (int16_t)i;
+  g.last = (int16_t)(i + 10);
+  // residual ADD -> x
+  if (out_t(i) != g.x) return false;
+  g.in1 = in_t(i, 0);
+  g.in2 = in_t(i, 1);
+  const int C = last_dim(g.x);
+  const long n = flat(g.x);
+  if (C < 4 || C > NPU_LN_MAX_COLS || (C & 3) || n % C != 0) return false;
+  const long R = n / C;
+  if (R < 1 || R > NPU_LN_MAX_ROWS || flat(g.in1) != n || flat(g.in2) != n) return false;
+  // MEAN(x) = mean
+  if (in_t(i + 1, 0) != g.x || out_t(i + 1) != g.mean || !mean_last_axis(i + 1)) return false;
+  // SQUARED_DIFFERENCE(x, mean) = sq
+  if (in_t(i + 2, 0) == g.x && in_t(i + 2, 1) == g.mean) g.sqd_x_pos = 1;
+  else if (in_t(i + 2, 1) == g.x && in_t(i + 2, 0) == g.mean) g.sqd_x_pos = 2;
+  else return false;
+  g.sq = out_t(i + 2);
+  // MEAN(sq) = var
+  if (in_t(i + 3, 0) != g.sq || !mean_last_axis(i + 3)) return false;
+  g.var = out_t(i + 3);
+  // ADD(var, eps) = ve, eps a constant int8 scalar
+  int8_t pos;
+  const int eps = other_in(i + 4, g.var, &pos);
+  if (eps < 0 || !is_const(eps) || flat(eps) != 1 || !is_int8(eps)) return false;
+  const flatbuffers::Vector<uint8_t>* eb = g_graph.model->buffers()->Get(tensor(eps)->buffer())->data();
+  if (eb == nullptr || eb->size() < 1) return false;
+  g.eps_val = (int8_t)eb->Get(0);
+  g.eps_var_pos = pos;
+  g.ve = out_t(i + 4);
+  // RSQRT(ve) = rs
+  if (in_t(i + 5, 0) != g.ve || out_t(i + 5) != g.rs) return false;
+  if (flat(g.mean) != R || flat(g.var) != R || flat(g.ve) != R || flat(g.rs) != R) return false;
+  const int ts[] = {g.in1, g.in2, g.sq, g.var, g.ve};
+  for (int t : ts)
+    if (!is_int8(t)) return false;
+  // everything but in1, in2, gamma, beta and out stays inside the chain
+  if (!private_to(g.x, 3) || !private_to(g.mean, 2) || !private_to(g.sq, 1) ||
+      !private_to(g.var, 1) || !private_to(g.ve, 1) || !private_to(g.rs, 1))
+    return false;
+  if (!mean_quant_ok(reg_of(g.mean, kAamlMean)) || !mean_quant_ok(reg_of(g.var, kAamlMean)) ||
+      !full_act(reg_of(g.ve, kAamlAdd)) || reg_of(g.rs, kAamlRsqrt) == nullptr)
+    return false;
+  int32_t q[NPU_LN_NUM_OPS][NPU_LN_NUM_FIELDS];
+  if (!ln_npu_params(g, q)) return false;
+  return add_group(g);
+#endif
+}
+
 // BMM_OUT at op i: BATCH_MATMUL [1, Hn, N, H] -> TRANSPOSE [0, 2, 1, 3] ->
 // RESHAPE [..., N, Hn * H]. The BMM writes each head's [N][H] slice straight
 // into the RESHAPE output with row stride Hn * H.
@@ -590,6 +738,7 @@ void build_plan() {
 
   for (int op = 0; op < g_graph.nops; ++op) {
     if (g_role[op] != 0) continue;
+    if (try_ln_npu(op)) { aaml_fusion_stats.ln_npu++; continue; }
     if (try_ln_tail(op)) { aaml_fusion_stats.ln_tail++; continue; }
     if (try_sqd_mean(op)) { aaml_fusion_stats.sqd_mean++; continue; }
     if (try_attn(op)) { aaml_fusion_stats.attn++; continue; }
@@ -813,6 +962,120 @@ bool run_sqd_mean(TfLiteContext* ctx, const Group& g) {
   return true;
 }
 
+// Per-row CPU steps between the LN_RUN passes, with TFLM's own functions.
+struct LnRowCtx {
+  const Reg* m1;    // first MEAN
+  const Reg* m2;    // second MEAN
+  const Reg* re;    // eps ADD
+  const Reg* rr;    // RSQRT
+  int C;
+  int8_t eps, var_pos;
+  int16_t rs_of_var[256];   // memo, 1000 = not yet
+};
+
+int8_t ln_mean_of_sum(void* p, int32_t sum) {
+  const LnRowCtx& c = *(const LnRowCtx*)p;
+  return fast_mean_quantize(sum, (size_t)c.C, c.m1->mean_in_zp, c.m1->mean_in_scale,
+                            c.m1->mean_out_zp, c.m1->mean_out_scale);
+}
+
+// elementwise.cc RsqrtEvalQuantized (int8), verbatim math.
+int32_t ref_rsqrt(const Reg& r, int32_t i) {
+  const int32_t value = i - r.rsq_in_zp;
+  const int32_t kShift = 20;
+  if (value == 0) return 127;
+  int32_t inv_sqrt_multiplier;
+  int inv_sqrt_shift;
+  tflite::GetInvSqrtQuantizedMultiplierExp(value, tflite::kReverseShift, &inv_sqrt_multiplier,
+                                           &inv_sqrt_shift);
+  const int32_t data = tflite::MultiplyByQuantizedMultiplier(
+      static_cast<int32_t>(1), inv_sqrt_multiplier, inv_sqrt_shift + kShift);
+  const int32_t output =
+      tflite::MultiplyByQuantizedMultiplier(data, r.rsq_mult, r.rsq_shift - kShift) + r.rsq_out_zp;
+  return output < -128 ? -128 : output > 127 ? 127 : output;
+}
+
+bool ln_rs_of_sum(void* p, int32_t sum, int8_t* rs) {
+  LnRowCtx& c = *(LnRowCtx*)p;
+  const int8_t var = fast_mean_quantize(sum, (size_t)c.C, c.m2->mean_in_zp, c.m2->mean_in_scale,
+                                        c.m2->mean_out_zp, c.m2->mean_out_scale);
+  int16_t& memo = c.rs_of_var[var + 128];
+  if (memo == 1000) {
+    const int32_t raw = c.var_pos == 1 ? scaled_in(*c.re, 1, var) + scaled_in(*c.re, 2, c.eps)
+                                       : scaled_in(*c.re, 1, c.eps) + scaled_in(*c.re, 2, var);
+    const int32_t ve = ref_addlike_out(*c.re, raw);
+    // RSQRT's validate_input_func: TFLM fails the op below its zero point.
+    memo = ve < c.rr->rsq_in_zp ? (int16_t)-1000 : (int16_t)ref_rsqrt(*c.rr, ve);
+  }
+  if (memo == -1000) return false;
+  *rs = (int8_t)memo;
+  return true;
+}
+
+// pass 3 writes out only after pass 1 has read in1 / in2, so the NPU may read
+// inputs that overlap out in place. Only for a failed pass 3 (out partly
+// written) the overlapping bytes are saved first, to put them back before the
+// ops run on the CPU.
+const int kLnStageBytes = NPU_LN_MAX_ROWS * NPU_LN_MAX_COLS;
+int8_t g_ln_save[2][kLnStageBytes];
+
+bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
+  TfLiteEvalTensor *e1 = T(ctx, g.in1), *e2 = T(ctx, g.in2), *eg = T(ctx, g.gamma),
+                   *eb = T(ctx, g.beta), *eo = T(ctx, g.out);
+  if (!e1 || !e2 || !eg || !eb || !eo) return false;
+  const int C = eval_last(eo);
+  const long n = eval_flat(eo);
+  if (C < 4 || C > NPU_LN_MAX_COLS || n % C != 0 || n > kLnStageBytes) return false;
+  const long R = n / C;
+  if (eval_flat(e1) != n || eval_flat(e2) != n || eval_flat(eg) != C || eval_flat(eb) != C)
+    return false;
+  NpuLnJob j;
+  if (!ln_npu_params(g, j.q)) return false;
+  LnRowCtx c;
+  c.m1 = reg_of(g.mean, kAamlMean);
+  c.m2 = reg_of(g.var, kAamlMean);
+  c.re = reg_of(g.ve, kAamlAdd);
+  c.rr = reg_of(g.rs, kAamlRsqrt);
+  if (!c.m1 || !c.m2 || !c.re || !c.rr) return false;
+  c.C = C;
+  c.eps = g.eps_val;
+  c.var_pos = g.eps_var_pos;
+  for (int v = 0; v < 256; ++v) c.rs_of_var[v] = 1000;
+
+  int8_t* out = (int8_t*)eo->data.raw;
+  const int8_t* in[2] = {(const int8_t*)e1->data.raw, (const int8_t*)e2->data.raw};
+  // overlap of input k with out: [lo[k], lo[k] + len[k])
+  uintptr_t lo[2];
+  size_t len[2];
+  for (int k = 0; k < 2; ++k) {
+    const uintptr_t a = (uintptr_t)in[k], o = (uintptr_t)out;
+    lo[k] = a > o ? a : o;
+    const uintptr_t hi = (a + n < o + n) ? a + n : o + n;
+    len[k] = hi > lo[k] ? hi - lo[k] : 0;
+    if (len[k]) {
+      memcpy(g_ln_save[k], (const void*)lo[k], len[k]);
+      aaml_fusion_stats.ln_staged++;
+    }
+  }
+  j.in1 = in[0];
+  j.in2 = in[1];
+  j.out = out;
+  j.gamma = (const int8_t*)eg->data.raw;
+  j.beta = (const int8_t*)eb->data.raw;
+  j.rows = (int)R;
+  j.cols = C;
+  j.add = true;
+  j.mean_of_sum = ln_mean_of_sum;
+  j.rs_of_sum = ln_rs_of_sum;
+  j.ctx = &c;
+  const int r = npu_layernorm(j);
+  if (r == NPU_LN_OK) return true;
+  if (r == NPU_LN_OUT_BAD)   // out may have overwritten the overlapping inputs
+    for (int k = 0; k < 2; ++k)
+      if (len[k]) memcpy((void*)lo[k], g_ln_save[k], len[k]);
+  return false;              // the 11 ops run one by one
+}
+
 bool run_attn(TfLiteContext* ctx, const Group& g) {
   TfLiteEvalTensor *ex = T(ctx, g.x), *ek1 = T(ctx, g.k1), *emk = T(ctx, g.mask),
                    *ek2 = T(ctx, g.k2), *eo = T(ctx, g.out);
@@ -940,6 +1203,16 @@ void aaml_fusion_register_mean(const TfLiteNode* node, int32_t input_zp, float i
   r->mean_num_axis = num_axis;
 }
 
+void aaml_fusion_register_rsqrt(const TfLiteNode* node, int32_t input_offset,
+                                int32_t output_offset, int32_t multiplier, int shift) {
+  Reg* r = reg_for(node, kAamlRsqrt);
+  if (r == nullptr) return;
+  r->rsq_in_zp = input_offset;
+  r->rsq_out_zp = output_offset;
+  r->rsq_mult = multiplier;
+  r->rsq_shift = shift;
+}
+
 // ---------------------------------------------------------------------------
 // Eval hook
 // ---------------------------------------------------------------------------
@@ -966,6 +1239,7 @@ bool aaml_fusion_eval(TfLiteContext* context, const TfLiteNode* node) {
   if (!aaml_fusion_enabled || g.kind == kFcHeads || g.kind == kBmmOut) return false;
   bool ok = false;
   switch (g.kind) {
+    case kLnNpu:   ok = run_ln_npu(context, g); break;
     case kLnTail:  ok = run_ln_tail(context, g); break;
     case kSqdMean: ok = run_sqd_mean(context, g); break;
     case kAttn:    ok = run_attn(context, g); break;

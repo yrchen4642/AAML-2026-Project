@@ -82,6 +82,32 @@ bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int ba
 void npu_requantize(const int32_t* C, const int32_t* bias, int rows, int M, int8_t* out,
                     const NpuQuant& q);
 
+// Opt 5 (NPU_README.md section 14): residual ADD + LayerNorm in three LN_RUN
+// passes. q[op][field] are the NPU_LN_Q parameters (section 14.2); MUL ops use
+// fields 0, 1, 2, 7, 8 only. Between the passes the CPU turns each row's sum
+// into the int8 MEAN (mean_of_sum, pass 1) and into the int8 RS
+// (rs_of_sum, pass 2: second MEAN, eps ADD and RSQRT; false stops the job
+// before anything is written). out may overlap in1 / in2.
+struct NpuLnJob {
+  const int8_t* in1;
+  const int8_t* in2;            // used when add
+  int8_t* out;
+  const int8_t* gamma;
+  const int8_t* beta;
+  int rows, cols;
+  bool add;
+  int32_t q[NPU_LN_NUM_OPS][NPU_LN_NUM_FIELDS];
+  int8_t (*mean_of_sum)(void* ctx, int32_t sum);
+  bool (*rs_of_sum)(void* ctx, int32_t sum, int8_t* rs);
+  void* ctx;
+};
+// NPU_LN_OK: out written. NPU_LN_NOT_RUN: nothing written (parameters outside
+// section 14.2, a pass 1 / 2 error, or rs_of_sum said stop): run the ops on
+// the CPU. NPU_LN_OUT_BAD: pass 3 failed, out may be partly written (and so
+// may in1 / in2 where they overlap out).
+enum { NPU_LN_OK = 0, NPU_LN_NOT_RUN = 1, NPU_LN_OUT_BAD = 2 };
+int npu_layernorm(const NpuLnJob& job);
+
 // Statistics for the report / debugging, one set per op type.
 // runs counts every RUN and RUN_Q8; q8_runs only the RUN_Q8 ones.
 // cycles is mcycle over the whole call; run_cycles and requant_cycles are the
@@ -100,7 +126,7 @@ struct NpuOpStats {
   uint64_t cnt[NPU_NUM_CNT];
 };
 struct NpuStats {
-  NpuOpStats fc, bmm;
+  NpuOpStats fc, bmm, ln;   // ln: runs = LN_RUN passes, calls = LayerNorms
 };
 extern NpuStats npu_stats;
 

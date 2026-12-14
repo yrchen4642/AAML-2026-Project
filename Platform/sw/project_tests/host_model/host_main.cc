@@ -187,7 +187,7 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
   npu_reset_stats();
 #endif
 #ifdef HOST_HAS_FUSION
-  aaml_fusion_stats.fused_calls = aaml_fusion_stats.skipped_ops = 0;
+  aaml_fusion_stats.fused_calls = aaml_fusion_stats.skipped_ops = aaml_fusion_stats.ln_staged = 0;
 #endif
   if (interp.Invoke() != kTfLiteOk) {
     printf("invoke %u: Invoke failed after %u ops\n", id, dumper.ops_seen());
@@ -203,13 +203,18 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
           npu_stats.fc.q8_runs + npu_stats.bmm.q8_runs,
           npu_stats.fc.run_errors + npu_stats.bmm.run_errors, npu_stats.fc.a_copies,
           npu_stats.fc.b_copies, npu_stats.bmm.a_copies, npu_stats.bmm.b_copies);
+  fprintf(stderr, "invoke %u npu ln: %u calls %u fallbacks, %u passes, %u errors\n", id,
+          npu_stats.ln.calls, npu_stats.ln.fallbacks, npu_stats.ln.runs, npu_stats.ln.run_errors);
+#ifdef HOST_HAS_FUSION
+  fprintf(stderr, "invoke %u ln inputs staged %u\n", id, aaml_fusion_stats.ln_staged);
+#endif
 #endif
 #ifdef HOST_HAS_FUSION
   fprintf(stderr,
-          "invoke %u fusion: chains ln_tail %u sqd_mean %u attn %u fc_heads %u bmm_out %u, "
+          "invoke %u fusion: chains ln_npu %u ln_tail %u sqd_mean %u attn %u fc_heads %u bmm_out %u, "
           "fused %u, "
           "skipped ops %u\n",
-          id, aaml_fusion_stats.ln_tail, aaml_fusion_stats.sqd_mean, aaml_fusion_stats.attn,
+          id, aaml_fusion_stats.ln_npu, aaml_fusion_stats.ln_tail, aaml_fusion_stats.sqd_mean, aaml_fusion_stats.attn,
           aaml_fusion_stats.fc_heads, aaml_fusion_stats.bmm_out, aaml_fusion_stats.fused_calls, aaml_fusion_stats.skipped_ops);
 #endif
 #ifdef HOST_HAS_PAIR_LUT

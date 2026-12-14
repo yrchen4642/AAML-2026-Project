@@ -658,7 +658,8 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + BMM #31 不轉置 V、BMM_OUT | 503.9M | −35.6% |
 | + FC 權重只 clean 一次、ATTN 機率直接交給 BMM、V 4×4 區塊轉置 | 487.4M | −37.7% |
 | + residual ADD 用 2D 表（13.12） | 469.4M | −40.0% |
-| + 自訂模型：最後一層只算 token 0（15） | **424.0M** | **−45.8%** |
+| + 自訂模型：最後一層只算 token 0（15） | 424.0M | −45.8% |
+| Opt 4 + Opt 5 bitstream，residual ADD + LayerNorm 在 NPU（14.9） | **167.5M** | **−78.6%** |
 
 BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一版見 13.11）：
 
@@ -672,7 +673,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 | MEAN | 34 | 12.9M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
 | TRANSPOSE / RESHAPE | 32 / 33 | 44k / 39k | 32 個 TRANSPOSE 和 32 個 RESHAPE 都跳過（原本合計 43.4M） |
 
-5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）。
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）→ 12.9 s（14.9，Opt 5 bitstream）。
 
 ### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
 
@@ -732,7 +733,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 
 ## 14. Opt 5：residual ADD 和 LayerNorm 在 NPU 做（funct7 = 2）
 
-> 2026-12-13，hardware 端提出。Opt 4 上板的 per-op profile（sample 0，416.95M）裡，LayerNorm 相關的 op 合計 251.5M，佔 60%：LN_TAIL 155.56M、residual ADD 49.14M、SQD_MEAN 31.78M、第一個 MEAN 12.78M、eps 的 ADD 加 RSQRT 2.28M。每個 LayerNorm 前面都是一個 residual ADD，它的輸出只給這個 LayerNorm 用，所以兩個一起做。MEAN 最後一步用 float（`QuantizedMeanOrSum`），RSQRT 一列只算一次，這兩步留在 CPU。funct7 = 0、1 的指令完全不變。RTL 在 `hw-v2`，simulation 通過，完整 SoC post-route WNS = +0.151 ns（`OPTIMIZATION_LOG.md` 的 Opt 5）；driver 還沒寫。
+> 2026-12-13，hardware 端提出。Opt 4 上板的 per-op profile（sample 0，416.95M）裡，LayerNorm 相關的 op 合計 251.5M，佔 60%：LN_TAIL 155.56M、residual ADD 49.14M、SQD_MEAN 31.78M、第一個 MEAN 12.78M、eps 的 ADD 加 RSQRT 2.28M。每個 LayerNorm 前面都是一個 residual ADD，它的輸出只給這個 LayerNorm 用，所以兩個一起做。MEAN 最後一步用 float（`QuantizedMeanOrSum`），RSQRT 一列只算一次，這兩步留在 CPU。funct7 = 0、1 的指令完全不變。RTL 在 `hw-v2`，simulation 通過，完整 SoC post-route WNS = +0.151 ns（`OPTIMIZATION_LOG.md` 的 Opt 5）；driver 和上板結果見 14.9。
 
 ### 14.1 指令
 
@@ -881,6 +882,46 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
   - pass 之間插入 gemm 的 `RUN`：C 正確，X、S、MEAN、RS 不受影響
   - `LN_SET` 打亂順序、只差高位的 idx、funct3 = 5、6
 - **RTL mutant**（手動跑，不在 script 裡）：rounding、S 寫錯列、row ≥ 128 wrap、MUL_C 的 mean 早一個 cycle、SUB 反過來、X 寫錯 lane、不檢查量化參數、idx 只看低位、ADD 關掉時的 bypass 少一個 cycle、讀錯誤回 OK、寫 out 每段從頭讀 X、out 位址算錯、gemm `RUN` 不切回 AXI，都會 FAIL。
+
+### 14.9 driver 實作與上板結果
+
+**程式**
+- `npu_api.cc` 的 `npu_layernorm(const NpuLnJob&)`：照 14.5 的流程送 `LN_SET`、三個 `LN_RUN`，cache 照 14.4 處理（γ、β 和 `.rodata` 的輸入只 clean 一次）。每列的 CPU 步驟由 caller 給的兩個 callback 算：`mean_of_sum`、`rs_of_sum`。
+  - 回傳值：`NPU_LN_OK`；`NPU_LN_NOT_RUN`（參數不合 14.2、pass 1 / 2 出錯，或 RSQRT 的輸入不合法，什麼都還沒寫）；`NPU_LN_OUT_BAD`（pass 3 出錯，out 可能寫了一部分）。
+  - 統計在 `npu_stats.ln`：calls、fallbacks、runs（pass 數）、errors、cycles、run_cycles。
+- `fusion.cc` 的 LN_NPU group：從 residual ADD 開始的 11 個 op，也就是 ADD、MEAN、SQUARED_DIFFERENCE、MEAN、ADD(eps)、RSQRT，再接 LN_TAIL 的 5 個 op。
+  - plan 時檢查以下條件，不符合的 LayerNorm 照舊用 LN_TAIL、SQD_MEAN：
+    - 圖的結構；
+    - 中間 tensor 只在組內使用；
+    - MEAN 只沿最後一維，且走 `QuantizedMeanOrSum`；
+    - eps 是 int8 常數；
+    - 7 個 op 的量化參數都在 14.2 的範圍內：activation 是 −128~127，ADD、SUB 的 left_shift = 20，SQD 的 left_shift = 7。
+  - 參數依 TFLM 的 input 順序放進 NPU 的 in1、in2：ADD、MUL、SQD 兩邊交換結果一樣；SUB 的 in1 一定是 β。
+  - CPU 每列的步驟都用 TFLM 自己的算法：
+    - 兩個 MEAN 用 `fast_mean_quantize`（`QuantizedMeanOrSum` 的 float 步驟）；
+    - eps ADD 用 `MultiplyByQuantizedMultiplierSmallerThanOneExp`；
+    - RSQRT 照抄 `RsqrtEvalQuantized`，依 var 的值做 memo。
+- `tflm_patches/.../elementwise.cc`（新）：RSQRT 的 Prepare 把 `OpDataAbsRsqrt` 的參數登記給 fusion（`aaml_fusion_register_rsqrt`），int8 Eval 一開始呼叫 `aaml_fusion_eval`，讓 RSQRT 能當組員被跳過。
+- 編譯時加 `-DAAML_NO_LN_NPU` 就不建 LN_NPU group。舊的 bitstream（Opt 4 以前）不認得 funct7 = 2，要配舊的 bitstream 時一定要加這個 flag。
+
+**出錯時**
+- `NPU_LN_NOT_RUN`：回 false，11 個 op 照原本的 kernel 一個一個跑。
+- `NPU_LN_OUT_BAD`：out 可能已經蓋掉和它重疊的 in1、in2（memory planner 會讓 out 和 ADD 的輸入共用記憶體，BERT 每次 inference 有 6 處）。所以 pass 1 之前先把「輸入和 out 重疊的那段」存起來（`g_ln_save`），出錯時放回去，再回 false 讓 op 照原本的 kernel 跑。NPU 本身直接讀原本的輸入：pass 1 就讀完，pass 3 才寫 out。
+- host 測試：`-DNPU_LN_TEST_FAULT=1`、`2`、`3` 讓該 pass 回報 AXI 錯誤（3 的時候 out 已經整個寫完），三種 golden 都 5/5，3 的版本 100 筆隨機輸入和正常版本完全一樣。
+
+**驗證（host，C model）**
+- golden 5/5，logits 和之前每個 bit 都一樣。
+- `compare_random.sh` 400 筆隨機輸入完全一樣。
+- `fusion_diff.py` 的期望值改成 266（258 個跳過的 op，加 8 個 ATTN 直接交給 BMM 的 softmax 輸出）。
+- `run_host_test.sh` 全部通過：C model 1137、host 785、fast ops 5280、q8 371、mutant 15/15，ASan/UBSan 乾淨。
+- 每次 invoke：LN_NPU 17 組、LN_TAIL / SQD_MEAN 0 組，npu ln 17 calls、51 passes、0 fallbacks。
+
+**板子**（`make prog` 用 `69df924` 之後的 RTL 重新合成：Opt 4 P = 64 加 Opt 5，WNS +0.151 ns、WHS +0.011 ns；firmware 是這一版）
+- 5 筆全部 PASS：平均 167.5M（167.3M / 167.2M / 167.4M / 167.7M / 168.0M），5 筆合計 837.5M（12.88 s）。
+- profile（sample 0，176.9M）：
+  - LN 17 組合計 17.0M，其中 LN_RUN 3.5M，其餘是 CPU 的 cbo（clean 和 inval 各約 6 萬條 line）、每列 MEAN 的 float 步驟和重疊段的備份。每組約 1.0–1.5M，profile 裡算在 residual ADD 上。
+  - FULLY_CONNECTED 84.5M（48%）、MUL 58.3M（幾乎都是 8 組 ATTN）、ADD 19.3M（LN_NPU）、BATCH_MATMUL 12.5M。
+  - MEAN、SQD、RSQRT 都被跳過，合計約 0.1M。
 
 ## 15. 自訂模型：最後一層只算 token 0
 
