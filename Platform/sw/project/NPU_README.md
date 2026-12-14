@@ -657,7 +657,8 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + FC_HEADS、SQD_MEAN 依 mean 共用表 | 513.7M | −34.4% |
 | + BMM #31 不轉置 V、BMM_OUT | 503.9M | −35.6% |
 | + FC 權重只 clean 一次、ATTN 機率直接交給 BMM、V 4×4 區塊轉置 | 487.4M | −37.7% |
-| + residual ADD 用 2D 表（13.12） | **469.4M** | **−40.0%** |
+| + residual ADD 用 2D 表（13.12） | 469.4M | −40.0% |
+| + 自訂模型：最後一層只算 token 0（14） | **424.0M** | **−45.8%** |
 
 BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一版見 13.11）：
 
@@ -671,7 +672,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 | MEAN | 34 | 12.9M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
 | TRANSPOSE / RESHAPE | 32 / 33 | 44k / 39k | 32 個 TRANSPOSE 和 32 個 RESHAPE 都跳過（原本合計 43.4M） |
 
-5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）。
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（14）。
 
 ### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
 
@@ -728,3 +729,42 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
   - `fast_ops_test` 5280/5280。新增 2D 表的測試：BERT 的值域、只能建 4 列的邊界、列數用完中途改走逐元素路徑、窄的一邊在 input 2、SUB / SQD 隨機，並用 `fast_pair_lut_uses()` 確認走的路徑。
   - host model golden 5/5，每次 invoke 用表 16–17 次。
   - 和不融合版本比對 400 筆隨機輸入，結果完全一樣。
+
+## 14. 自訂模型：最後一層只算 token 0
+
+官網允許自訂模型：README 註明，並上傳 `.tflite` 和 `.h`。根目錄 `README.md` 已註明。`.h` 是 build 時從 `.tflite` 自動產生的（`Platform/build/sw/generated/model_data.h`）。
+
+### 14.1 改了什麼
+
+- 分類器只讀最後一層輸出的第 0 個 token：pooler 的 `STRIDED_SLICE`（begin [0,0,0]、end [0,1,512]、shrink axis 1）。
+- 最後一層（layer 7）只有 K、V 需要全部 125 個 token。Q、attention、output projection、兩個 residual ADD、兩個 LayerNorm、FFN 都是逐列運算，第 0 列的結果不受其他列影響。
+- 所以在最後一層的輸入 L（layer 6 的 LayerNorm 輸出）後面插一個 `STRIDED_SLICE`，取 L[:, 0:1, :]，接給 Q FC 和 residual ADD；K、V FC 照舊吃 L。下游 41 個 op 的 tensor shape 從 125 列改成 1 列，RESHAPE 的 shape 常數 [125,512] 換成新的 [1,512]。
+- 權重和量化參數完全沒變，所以對任何輸入，logits 都跟原模型逐位元相同（hidden case 也一樣）。
+- 檔名不變：直接覆蓋 `sw/models/bert_medium_int8.tflite`，評分用預設的 `MODEL_FILE` 就會讀到。原模型在 git 歷史裡（commit 71f7494 以前）。
+
+### 14.2 工具（`project_tests/model_tools/`）
+
+- `trim_last_layer.cc`：用 TFLM 的 `schema_generated.h` object API（UnPack → 修改 → Pack）改模型。不寫死 op 編號，依圖的結構找：
+  1. 最後一個被 3 個以上 FULLY_CONNECTED 使用的 tensor，就是 L；
+  2. L 的使用者裡，輸出經 RESHAPE / TRANSPOSE 變成 BATCH_MATMUL 第 2 個運算元的 FC（K、V）不動，其他改接 slice；
+  3. 往下游傳遞：輸出 shape 裡第一個等於 125 的維度改成 1。
+- `model_dump.cc`：印出指定範圍的 op（輸入、輸出、shape、量化、小常數的值）。
+- 編譯和使用方法見該目錄的 `README.md`。
+
+### 14.3 驗證
+
+- host model（TFLM 原本的 kernel，關掉 fusion 和 fast ops）：原模型對新模型，200 筆隨機輸入 logits 完全一樣。這證明模型本身等價，不依賴我們的 kernel。
+- host model（我們的 kernel）：
+  - golden 5/5，logits 位元跟原本一樣；
+  - 和原模型比對 400 筆隨機輸入，完全一樣；
+  - fusion 74 組照常生效，`fusion_diff.py` 跳過 181 個 op，PASS。
+- `run_host_test.sh` 全部通過：host_test 785、fast ops 5280、model 469、q8 371，ASan/UBSan 乾淨。
+
+### 14.4 板子
+
+- 5 筆全部 PASS：平均 424.0M（421.6M / 418.0M / 423.0M / 426.4M / 431.0M），5 筆合計 32.61 s。比 13.12 的 469.4M 少 9.7%。
+- 最後一層（op 311 之後）合計從約 51M 降到 7.0M。剩下的主要是：
+  - K、V FC 各約 1.5M（仍算 125 列）；
+  - FFN 兩個 FC 各約 0.7M（只剩 1 列，但 1 MB 的權重仍要整個讀過）；
+  - BMM 約 0.6M；
+  - pooler TANH 約 0.4M。
