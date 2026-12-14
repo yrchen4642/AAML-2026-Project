@@ -14,7 +14,7 @@
 | Opt 3 | requantize 搬進 NPU：bias、requantize、int8 寫回；driver 改用 `RUN_Q8` | 0.783G | – | – | 上板 5/5 PASS（`integration-v2` `ce3525d`），完整 SoC post-route WNS +0.142 ns |
 | Opt 3 + fusion | software：連續的 int8 op 合成一次算（`fusion.cc`），FC、BMM 直接寫出 TRANSPOSE、RESHAPE 之後的排列 | 0.469G | 0.149G | 0.319G | 上板 5/5 PASS（`integration-v2` `71f7494`） |
 | Opt 4 | P = 64：一個 cycle 64 個 MAC | 0.421G | 0.098G | 0.319G | 上板 5/5 PASS（`hw-v2` `7cb9b74`），完整 SoC post-route WNS +0.062 ns |
-| Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass） | 尚待上板 | – | – | simulation 通過，完整 SoC post-route WNS +0.151 ns；LN 還沒用的 firmware 上板 5/5 PASS（420.54M）；driver 還沒寫 |
+| Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass）；driver 是張睿承寫的 | 0.168G | – | – | 上板 5/5 PASS（`integration-v2` `715299a`，含自訂模型），完整 SoC post-route WNS +0.151 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -447,7 +447,19 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - 每一筆都少 0.20–0.21M（−0.048% ~ −0.050%）。Firmware 的 source 和 Opt 4 那次一樣，原因尚待確認。
 - Log 在 integration 資料夾的 `Platform/build/board_logs/`（不在 git 裡）。
 
-**預估：** 目前推測 17 組加上 CPU 的每列計算和 cbo，每筆 inference 從 251.5M 降到 10M 以下，總共約 175M。加上陳彥儒的 softmax 優化約 123M。
+**預估（上板前）：** 目前推測 17 組加上 CPU 的每列計算和 cbo，每筆 inference 從 251.5M 降到 10M 以下，總共約 175M。加上陳彥儒的 softmax 優化約 123M。
+
+**上板（2026-12-14，`integration-v2` `715299a`）：** driver 是張睿承寫的（`npu_layernorm` 和 `fusion.cc` 的 LN_NPU group）。bitstream 是 Opt 4 P = 64 加 Opt 5（WNS +0.151 ns），firmware 也包含 `NPU_README.md` 第 15 節的自訂模型。選單 `t` 五筆都 PASS。host model 上每次 invoke 的 17 組都交給 NPU，沒有 fallback。
+
+| | Opt 4（原本的模型） | Opt 5 + driver（自訂模型） | 差 |
+|---|---|---|---|
+| 五筆平均 | 420.75M | 167.5M | −253.3M（−60.2%） |
+| 五筆合計 | 32.37 s | 12.88 s | −19.49 s |
+
+- 每一筆：167.3M、167.2M、167.4M、167.7M、168.0M。
+- 這個差也包含自訂模型省下的部分。自訂模型在 Opt 4 的 bitstream 上沒有單獨量過，所以分不出兩邊各省多少。
+- profile（sample 0，176.9M）：LN 17 組合計 17.0M，其中 NPU 的三個 pass 3.5M，其他是 cbo、每列 MEAN 的 float 步驟和輸入重疊段的備份。剩下最大的是 FC 84.5M（48%）、MUL 58.3M（幾乎都在 8 組 ATTN 裡）、BMM 12.5M。
+- 細節見 `Platform/sw/project/NPU_README.md` 的 14.9。
 
 ---
 
