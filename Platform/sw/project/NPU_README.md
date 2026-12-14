@@ -657,7 +657,8 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + FC_HEADS、SQD_MEAN 依 mean 共用表 | 513.7M | −34.4% |
 | + BMM #31 不轉置 V、BMM_OUT | 503.9M | −35.6% |
 | + FC 權重只 clean 一次、ATTN 機率直接交給 BMM、V 4×4 區塊轉置 | 487.4M | −37.7% |
-| + residual ADD 用 2D 表（13.12） | **469.4M** | **−40.0%** |
+| + residual ADD 用 2D 表（13.12） | 469.4M | −40.0% |
+| + 自訂模型：最後一層只算 token 0（15） | **424.0M** | **−45.8%** |
 
 BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一版見 13.11）：
 
@@ -671,7 +672,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 | MEAN | 34 | 12.9M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
 | TRANSPOSE / RESHAPE | 32 / 33 | 44k / 39k | 32 個 TRANSPOSE 和 32 個 RESHAPE 都跳過（原本合計 43.4M） |
 
-5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）。
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）。
 
 ### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
 
@@ -846,6 +847,7 @@ inval out
 
 - 任何一步 status 不是 0，或參數不在第 14.2 節的範圍內，就整組交回原本的 CPU 路徑（`fusion.cc` 現在的 LN_TAIL、SQD_MEAN）。
 - BERT 的 17 個 LayerNorm 前面都是 ADD（embedding 的 #6 和 16 個 residual ADD），這個 ADD 的輸出只給 LayerNorm 用，flags 都送 1。沒有 ADD 的 LayerNorm 用 flags = 0、in1 = LayerNorm 的輸入。
+- 第 15 節的自訂模型一樣是 17 組 ADD 加 LayerNorm，每個 ADD 的輸出也只給 LayerNorm 用。差別是最後一層的兩組（ADD #330、#343，前面多一個 `STRIDED_SLICE`，所以 op 編號往後移 1）只有 1 列，送 R = 1。
 
 ### 14.6 Hardware（`ln_engine.v`）
 
@@ -866,7 +868,7 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
 | 3 | 80,748 | 讀 γ、β 256 words + 64,000 個元素 + 寫 16,000 words |
 | 合計 | 225,294 | |
 
-- 目前推測：板子上 AXI 每個 burst 多約 50–60 cycles，每組約 24 萬 cycles，17 組約 4M；加上 CPU 每列的 MEAN、RSQRT、`LN_RD_SUM`、`LN_SET_*` 和 cbo，每筆 inference 從 251.5M 降到 10M 以下，總共約 175M。
+- 目前推測：板子上 AXI 每個 burst 多約 50–60 cycles，每組約 24 萬 cycles，17 組約 4M；加上 CPU 每列的 MEAN、RSQRT、`LN_RD_SUM`、`LN_SET_*` 和 cbo，每筆 inference 從 251.5M 降到 10M 以下，總共約 175M。這是原本模型的估計；第 15 節的自訂模型最後一層的兩組只有 1 列，NPU 的部分變成約 15 組 × 24 萬 ≈ 3.6M，每筆 inference 的總數要等 Opt 4 bitstream 加上自訂模型的 profile 再重算。
 - pass 1 讀 in1 和 pass 3 寫 out 都沒有和元素迴圈重疊，各約 16,000 cycles。之後需要再快時可以讓兩者重疊。
 
 ### 14.8 C model 與測試
@@ -879,3 +881,42 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
   - pass 之間插入 gemm 的 `RUN`：C 正確，X、S、MEAN、RS 不受影響
   - `LN_SET` 打亂順序、只差高位的 idx、funct3 = 5、6
 - **RTL mutant**（手動跑，不在 script 裡）：rounding、S 寫錯列、row ≥ 128 wrap、MUL_C 的 mean 早一個 cycle、SUB 反過來、X 寫錯 lane、不檢查量化參數、idx 只看低位、ADD 關掉時的 bypass 少一個 cycle、讀錯誤回 OK、寫 out 每段從頭讀 X、out 位址算錯、gemm `RUN` 不切回 AXI，都會 FAIL。
+
+## 15. 自訂模型：最後一層只算 token 0
+
+官網允許自訂模型：README 註明，並上傳 `.tflite` 和 `.h`。根目錄 `README.md` 已註明。`.h` 是 build 時從 `.tflite` 自動產生的（`Platform/build/sw/generated/model_data.h`）。
+
+### 15.1 改了什麼
+
+- 分類器只讀最後一層輸出的第 0 個 token：pooler 的 `STRIDED_SLICE`（begin [0,0,0]、end [0,1,512]、shrink axis 1）。
+- 最後一層（layer 7）只有 K、V 需要全部 125 個 token。Q、attention、output projection、兩個 residual ADD、兩個 LayerNorm、FFN 都是逐列運算，第 0 列的結果不受其他列影響。
+- 所以在最後一層的輸入 L（layer 6 的 LayerNorm 輸出）後面插一個 `STRIDED_SLICE`，取 L[:, 0:1, :]，接給 Q FC 和 residual ADD；K、V FC 照舊吃 L。下游 41 個 op 的 tensor shape 從 125 列改成 1 列，RESHAPE 的 shape 常數 [125,512] 換成新的 [1,512]。
+- 權重和量化參數完全沒變，所以對任何輸入，logits 都跟原模型逐位元相同（hidden case 也一樣）。
+- 檔名不變：直接覆蓋 `sw/models/bert_medium_int8.tflite`，評分用預設的 `MODEL_FILE` 就會讀到。原模型在 git 歷史裡（commit 71f7494 以前）。
+
+### 15.2 工具（`project_tests/model_tools/`）
+
+- `trim_last_layer.cc`：用 TFLM 的 `schema_generated.h` object API（UnPack → 修改 → Pack）改模型。不寫死 op 編號，依圖的結構找：
+  1. 最後一個被 3 個以上 FULLY_CONNECTED 使用的 tensor，就是 L；
+  2. L 的使用者裡，輸出經 RESHAPE / TRANSPOSE 變成 BATCH_MATMUL 第 2 個運算元的 FC（K、V）不動，其他改接 slice；
+  3. 往下游傳遞：輸出 shape 裡第一個等於 125 的維度改成 1。
+- `model_dump.cc`：印出指定範圍的 op（輸入、輸出、shape、量化、小常數的值）。
+- 編譯和使用方法見該目錄的 `README.md`。
+
+### 15.3 驗證
+
+- host model（TFLM 原本的 kernel，關掉 fusion 和 fast ops）：原模型對新模型，200 筆隨機輸入 logits 完全一樣。這證明模型本身等價，不依賴我們的 kernel。
+- host model（我們的 kernel）：
+  - golden 5/5，logits 位元跟原本一樣；
+  - 和原模型比對 400 筆隨機輸入，完全一樣；
+  - fusion 74 組照常生效，`fusion_diff.py` 跳過 181 個 op，PASS。
+- `run_host_test.sh` 全部通過：host_test 785、fast ops 5280、model 469、q8 371，ASan/UBSan 乾淨。
+
+### 15.4 板子
+
+- 5 筆全部 PASS：平均 424.0M（421.6M / 418.0M / 423.0M / 426.4M / 431.0M），5 筆合計 32.61 s。比 13.12 的 469.4M 少 9.7%。
+- 最後一層（op 311 之後）合計從約 51M 降到 7.0M。剩下的主要是：
+  - K、V FC 各約 1.5M（仍算 125 列）；
+  - FFN 兩個 FC 各約 0.7M（只剩 1 列，但 1 MB 的權重仍要整個讀過）；
+  - BMM 約 0.6M；
+  - pooler TANH 約 0.4M。
