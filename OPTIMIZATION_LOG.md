@@ -414,6 +414,7 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 
 - `run_host_test.sh`：`npu_model_test` 拿 C model 和 TFLM 的 `AddFunc`、`MulElementwise`、`SubElementwise`、`SquaredDifference` 比：BERT 的參數和大小、120 組隨機參數和形狀、每個限制的兩側，1,137 / 1,137。新增 3 個 C model mutant，都抓到。
 - `run_v2_sim.sh` 的 `ln_tb`：C model 產生的 52 個合法、87 個不合法的 case，S 和 out 每個 byte 都一樣；另外測 AXI stall、SLVERR、pass 之間插 gemm 的 `RUN`、row ≥ 128、不認得的 idx。手動跑 15 個 RTL mutant 全部抓到。
+- 陳彥儒用 host model 匯出的真實資料（2026-12-14）：sample 0、3 和 3 筆隨機輸入，每筆取 op 6、35、329 的 LayerNorm，一共 15 組 125 × 512。C model、RTL（`LN_GOLDEN` 加進 `ln_tb`）的 S1、S2、out，和 CPU 用每列的和算出的 mean、var（1,875 列），都和 TFLM 每個 byte 一樣。
 - `NPU_tb` 改成 funct3 = 0–6 時 funct7[1] 送 0（原本亂數，現在 funct7[1] = 1 是 LN 指令）。
 - RTL simulation 的 cycles（memory model latency 3 cycles，R = 125、C = 512）：pass 1 80,498、pass 2 64,048、pass 3 80,748，合計 225,294。
 

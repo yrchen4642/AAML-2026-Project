@@ -13,12 +13,22 @@
 //     rows·cols/4 行 out 的 words
 // *_lo 是 address 的低 2 bits，用來測 alignment；status 不是 0 時三個 pass 都要回這個 status。
 //
+// 另外可以給陳彥儒從 host model 匯出的 LayerNorm 測資（ln_vectors.py 的輸出，一個目錄一組：
+// add_a、add_b、gamma、beta、mean、rs、x、sqd、out 等 .hex，一行一個 byte，加上 params.txt）。
+// 每組在後面多一個 LND record，答案直接用 TFLM 的結果：S1 = 每列 x 的和、S2 = 每列 sqd 的和、out = out.hex，
+// 不經過 C model。格式和 LN 一樣（lo、seed 都是 0），out 的 words 後面接著資料的 words：
+//   in1 rows·cols/4 行、in2 rows·cols/4 行（flags = 1 才有）、gamma cols/4 行、beta cols/4 行
+// 同一組資料也拿 C model 跑一次，S1、S2、out 和 TFLM 不一樣就印出來並回傳 1。
+//
 // 用法（在 Platform/hw 執行，tb/run_v2_sim.sh 會做）：
 //   g++ -DNPU_SW_EMU -I../sw/project tb/gen_ln_vectors.cc ../sw/project/npu_emu.cc -o gen
-//   ./gen vectors.txt
+//   ./gen vectors.txt [彥儒的 case 目錄 ...]
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #include "npu_cmd.h"
@@ -177,9 +187,203 @@ static Case mk(uint32_t rows, uint32_t cols, uint32_t flags, const Cfg& cfg, boo
   return c;
 }
 
+// ---------------- 陳彥儒的 host model 測資 ----------------
+static int n_gold = 0, gold_err = 0;
+
+static bool read_hex(const std::string& path, std::vector<int8_t>& v) {
+  FILE* f = fopen(path.c_str(), "r");
+  if (!f) {
+    fprintf(stderr, "cannot open %s\n", path.c_str());
+    return false;
+  }
+  v.clear();
+  unsigned b;
+  while (fscanf(f, "%x", &b) == 1) v.push_back((int8_t)(uint8_t)b);
+  fclose(f);
+  return true;
+}
+
+// params.txt：每個 op 一行 "op N KIND: a, b -> y   [...]"，接著幾行 tensor，再一行 key=value
+struct GoldOp {
+  std::string sig;
+  std::vector<std::pair<std::string, long long>> kv;
+  bool has(const char* k) const {
+    for (const auto& p : kv)
+      if (p.first == k) return true;
+    return false;
+  }
+  long long get(const char* k) const {
+    for (const auto& p : kv)
+      if (p.first == k) return p.second;
+    return 0;
+  }
+};
+
+static bool read_params(const std::string& path, std::vector<GoldOp>& ops) {
+  FILE* f = fopen(path.c_str(), "r");
+  if (!f) {
+    fprintf(stderr, "cannot open %s\n", path.c_str());
+    return false;
+  }
+  char line[2048];
+  while (fgets(line, sizeof line, f)) {
+    if (strncmp(line, "op ", 3) == 0) {
+      const char* p = strchr(line + 3, ' ');
+      std::string s = p ? p + 1 : "";
+      const size_t e = s.find("   [");
+      if (e != std::string::npos) s.resize(e);
+      while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) s.pop_back();
+      ops.push_back(GoldOp{s, {}});
+      continue;
+    }
+    // 第一個 token 有 '=' 的那一行才是參數
+    char* tok = strtok(line, " \t\n");
+    if (ops.empty() || !tok || !strchr(tok, '=')) continue;
+    for (; tok; tok = strtok(nullptr, " \t\n")) {
+      char* eq = strchr(tok, '=');
+      if (!eq) continue;
+      ops.back().kv.push_back({std::string(tok, eq), strtoll(eq + 1, nullptr, 10)});
+    }
+  }
+  fclose(f);
+  return true;
+}
+
+// LayerNorm 的 11 個 op 裡 NPU 做的 7 個；輸入的順序要和 NPU 一樣
+static const struct {
+  int         k;
+  int         op;
+  const char* sig;
+  int         left_shift;  // 0：MUL，沒有 left_shift
+} kGoldMap[] = {
+    {0, NPU_LN_OP_ADD, "ADD: add_a, add_b -> x", 20},
+    {2, NPU_LN_OP_SQD, "SQUARED_DIFFERENCE: x, mean -> sqd", 7},
+    {6, NPU_LN_OP_MUL_A, "MUL: rs, gamma -> m12", 0},
+    {7, NPU_LN_OP_MUL_B, "MUL: x, m12 -> m13", 0},
+    {8, NPU_LN_OP_MUL_C, "MUL: mean, m12 -> m14", 0},
+    {9, NPU_LN_OP_SUB, "SUB: beta, m14 -> s15", 20},
+    {10, NPU_LN_OP_ADD_E, "ADD: m13, s15 -> out", 20},
+};
+
+static bool gold_fail(const std::string& dir, const char* what) {
+  fprintf(stderr, "golden %s: %s\n", dir.c_str(), what);
+  ++gold_err;
+  return false;
+}
+
+static void put_words(const std::vector<int8_t>& v) {
+  for (size_t i = 0; i + 3 < v.size(); i += 4)
+    fprintf(out, "%08x\n", (uint32_t)(uint8_t)v[i] | (uint32_t)(uint8_t)v[i + 1] << 8 |
+                               (uint32_t)(uint8_t)v[i + 2] << 16 | (uint32_t)(uint8_t)v[i + 3] << 24);
+}
+
+static bool emit_gold(const std::string& dir) {
+  std::vector<GoldOp> ops;
+  if (!read_params(dir + "/params.txt", ops)) return gold_fail(dir, "no params.txt");
+  if (ops.size() != 11) return gold_fail(dir, "params.txt does not list 11 ops");
+
+  Cfg cfg;
+  memset(&cfg, 0, sizeof cfg);
+  for (const auto& m : kGoldMap) {
+    const GoldOp& g = ops[m.k];
+    if (g.sig != m.sig) {
+      fprintf(stderr, "golden %s: op %d is \"%s\", expected \"%s\"\n", dir.c_str(), m.k, g.sig.c_str(), m.sig);
+      ++gold_err;
+      return false;
+    }
+    if (g.get("activation_min") != -128 || g.get("activation_max") != 127)
+      return gold_fail(dir, "activation range is not [-128, 127]");
+    if (m.left_shift && g.get("left_shift") != m.left_shift) return gold_fail(dir, "unexpected left_shift");
+    int32_t* f = cfg.q[m.op];
+    f[NPU_LN_F_IN1_OFS] = (int32_t)g.get("input1_offset");
+    f[NPU_LN_F_IN2_OFS] = (int32_t)g.get("input2_offset");
+    f[NPU_LN_F_OUT_OFS] = (int32_t)g.get("output_offset");
+    f[NPU_LN_F_OUT_MULT] = (int32_t)g.get("output_multiplier");
+    f[NPU_LN_F_OUT_SHIFT] = (int32_t)g.get("output_shift");
+    if (m.left_shift) {
+      if (!g.has("input1_multiplier") || !g.has("input2_multiplier"))
+        return gold_fail(dir, "missing input multipliers");
+      f[NPU_LN_F_IN1_MULT] = (int32_t)g.get("input1_multiplier");
+      f[NPU_LN_F_IN1_SHIFT] = (int32_t)g.get("input1_shift");
+      f[NPU_LN_F_IN2_MULT] = (int32_t)g.get("input2_multiplier");
+      f[NPU_LN_F_IN2_SHIFT] = (int32_t)g.get("input2_shift");
+    }
+  }
+
+  std::vector<int8_t> add_a, add_b, gam, bet, mean, rs, x, sqd, o;
+  const char* names[] = {"add_a", "add_b", "gamma", "beta", "mean", "rs", "x", "sqd", "out"};
+  std::vector<int8_t>* vecs[] = {&add_a, &add_b, &gam, &bet, &mean, &rs, &x, &sqd, &o};
+  for (int i = 0; i < 9; ++i)
+    if (!read_hex(dir + "/" + names[i] + ".hex", *vecs[i])) return gold_fail(dir, "missing .hex file");
+  const uint32_t R = (uint32_t)mean.size(), C = gam.size() ? (uint32_t)gam.size() : 1, N = R * C;
+  if (R < 1 || R > 128 || C < 4 || C > 512 || C % 4) return gold_fail(dir, "shape outside the NPU limits");
+  if (rs.size() != R || bet.size() != C || add_a.size() != N || add_b.size() != N || x.size() != N ||
+      sqd.size() != N || o.size() != N)
+    return gold_fail(dir, "file sizes do not match R x C");
+
+  // TFLM 的答案
+  std::vector<int32_t> s1(R, 0), s2(R, 0);
+  for (uint32_t r = 0; r < R; ++r)
+    for (uint32_t c = 0; c < C; ++c) {
+      s1[r] += x[r * C + c];
+      s2[r] += sqd[r * C + c];
+    }
+
+  // C model 用同一組資料跑一次
+  Buf in1(N), in2(N), outb(N), g(C), b(C);
+  memcpy(in1.at(0), add_a.data(), N);
+  memcpy(in2.at(0), add_b.data(), N);
+  memcpy(g.at(0), gam.data(), C);
+  memcpy(b.at(0), bet.data(), C);
+  npu_ln_set_ptr(NPU_LN_IN1, in1.at(0));
+  npu_ln_set_ptr(NPU_LN_IN2, in2.at(0));
+  npu_ln_set_ptr(NPU_LN_OUT, outb.at(0));
+  npu_ln_set_ptr(NPU_LN_GAMMA, g.at(0));
+  npu_ln_set_ptr(NPU_LN_BETA, b.at(0));
+  npu_ln_set(NPU_LN_ROWS, (int32_t)R);
+  npu_ln_set(NPU_LN_COLS, (int32_t)C);
+  npu_ln_set(NPU_LN_FLAGS, 1);
+  for (int op = 0; op < NPU_LN_NUM_OPS; ++op)
+    for (int f = 0; f < NPU_LN_NUM_FIELDS; ++f) npu_ln_set(NPU_LN_Q(op, f), cfg.q[op][f]);
+  int bad_s1 = 0, bad_s2 = 0, bad_out = 0;
+  if (npu_ln_run(1) != NPU_STATUS_OK) return gold_fail(dir, "C model rejected the parameters");
+  for (uint32_t r = 0; r < R; ++r) {
+    bad_s1 += (int32_t)npu_ln_rd_sum((int)r) != s1[r];
+    npu_ln_set_mean((int)r, mean[r]);
+  }
+  npu_ln_run(2);
+  for (uint32_t r = 0; r < R; ++r) {
+    bad_s2 += (int32_t)npu_ln_rd_sum((int)r) != s2[r];
+    npu_ln_set_rs((int)r, rs[r]);
+  }
+  npu_ln_run(3);
+  for (uint32_t i = 0; i < N; ++i) bad_out += outb.at(0)[i] != o[i];
+  if (bad_s1 || bad_s2 || bad_out) {
+    fprintf(stderr, "golden %s: C model differs from TFLM: S1 %d rows, S2 %d rows, out %d bytes\n",
+            dir.c_str(), bad_s1, bad_s2, bad_out);
+    ++gold_err;
+  }
+
+  fprintf(out, "LND %x %x 1 0 0 0 0 0 0 0\n", R, C);
+  fprintf(out, "Q");
+  for (int op = 0; op < NPU_LN_NUM_OPS; ++op)
+    for (int f = 0; f < NPU_LN_NUM_FIELDS; ++f) fprintf(out, " %x", (uint32_t)cfg.q[op][f]);
+  fprintf(out, "\n");
+  for (uint32_t r = 0; r < R; ++r) fprintf(out, "%02x %02x\n", (uint8_t)mean[r], (uint8_t)rs[r]);
+  for (uint32_t r = 0; r < R; ++r) fprintf(out, "%08x\n", (uint32_t)s1[r]);
+  for (uint32_t r = 0; r < R; ++r) fprintf(out, "%08x\n", (uint32_t)s2[r]);
+  put_words(o);
+  put_words(add_a);
+  put_words(add_b);
+  put_words(gam);
+  put_words(bet);
+  ++n_gold;
+  return true;
+}
+
 int main(int argc, char** argv) {
-  if (argc != 2) {
-    fprintf(stderr, "usage: %s vectors.txt\n", argv[0]);
+  if (argc < 2) {
+    fprintf(stderr, "usage: %s vectors.txt [golden case dir ...]\n", argv[0]);
     return 1;
   }
   out = fopen(argv[1], "w");
@@ -253,7 +457,12 @@ int main(int argc, char** argv) {
     emit(mk(5, 20, 1, cfg));
   }
 
+  // 陳彥儒的 host model 測資
+  for (int i = 2; i < argc; ++i) emit_gold(argv[i]);
+
   fclose(out);
-  printf("gen_ln_vectors: %d accepted cases, %d rejected cases\n", n_ok, n_bad);
-  return 0;
+  printf("gen_ln_vectors: %d accepted cases, %d rejected cases", n_ok, n_bad);
+  if (argc > 2) printf(", %d host model cases (C model %s TFLM)", n_gold, gold_err ? "DIFFERS FROM" : "matches");
+  printf("\n");
+  return gold_err ? 1 : 0;
 }

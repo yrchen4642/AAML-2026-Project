@@ -14,6 +14,8 @@
 //   - AXI 出錯（R 或 B 回 SLVERR）回 status 1，之後重跑要正常；pass 3 寫出錯時 X 已經改了，要從 pass 1 重來
 //   - pass 之間插入 gemm 的 RUN：AXI master 切換正確、C 正確，LN 的 X、S、MEAN、RS 不受影響；
 //     LN_RUN 不動 READ_CNT 的 counters
+// LND 的 case 是陳彥儒從 host model 匯出的真實資料：in1、in2、gamma、beta 從檔案讀進 memory，
+// S1、S2、out 的答案直接是 TFLM 的結果（不經過 C model），一半的 case 開 AXI stall。
 // 用法：vvp ln_tb.vvp +vectors=<gen_ln_vectors 的輸出>
 module ln_tb;
 
@@ -633,9 +635,43 @@ module ln_tb;
                 xs_byte(v);
                 mem_wbyte(cur_b + i, v);
             end
+            fill_guard;
+        end
+    endtask
+
+    // out 和前後各 4 個 words 先填 sentinel，沒寫到或寫到範圍外都看得出來
+    task fill_guard;
+        integer i;
+        begin
             o_salt = $random(seed);
             for (i = widx(cur_out) - 4; i < widx(cur_out) + cur_n / 4 + 4; i = i + 1)
                 mem[i] = sentinel(BASE + 4 * i);
+        end
+    endtask
+
+    // LND：資料的 words 接在 out 後面（in1、ADD 開著才有 in2、gamma、beta），address 都 word aligned
+    task load_gold;
+        integer i;
+        reg [31:0] w;
+        begin
+            for (i = 0; i < cur_n / 4; i = i + 1) begin
+                code = $fscanf(fd, "%h\n", w);
+                mem[widx(cur_in1) + i] = w;
+            end
+            if (cur_add)
+                for (i = 0; i < cur_n / 4; i = i + 1) begin
+                    code = $fscanf(fd, "%h\n", w);
+                    mem[widx(cur_in2) + i] = w;
+                end
+            for (i = 0; i < cur_cols / 4; i = i + 1) begin
+                code = $fscanf(fd, "%h\n", w);
+                mem[widx(cur_g) + i] = w;
+            end
+            for (i = 0; i < cur_cols / 4; i = i + 1) begin
+                code = $fscanf(fd, "%h\n", w);
+                mem[widx(cur_b) + i] = w;
+            end
+            fill_guard;
         end
     endtask
 
@@ -877,6 +913,8 @@ module ln_tb;
     integer     n_ok;
     integer     n_bad;
     integer     n_fault;
+    integer     n_gold;
+    reg         v_gold;         // 1：LND，資料和答案來自 host model
     integer     case_no;
 
     function [31:0] word_ofs;
@@ -913,7 +951,7 @@ module ln_tb;
             cur_g    = G_AREA   + v_lo[3] + ((v_status == 32'd0) ? word_ofs(0) : 32'd0);
             cur_b    = B_AREA   + v_lo[4] + ((v_status == 32'd0) ? word_ofs(0) : 32'd0);
             // BERT 大小用固定 latency 的 memory，印出 cycles
-            stall_mode = (cur_n >= 32768) ? 0 : (case_no % 2);
+            stall_mode = v_gold ? (n_gold % 2) : ((cur_n >= 32768) ? 0 : (case_no % 2));
             case_no    = case_no + 1;
 
             if (v_status != 32'd0) begin
@@ -934,7 +972,10 @@ module ln_tb;
                     code = $fscanf(fd, "%h\n", e_s2[i]);
                 for (i = 0; i < cur_n / 4; i = i + 1)
                     code = $fscanf(fd, "%h\n", e_out[i]);
-                fill_ln(v_seed);
+                if (v_gold)
+                    load_gold;
+                else
+                    fill_ln(v_seed);
                 send_sets;
 
                 rd1   = (cur_add ? 2 : 1) * cur_n / 4;
@@ -980,7 +1021,7 @@ module ln_tb;
                 ln_run(3, 32'd0, rd3, wr3);
                 lat3 = run_lat;
                 check_out;
-                if (cur_n >= 32768)
+                if (cur_n >= 32768 && !v_gold)
                     $display("NOTE: R=%0d C=%0d add=%0d: pass 1 %0d + pass 2 %0d + pass 3 %0d = %0d cycles",
                              cur_rows, cur_cols, cur_add, lat1, lat2, lat3, lat1 + lat2 + lat3);
                 n_ok = n_ok + 1;
@@ -1055,6 +1096,8 @@ module ln_tb;
         n_ok           = 0;
         n_bad          = 0;
         n_fault        = 0;
+        n_gold         = 0;
+        v_gold         = 1'b0;
         case_no        = 0;
 
         if (!$value$plusargs("vectors=%s", vec_path)) begin
@@ -1083,6 +1126,11 @@ module ln_tb;
                         bad_pass(32'h8000_0001);
                         bad_pass(32'hFFFF_FFFF);
                     end
+                end else if (v_tag == "LND") begin
+                    v_gold = 1'b1;
+                    ln_case;
+                    v_gold = 1'b0;
+                    n_gold = n_gold + 1;
                 end else begin
                     $display("FAIL: unknown tag %0s", v_tag);
                     failures = failures + 1;
@@ -1097,8 +1145,8 @@ module ln_tb;
             failures = failures + 1;
         end
         if (failures == 0)
-            $display("PASS: %0d LN cases (%0d rejected), %0d AXI faults, %0d gemm RUNs between passes, %0d instructions",
-                     n_ok + n_bad, n_bad, n_fault, gemm_runs, ops);
+            $display("PASS: %0d LN cases (%0d rejected, %0d host model), %0d AXI faults, %0d gemm RUNs between passes, %0d instructions",
+                     n_ok + n_bad, n_bad, n_gold, n_fault, gemm_runs, ops);
         else
             $display("FAILED: %0d failures", failures);
         $finish;

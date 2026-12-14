@@ -4,6 +4,8 @@
 #   2. dot_array_tb（P = 32、64、4）、axi_read_engine_tb、axi_write_engine_tb、requant_unit_tb（Opt 3）
 #   3. NPU_tb（v2 interface 和 Opt 3 的 RUN_Q8，含 C model 測資）
 #   4. ln_tb（Opt 5 的 LayerNorm，C model 測資由 gen_ln_vectors 產生）
+#      LN_GOLDEN=<陳彥儒的 ln_vectors 目錄> 時另外加上 host model 匯出的真實資料（不在 repo 裡，15 組約多 30 分鐘）：
+#      C model 先和 TFLM 比，ln_tb 再拿 RTL 和 TFLM 的結果比
 # 產生的檔案放在 $OUT（預設 /tmp/npu_v2_sim），不會留在 repo 裡。
 set -e
 OUT=${OUT:-/tmp/npu_v2_sim}
@@ -49,7 +51,13 @@ vvp -n "$OUT/NPU_tb.vvp" +vectors="$OUT/npu_v2_vectors.txt" > "$OUT/NPU_tb.log"
 check NPU_tb "$OUT/NPU_tb.log"
 
 g++ -std=c++11 -O2 -Wall -Wextra -DNPU_SW_EMU -I$SW tb/gen_ln_vectors.cc $SW/npu_emu.cc -o "$OUT/gen_ln_vectors"
-"$OUT/gen_ln_vectors" "$OUT/ln_vectors.txt" | grep -v "^\[NPU EMU\]"
+GOLD=""
+if [ -n "${LN_GOLDEN:-}" ]; then
+  GOLD=$(ls -d "$LN_GOLDEN"/*/ln_op*)
+fi
+"$OUT/gen_ln_vectors" "$OUT/ln_vectors.txt" $GOLD > "$OUT/gen_ln_vectors.log" ||
+  { grep -v "^\[NPU EMU\]" "$OUT/gen_ln_vectors.log"; echo "gen_ln_vectors: FAILED"; exit 1; }
+grep -v "^\[NPU EMU\]" "$OUT/gen_ln_vectors.log"
 iverilog -g2005 -o "$OUT/ln_tb.vvp" tb/ln_tb.v $V2
 vvp -n "$OUT/ln_tb.vvp" +vectors="$OUT/ln_vectors.txt" > "$OUT/ln_tb.log"
 grep "^NOTE" "$OUT/ln_tb.log" || true

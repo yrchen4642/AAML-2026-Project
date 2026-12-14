@@ -881,6 +881,10 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
   - R 或 B 回 SLVERR 時 status 1，重跑正常（pass 3 寫出錯時從 pass 1 重來）
   - pass 之間插入 gemm 的 `RUN`：C 正確，X、S、MEAN、RS 不受影響
   - `LN_SET` 打亂順序、只差高位的 idx、funct3 = 5、6
+- **host model 的真實資料**（2026-12-14，陳彥儒用 host model 匯出，不在 repo 裡）：sample 0、3 和 3 筆隨機輸入（mask 分別是 prefix、隨機、全 0），每筆取 op 6、35、329 開頭的 LayerNorm，一共 15 組 125 × 512。每組有 add_a、add_b、gamma、beta、每列的 mean、rs，和 11 個 op 每一步的輸出，參數是 TFLM Prepare 算出的值。
+  - C model：S1、S2 和 out 都和 TFLM 一樣。
+  - CPU 的 mean、var：用每列的和呼叫 `fast_mean_quantize`，1,875 列都和 TFLM 的兩個 MEAN 一樣，所以 driver 照第 14.5 節的流程算就對。
+  - RTL：`LN_GOLDEN=<目錄> bash tb/run_v2_sim.sh` 會把這 15 組加進 `ln_tb`（`LND` case），答案直接用 TFLM 的結果，S1、S2、out 每個 byte 都一樣，其中一半開 AXI stall。這 15 組約多 30 分鐘。
 - **RTL mutant**（手動跑，不在 script 裡）：rounding、S 寫錯列、row ≥ 128 wrap、MUL_C 的 mean 早一個 cycle、SUB 反過來、X 寫錯 lane、不檢查量化參數、idx 只看低位、ADD 關掉時的 bypass 少一個 cycle、讀錯誤回 OK、寫 out 每段從頭讀 X、out 位址算錯、gemm `RUN` 不切回 AXI，都會 FAIL。
 
 ### 14.9 driver 實作與上板結果
