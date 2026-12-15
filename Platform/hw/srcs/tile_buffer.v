@@ -4,7 +4,8 @@
 // 由 P/4 個 32-bit 寬的 RAM 並排組成，slot s 放 entry 的 [32s +: 32]（little-endian，lane 4s..4s+3）。
 // 寫入：AXI 每個 beat 是一個 32-bit word，只寫 wr_slot_i 那一塊。P = 4 時只有一塊，wr_slot_i 不看。
 // 讀取：一次讀整個 entry，registered read，rd_addr_i 的下一個 cycle 拿到 rd_data_o。
-// gemm_engine 寫完才開始讀，同一個 buffer 不會同時讀寫。
+// A buffer 寫完才開始讀。B buffer 分兩個 bank（v3），同時讀寫時一定是不同的 bank，
+// 所以同一個 entry 不會同時讀寫。
 module tile_buffer #(
     parameter P     = 32,                       // entry 的 bytes 數，4–64
     parameter DEPTH = 2304

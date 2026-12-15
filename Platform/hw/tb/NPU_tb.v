@@ -8,9 +8,13 @@
 //   - AXI protocol：VALID 之後訊號不變、不跨 4 KiB、WLAST 位置、RUN 以外沒有 request
 //   - 每次 RUN 讀的 beats 剛好 M·K4/4 + N·K4/4、寫的 beats 剛好 N·M，位址都在 A/B/C 的範圍內
 //   - C 的每一列之間（ldc > M）和前後的 words 不能被動到
-//   - READ_CNT：每次 RUN 前後讀 4 個 phase counter，要等於 tb 從 gemm_engine 的 state 自己數的值；
+//   - READ_CNT：每次 RUN 前後讀 4 個 phase counter，要等於 tb 從 gemm_engine 的 phase_o 自己數的值；
 //     4 個 phase 加起來 + 固定的 overhead = RUN 的 latency；COMPUTE 每個 token 剛好 M·E + dot_array latency + 2；
 //     PARAM_ERR 的 RUN 不能動到 counter
+// v3 Opt A（讀 B、算、寫 C 重疊）另外檢查：
+//   - gemm_engine 裡讀、算、寫的順序：token t 讀完才算、算完才寫；token t 的 B 要等 t-2 算完才讀，
+//     t 要等 t-2 寫回完才算（B、C 都是兩個 bank）；phase_o 每個 cycle 最多一個
+//   - AXI 出錯時寫了幾個 token 會看時間，C 只檢查實際寫了的那幾列，其他位置不能被動到
 // Opt 3（funct7 = 1 的 SET_BIAS/SET_QM/SET_QO/RUN_Q8）另外檢查：
 //   - int8 的 C 和 tb 自己照 gemmlowp 寫的 requantize（64-bit 算、除法向 0 截斷）bit-exact，也和 C model 測資一樣
 //   - WSTRB 寫 byte：C 前後、列和列之間同一個 word 裡的其他 bytes 不能被動到，RUN 的 WSTRB 一定是 1111
@@ -528,8 +532,8 @@ module NPU_tb;
     endtask
 
     // ---------------- phase cycle counters ----------------
-    // ref_cnt 是 tb 從 gemm_engine 的 state 自己數的：A_START/A_RUN（加上 BIAS_START/BIAS_RUN）、B_START/B_RUN、
-    // COMPUTE、C_START/C_RUN。
+    // ref_cnt 是 tb 從 gemm_engine 的 phase_o 自己數的（v3 之後 phase 由讀、算、寫的進度決定，定義見 gemm_engine.v），
+    // 確認 NPU.v 的 counter 和 READ_CNT 接對；phase 的定義由 check_cnts 的總和和 COMPUTE 檢查。
     reg [31:0] ref_cnt  [0:3];
     reg [31:0] cnt_pre  [0:3];
     reg [31:0] cnt_post [0:3];
@@ -539,13 +543,39 @@ module NPU_tb;
 
     always @(posedge clk) begin
         if (rst_n) begin
-            case (dut.u_gemm_engine.state_r)
-                4'd1, 4'd2, 4'd9, 4'd10: ref_cnt[0] <= ref_cnt[0] + 32'd1;
-                4'd3, 4'd4: ref_cnt[1] <= ref_cnt[1] + 32'd1;
-                4'd5:       ref_cnt[2] <= ref_cnt[2] + 32'd1;
-                4'd6, 4'd7: ref_cnt[3] <= ref_cnt[3] + 32'd1;
-                default: ;
-            endcase
+            if (dut.u_gemm_engine.phase_o[0]) ref_cnt[0] <= ref_cnt[0] + 32'd1;
+            if (dut.u_gemm_engine.phase_o[1]) ref_cnt[1] <= ref_cnt[1] + 32'd1;
+            if (dut.u_gemm_engine.phase_o[2]) ref_cnt[2] <= ref_cnt[2] + 32'd1;
+            if (dut.u_gemm_engine.phase_o[3]) ref_cnt[3] <= ref_cnt[3] + 32'd1;
+            if (dut.u_gemm_engine.phase_o[0] + dut.u_gemm_engine.phase_o[1] +
+                dut.u_gemm_engine.phase_o[2] + dut.u_gemm_engine.phase_o[3] > 1) begin
+                $display("FAIL t=%0t: gemm_engine phase_o = %b", $time, dut.u_gemm_engine.phase_o);
+                failures = failures + 1;
+            end
+        end
+    end
+
+    // v3：讀、算、寫的順序（ld_n_r、cp_n_r、wr_n_r 是各自完成的 token 數，也是正在做的 token）
+    always @(posedge clk) begin
+        if (rst_n) begin
+            if (dut.u_gemm_engine.b_wr_en && dut.u_gemm_engine.cp_busy_r &&
+                dut.u_gemm_engine.ld_n_r == dut.u_gemm_engine.cp_n_r + 13'd2) begin
+                $display("FAIL t=%0t: B bank of token %0d overwritten while it is computed", $time, dut.u_gemm_engine.cp_n_r);
+                failures = failures + 1;
+            end
+            if ((|dut.u_gemm_engine.c_lane_we) && dut.u_gemm_engine.wr_busy_r &&
+                dut.u_gemm_engine.cp_n_r == dut.u_gemm_engine.wr_n_r + 13'd2) begin
+                $display("FAIL t=%0t: C bank of token %0d overwritten while it is written back", $time, dut.u_gemm_engine.wr_n_r);
+                failures = failures + 1;
+            end
+            if (dut.u_gemm_engine.issue && dut.u_gemm_engine.ld_n_r <= dut.u_gemm_engine.cp_n_r) begin
+                $display("FAIL t=%0t: token %0d computed before its B is loaded", $time, dut.u_gemm_engine.cp_n_r);
+                failures = failures + 1;
+            end
+            if (dut.u_gemm_engine.wr_busy_r && dut.u_gemm_engine.cp_n_r <= dut.u_gemm_engine.wr_n_r) begin
+                $display("FAIL t=%0t: token %0d written back before it is computed", $time, dut.u_gemm_engine.wr_n_r);
+                failures = failures + 1;
+            end
         end
     end
 
@@ -576,7 +606,8 @@ module NPU_tb;
     endtask
 
     // RUN 前後的差。PARAM_ERR：4 個都不變。其他：加起來 + RUN_OVH = latency。
-    // status 0：COMPUTE 剛好 N·(M·E + dot_lat + 2)（RUN_Q8 再加 RQ_LAT），其他 3 個不能少於理想的 beats 數。
+    // status 0：COMPUTE 剛好 N·(M·E + dot_lat + 2)（RUN_Q8 再加 RQ_LAT）；LOAD_A 不能少於 beats 數；
+    // LOAD_B、WRITE_C 在 v3 會和 COMPUTE 重疊，只檢查藏不掉的部分：第一個 token 的 B、最後一個 token 的寫回。
     function integer bias_beats;
         input integer dummy;
         begin
@@ -585,20 +616,22 @@ module NPU_tb;
     endfunction
 
     // WRITE_C 的 W beats：RUN 是 N·M；RUN_Q8 每個 token 寫 ceil(((C + n·ldc) mod 4 + M) / 4) 個 words
+    function integer row_beats;
+        input integer n;
+        reg [31:0] row;
+        begin
+            row       = cur_c + n * cur_ldc;
+            row_beats = cur_q8 ? (row[1:0] + cur_m + 3) / 4 : cur_m;
+        end
+    endfunction
+
     function integer wr_beats;
         input integer dummy;
         integer n;
-        reg [31:0] row;
         begin
-            if (cur_q8) begin
-                wr_beats = 0;
-                for (n = 0; n < cur_n; n = n + 1) begin
-                    row      = cur_c + n * cur_ldc;
-                    wr_beats = wr_beats + (row[1:0] + cur_m + 3) / 4;
-                end
-            end else begin
-                wr_beats = cur_n * cur_m;
-            end
+            wr_beats = 0;
+            for (n = 0; n < cur_n; n = n + 1)
+                wr_beats = wr_beats + row_beats(n);
         end
     endfunction
 
@@ -639,7 +672,7 @@ module NPU_tb;
                                  m, k, n, cur_q8, d_cp, n * (m * e + dot_lat + 2 + (cur_q8 ? RQ_LAT : 0)));
                         failures = failures + 1;
                     end
-                    if (d_la < m * k4 / 4 + bias_beats(0) || d_lb < n * k4 / 4 || d_wc < wr_beats(0)) begin
+                    if (d_la < m * k4 / 4 + bias_beats(0) || d_lb < k4 / 4 || d_wc < row_beats(n - 1)) begin
                         $display("FAIL M=%0d K=%0d N=%0d: LOAD_A %0d LOAD_B %0d WRITE_C %0d below the beat counts",
                                  m, k, n, d_la, d_lb, d_wc);
                         failures = failures + 1;
@@ -1383,6 +1416,20 @@ module NPU_tb;
             good_run(rand_addr(A_AREA), rand_addr(B_AREA), rand_addr(C_AREA), rm, rk, rn, rldc, rao, rbo);
         end
 
+        // 3b. v3 的重疊：算比讀 B 短很多（等 B）、寫回比算長（stall 時等 C bank）、和 BERT FC 一樣的比例；
+        //     N = 5、6 讓兩個 bank 各輪到好幾次。RUN 和 RUN_Q8 都跑，全速與隨機 stall。
+        for (i = 0; i < 4; i = i + 1) begin
+            stall_mode = i % 2;
+            good_run(A_AREA, B_AREA, C_AREA, 1, 2048, 5, 1, 3, -7);
+            good_run(A_AREA, B_AREA, C_AREA, 256, 4, 5, 256, -5, 9);
+            good_run(A_AREA, B_AREA, C_AREA, 64, 512, 6, 64, -128, 128);
+            q8_params(1'b1, 32'h4000_0000, -7, 5, -128, 127);
+            good_q8(C_AREA + 1, 1, 2048, 5, 3, 3, -7);
+            good_q8(C_AREA + 3, 255, 3, 5, 257, -5, 9);
+            good_q8(C_AREA + 2, 64, 512, 6, 64, -128, 128);
+            cur_q8 = 1'b0;
+        end
+
         // 4. C model 的測資：bit-exact 的 C 和 status 2 的判斷
         if ($value$plusargs("vectors=%s", vec_path))
             run_vectors;
@@ -1408,19 +1455,20 @@ module NPU_tb;
                 0: begin fault_rd_pos = 0;   rows = 0; end      // LOAD_A 第一個 beat
                 1: begin fault_rd_pos = 599; rows = 0; end      // LOAD_A 最後一個 beat
                 2: begin fault_rd_pos = 600; rows = 0; end      // token 0 的 B 第一個 beat
-                3: begin fault_rd_pos = 644; rows = 2; end      // token 2 的 B 最後一個 beat
-                4: begin fault_wr_burst = 0; rows = 1; end      // token 0 的 BRESP
+                3: begin fault_rd_pos = 644; rows = 1; end      // token 2 的 B 最後一個 beat（token 0 算完才讀，這時 token 0 在寫）
+                4: begin fault_wr_burst = 0; rows = 1; end      // token 0 的 BRESP（這時 token 1 在算、token 2 在讀）
                 default: begin fault_wr_burst = 2; rows = 3; end // 最後一個 token 的 BRESP
             endcase
             ar0 = ar_count;
             aw0 = aw_count;
             issue_run(cur_a, cur_b, cur_c, cur_m, cur_k, cur_n, cur_ldc, cur_ao, cur_bo, st);
             expect_eq("RUN status with AXI error", st, 1);
-            if (aw_count - aw0 != rows) begin
+            // case 3：出錯前 token 1 也可能已經算完開始寫（看讀 B 的 latency），所以允許多一個 token
+            if (aw_count - aw0 < rows || aw_count - aw0 > rows + (t == 3 ? 1 : 0)) begin
                 $display("FAIL: AXI error case %0d issued %0d AW, expected %0d", t, aw_count - aw0, rows);
                 failures = failures + 1;
             end
-            check_c(rows, 1'b0);
+            check_c(aw_count - aw0, 1'b0);
             fault_rd_pos   = -1;
             fault_wr_burst = -1;
             run_and_check(1'b0);                                // 錯誤之後下一次 RUN 要正常
@@ -1584,18 +1632,18 @@ module NPU_tb;
                 0: begin fault_rd_pos = 0;   rows = 0; end      // bias 第一個 beat
                 1: begin fault_rd_pos = 39;  rows = 0; end      // bias 最後一個 beat
                 2: begin fault_rd_pos = 40;  rows = 0; end      // LOAD_A 第一個 beat
-                3: begin fault_rd_pos = 684; rows = 2; end      // token 2 的 B 最後一個 beat
+                3: begin fault_rd_pos = 684; rows = 1; end      // token 2 的 B 最後一個 beat
                 4: begin fault_wr_burst = 0; rows = 1; end      // token 0 的 BRESP
                 default: begin fault_wr_burst = 2; rows = 3; end // 最後一個 token 的 BRESP
             endcase
             aw0 = aw_count;
             issue_run(cur_a, cur_b, cur_c, cur_m, cur_k, cur_n, cur_ldc, cur_ao, cur_bo, st);
             expect_eq("RUN_Q8 status with AXI error", st, 1);
-            if (aw_count - aw0 != rows) begin
+            if (aw_count - aw0 < rows || aw_count - aw0 > rows + (t == 3 ? 1 : 0)) begin
                 $display("FAIL: RUN_Q8 AXI error case %0d issued %0d AW, expected %0d", t, aw_count - aw0, rows);
                 failures = failures + 1;
             end
-            check_c(rows, 1'b0);
+            check_c(aw_count - aw0, 1'b0);
             fault_rd_pos   = -1;
             fault_wr_burst = -1;
             run_and_check(1'b0);                                // 錯誤之後下一次 RUN_Q8 要正常

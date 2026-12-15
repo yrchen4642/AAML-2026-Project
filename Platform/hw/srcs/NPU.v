@@ -22,7 +22,8 @@
 // funct3 = 3、5、6、7 不管 funct7 都一樣，所以 SET_A/B/C/MK/NL/OFS 兩種 RUN 共用。
 //
 // 4 個 32-bit phase cycle counter：0 LOAD_A、1 LOAD_B、2 COMPUTE、3 WRITE_C。
-// gemm_engine 在哪個 phase 就加哪一個，跨 RUN 一直累加，只有 rst_n 會清 0，software 取前後的差。
+// gemm_engine 每個 cycle 報一個 phase（v3 讀、算、寫重疊之後的定義見 gemm_engine.v），報哪個就加哪一個，
+// 跨 RUN 一直累加，只有 rst_n 會清 0，software 取前後的差。
 //
 // RUN 先用完整 32 bits 檢查參數，規則和 npu_emu.cc 的 params_ok 一樣：
 //   1 ≤ M ≤ 256、1 ≤ K ≤ 2048、M·K4 ≤ 65536、1 ≤ N ≤ 4096、M ≤ ldc ≤ 4096、

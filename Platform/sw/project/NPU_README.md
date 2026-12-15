@@ -73,7 +73,8 @@ NPU 裡有 4 個 32-bit counter，分別記 NPU 花在每個 phase 的 cycle 數
 | 其他 | – | 讀到 0，rs1 用完整 32 bits 判斷 |
 
 - **一直累加**：每個 counter 只在 NPU 處於那個 phase 時加 1，所有 RUN 一直加上去。只有 board reset 會清成 0，`SET_*`、`RUN`、`READ_CNT` 都不會清。
-- **不算在內的 cycle**：每次 RUN 開頭的參數檢查和結尾回傳 status 的幾個 cycle。回傳 `PARAM_ERR` 的 RUN 不會進任何 phase，counter 不變。AXI error 的 RUN 記到出錯為止。
+- **不算在內的 cycle**：每次 RUN 開頭的參數檢查和結尾回傳 status 的幾個 cycle。回傳 `PARAM_ERR` 的 RUN 不會進任何 phase，counter 不變。AXI error 的 RUN 記到回傳 status 為止（v3 出錯後要等還在進行的讀寫結束，見第 16 節）。
+- **v3 之後**：讀 B、算、寫 C 會重疊，LOAD_B 和 WRITE_C 改成記「沒在算、在等 B」和「沒在算、在等寫回」的 cycle，見 16.5。表格裡的說明是 v2 的意思。
 - **讀的時機**：RUN 是 blocking，CPU 只會在兩次 RUN 之間讀到 counter，讀的時候值不會變。`READ_CNT` 不影響 `SET_*` 存的值。
 - **會繞回去**：65 MHz 下 2³² cycles 大約 66 秒。要在每個 op（例如一次 `npu_fc_int8`）前後各讀一次，用 `uint32_t` 相減，再加進 `uint64_t` 的總數。不要整筆 inference 只讀頭尾。
 
@@ -113,6 +114,7 @@ K4 = K 往上取到 4 的倍數。每個值都用完整 32 bits 比較，例如 
 | ldc | M ~ 4096 | C 一列至少要放得下 M 個結果 |
 | a_off、b_off | -128 ~ 128 | TFLM 的 offset 是 `-zero_point`，範圍 [-127, 128]，加上 int8 之後還是 9-bit signed |
 | 對齊 | A、B、C 的 address 都是 word 對齊 | |
+| B 和 C | N 個 B 向量的範圍和 C 寫到的範圍不能重疊 | v3 寫回 token t 時可能還在讀 t + 1、t + 2 的 B（第 16 節），hardware 不檢查 |
 
 AXI burst 的切法由 hardware 決定，software 不用管。
 
@@ -965,3 +967,76 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
   - FFN 兩個 FC 各約 0.7M（只剩 1 列，但 1 MB 的權重仍要整個讀過）；
   - BMM 約 0.6M；
   - pooler TANH 約 0.4M。
+
+---
+
+## 16. v3 Opt A：讀 B、算、寫 C 重疊（`gemm_engine.v`）
+
+指令、參數、C 的結果都和 v2 一樣，driver 和 C model 不用改。改的是一次 RUN 裡面的順序，還有 `READ_CNT` 裡 LOAD_B、WRITE_C 的意思。
+
+### 16.1 為什麼
+
+v2 每個 token 依序做 LOAD_B → COMPUTE → WRITE_C，讀寫的時候 dot array 是空的。Opt 4 上板 sample 0 的 FC：RUN 79.8M 裡 LOAD_B 18.5M、WRITE_C 3.5M，約佔 28%。AXI 的讀（AR/R）和寫（AW/W/B）是分開的 channel，`axi_read_engine` 和 `axi_write_engine` 也是兩個獨立的 engine，所以讀下一個 token 的 B、寫上一個 token 的 C 都可以和算這個 token 同時進行。
+
+### 16.2 怎麼做
+
+- B buffer 和 C buffer 各分兩個 bank，token t 用 bank t % 2。
+- bias、LOAD_A 照舊先做完，之後讀、算、寫各自往前：
+  - **讀**：token t 的 B 讀進 B bank t % 2，要等 token t − 2 算完。
+  - **算**：要等 token t 的 B 讀完、token t − 2 寫回完（C bank 空出來）。每個 token 一樣要等 M 個結果都進 C buffer 才算完。算完的那個 cycle 決定下一個 token，條件都滿足就接著算，中間沒有空的 cycle。
+  - **寫**：token t 算完就寫回，一次一個 token。
+- 最後一個 token 的 BRESP 收到才回 response，和 v2 一樣。
+- 資源（目前推測，尚待 synthesis 確認）：B buffer 深度加倍（P = 64 時一個 bank 32 entries，兩個 bank 64），每個 32-bit slot 還是一個 RAMB18；C buffer 的 LUTRAM 從 4 × 256 × 8 變 4 × 512 × 8。
+
+### 16.3 新的限制：B 和 C 不能重疊
+
+寫回 token t 的 C 時，可能還在讀 token t + 1、t + 2 的 B。v2 每個 token 寫回完才讀下一個 B，所以就算重疊結果也剛好對；v3 不保證。hardware 不檢查，由 software 保證。現在的 driver 都符合：
+
+- 一般的 FC、BMM：輸入和輸出是同時存在的不同 tensor。
+- FC_HEADS（13.9）：執行時檢查輸入和輸出的位址，重疊就不融合。
+- BMM_OUT（13.10）：第一次 RUN 前先把輸入全部複製到 `g_Apad`、`g_Bpad`，NPU 只讀這兩份。
+
+A 和 bias 在第一個 token 寫回之前就讀完，和 C 重疊沒有關係（和 v2 一樣）。
+
+### 16.4 AXI 出錯
+
+R 或 B 回非 OKAY 之後不再開始新的讀、算、寫，等還在進行的做完（最多一個 B、一個 token 的計算、一個 token 的寫回）才回 status 1，避免下一個指令碰到還沒結束的 AXI transaction。C 可能已經寫了出錯前開始寫回的 token，寫了幾個要看時間。driver 本來就不用出錯那次 RUN 的 C：FC 回 false 照原本的 kernel 重算；BMM 從出錯的 batch 開始用 CPU 重算（`npu_api.cc` 的 `npu_bmm_int8_kn_batch`）。
+
+### 16.5 `READ_CNT` 的意思
+
+每個 cycle 還是剛好記在一個 phase，4 個加起來 + 固定的幾個 cycle = RUN 的時間：
+
+| counter | v3 記的是 |
+|---|---|
+| LOAD_A | bias 和 A（不變） |
+| COMPUTE | 在算。每個 token 一樣是 M·E + dot array latency + 2 個 cycle（RUN_Q8 再加 6） |
+| LOAD_B | 沒在算，因為下一個 token 的 B 還沒讀完（包括決定開始算的那個 cycle） |
+| WRITE_C | 沒在算，因為 B 讀完了但 C bank 還沒寫回完，或全部算完在等最後的寫回 |
+
+所以 LOAD_B、WRITE_C 變成「沒藏掉的時間」。C model 的理想值（2.1 節）照舊是 v2 的定義，和 v3 的 LOAD_B、WRITE_C 不能直接比。
+
+### 16.6 驗證和 simulation 的 cycle 數
+
+- `NPU_tb`（P = 64）全部 PASS：531 次 RUN，含 C model 的 59 + 31 個 RUN case、111 + 25 個 RUN_Q8 case，C 每個 byte 都和 C model 一樣。
+  - `READ_CNT`：每個 cycle 剛好記在一個 phase，4 個加起來 + 4 = RUN 的時間；COMPUTE 每個 token 和 v2 一樣多。
+  - 每個 cycle 檢查順序：B bank 在算的時候沒有被寫、C bank 在寫回的時候沒有被寫、B 讀完才算、算完才寫回。
+  - 新加 24 個重疊的 case：算比讀 B 短很多、寫回比算長、和 BERT FC 一樣的比例，N = 5、6，RUN 和 RUN_Q8，全速和隨機 stall。
+  - AXI 錯誤：token 2 的 B 出錯時 token 0 一定已經寫回，token 1 可能也寫了（看讀 B 的 latency），tb 照實際的 AW 數檢查 C，沒寫的位置不能被動到。
+- `ln_tb` PASS（LN 的 pass 之間插 gemm 的 RUN 也照常）。
+- Verilator lint：整個 NPU 沒有 warning；`gemm_engine` 單獨在 P = 4、32、64 也沒有。
+
+BERT 大小的 tile（`NPU_tb` 的 C model case，固定 latency 的 memory model，不 stall）：
+
+| | M | K | N | v2 RUN | v3 RUN | v3 的 LOAD_B | v3 的 WRITE_C | 少了 |
+|---|---|---|---|---|---|---|---|---|
+| RUN | 128 | 512 | 125 | 179,711 | 146,109 | 137 | 136 | 18.7% |
+| RUN | 32 | 2048 | 125 | 216,336 | 146,402 | 526 | 40 | 32.3% |
+| RUN | 125 | 64 | 125 | 38,372 | 19,015 | 40 | 178 | 50.4% |
+| RUN | 64 | 125 | 125 | 33,095 | 19,333 | 41 | 72 | 41.6% |
+| RUN_Q8 | 128 | 512 | 125 | 168,597 | 146,899 | 137 | 40 | 12.9% |
+| RUN_Q8 | 32 | 2048 | 125 | 214,126 | 147,168 | 526 | 16 | 31.3% |
+| RUN_Q8 | 125 | 64 | 125 | 27,437 | 19,612 | 25 | 40 | 28.5% |
+| RUN_Q8 | 64 | 125 | 125 | 27,845 | 20,035 | 41 | 24 | 28.0% |
+
+- LOAD_A、COMPUTE 和 v2 完全一樣。v3 剩下的 LOAD_B 是第一個 token 的 B，WRITE_C 是最後一個 token 的寫回，其他都藏在 COMPUTE 裡。
+- tb 的 memory latency 比板子上的 DDR 短，所以上板省的比例會比這張表多。Opt 4 上板 sample 0：FC 的 LOAD_B 18.51M、WRITE_C 3.45M，BMM 1.24M、1.00M。這幾種 tile 每個 token 讀 B、寫 C 的時間都比算的時間短，目前推測幾乎都會藏掉，每筆 inference 約少 20–24M（Opt 5 的 167.5M → 約 145M）。尚待上板確認。

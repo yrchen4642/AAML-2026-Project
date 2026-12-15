@@ -15,6 +15,7 @@
 | Opt 3 + fusion | software：連續的 int8 op 合成一次算（`fusion.cc`），FC、BMM 直接寫出 TRANSPOSE、RESHAPE 之後的排列 | 0.469G | 0.149G | 0.319G | 上板 5/5 PASS（`integration-v2` `71f7494`） |
 | Opt 4 | P = 64：一個 cycle 64 個 MAC | 0.421G | 0.098G | 0.319G | 上板 5/5 PASS（`hw-v2` `7cb9b74`），完整 SoC post-route WNS +0.062 ns |
 | Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass）；driver 是張睿承寫的 | 0.168G | – | – | 上板 5/5 PASS（`integration-v2` `715299a`，含自訂模型），完整 SoC post-route WNS +0.151 ns |
+| v3 Opt A | `gemm_engine` 讀 B、算、寫 C 重疊（B、C buffer 各兩個 bank），指令和 driver 不變 | 尚待上板（目前推測約 0.145G） | – | – | simulation 通過（`hw-v3`），尚待合成 |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -460,6 +461,29 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - 這個差也包含自訂模型省下的部分。自訂模型在 Opt 4 的 bitstream 上沒有單獨量過，所以分不出兩邊各省多少。
 - profile（sample 0，176.9M）：LN 17 組合計 17.0M，其中 NPU 的三個 pass 3.5M，其他是 cbo、每列 MEAN 的 float 步驟和輸入重疊段的備份。剩下最大的是 FC 84.5M（48%）、MUL 58.3M（幾乎都在 8 組 ATTN 裡）、BMM 12.5M。
 - 細節見 `Platform/sw/project/NPU_README.md` 的 14.9。
+
+---
+
+## v3 Opt A：讀 B、算、寫 C 重疊
+
+**改了什麼：** 只改 `gemm_engine.v`。v2 每個 token 依序做 LOAD_B → COMPUTE → WRITE_C；v3 在 bias、LOAD_A 之後讓讀、算、寫各自往前：
+
+- B buffer、C buffer 各分兩個 bank，token t 用 bank t % 2。
+- token t 的 B 要等 token t − 2 算完才讀；token t 要等自己的 B 讀完、token t − 2 寫回完才算；算完就寫回，一次一個 token。
+- 一個 token 算完的同一個 cycle 決定下一個，可以接著算。
+- 指令、參數、C 的結果都不變，driver 和 C model 不用改。新的前提是 B 和 C 的範圍不能重疊，現在的 driver 都符合。
+- `READ_CNT` 的 LOAD_B、WRITE_C 改成「沒在算、在等 B」和「沒在算、在等寫回」，每個 cycle 還是剛好記一個 phase。
+- 規格在 `Platform/sw/project/NPU_README.md` 第 16 節。
+
+**為什麼：** Opt 4 上板 sample 0 的 FC：RUN 79.77M 裡 LOAD_B 18.51M、WRITE_C 3.45M，BMM 還有 1.24M、1.00M。AXI 的讀和寫是分開的 channel，讀寫的時候 dot array 是空的。
+
+**驗證（2026-12-15）：**
+
+- `NPU_tb`（P = 64）531 次 RUN 全部 PASS，包括 C model 的 case、新加的 24 個重疊 case、AXI 錯誤，另外每個 cycle 檢查讀、算、寫的順序和 bank 有沒有被提早覆蓋。
+- `ln_tb` PASS；Verilator lint 沒有 warning（整個 NPU，和 `gemm_engine` 單獨在 P = 4、32、64）。
+- BERT 大小的 tile（固定 latency 的 memory model）：RUN 少 13–50%，LOAD_A、COMPUTE 不變，LOAD_B 只剩第一個 token、WRITE_C 只剩最後一個 token。例如 FC 的 M = 128、K = 512、N = 125：RUN_Q8 168,597 → 146,899。完整的表在 `NPU_README.md` 16.6。
+
+**預估：** 目前推測 FC、BMM 的 LOAD_B 和 WRITE_C 幾乎都會藏掉，每筆 inference 約少 20–24M（167.5M → 約 145M）。資源上 B buffer 深度加倍、C buffer 的 LUTRAM 從 4 × 256 × 8 變 4 × 512 × 8，尚待合成確認。
 
 ---
 
