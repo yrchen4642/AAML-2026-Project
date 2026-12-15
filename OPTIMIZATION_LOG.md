@@ -16,9 +16,11 @@
 | Opt 4 | P = 64：一個 cycle 64 個 MAC | 0.421G | 0.098G | 0.319G | 上板 5/5 PASS（`hw-v2` `7cb9b74`），完整 SoC post-route WNS +0.062 ns |
 | Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass）；driver 是張睿承寫的 | 0.168G | – | – | 上板 5/5 PASS（`integration-v2` `715299a`，含自訂模型），完整 SoC post-route WNS +0.151 ns |
 | v3 Opt A | `gemm_engine` 讀 B、算、寫 C 重疊（B、C buffer 各兩個 bank），指令和 driver 不變 | 0.148G | – | – | 上板 5/5 PASS（`hw-v3` `3c39781`，firmware 和 Opt 5 一樣），完整 SoC post-route WNS +0.166 ns |
-| v3 Opt B | P = 128：一個 cycle 128 個 MAC，只改 `NPU_P` | 0.127G（65 MHz timing 沒過，只是量測） | – | – | 上板 5/5 PASS（`hw-v3-optb` `8052a6e`，firmware 和 Opt 5 一樣），但完整 SoC post-route 在 65 MHz WNS −0.255 ns，這個 bitstream 不能交 |
+| v3 Opt B | P = 128：一個 cycle 128 個 MAC，只改 `NPU_P`；clock 從 65 MHz 改成 60 MHz | 0.126G | – | – | 上板 5/5 PASS（`hw-v3-optb` `901a231`，firmware 和 Opt 5 一樣），完整 SoC post-route（60 MHz）WNS +0.103 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
+
+v3 Opt B 起 clock 是 60 MHz，之前都是 65 MHz。表裡是 cycles，換成時間要用各自的 clock。
 
 Opt 3 的兩列是張睿承用 Opt 3 的 bitstream 上板量的，total 是選單 `t` 五筆的平均（`Platform/sw/project/NPU_README.md` 第 13.8 節）。Opt 3 + fusion 的 FC + BMM 和其他 op 是 2026-12-12 在劉冠璘的板子上跑 sample 0 profile 量的（467.85M），同一塊板子 `t` 五筆平均 471.66M，比張睿承量的多 0.5%。Driver 和 fusion 都是張睿承的 software，見下面 Opt 3 一節。
 
@@ -562,11 +564,28 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - 比事先估的 22–25M 少一點。C model 的理想 COMPUTE 少 25.1M（FC 24.58M、BMM 0.51M），差的約 4M 目前推測是 K = 2048 的 FC 讀 B 開始藏不掉（`NPU_README.md` 17.3），加上板子 DDR 的 latency 比 tb 長，尚待 profile 確認。
 - sample 0 比其他筆多約 9.0M，和 Opt A 一樣，目前推測是第一次 inference 的 filter clean。
 
-**時脈：** 要交的版本不能是 65 MHz 這一版。不改 RTL 的話，能動的只有 `PLATFORM_CLOCK_HZ`（`Platform/sw/app/platform_config.h`，每次 5 MHz）。
+**Clock 改成 60 MHz（`901a231`）：** 要交的版本不能是 65 MHz 這一版。不改 RTL 的話，能動的只有 `PLATFORM_CLOCK_HZ`（`Platform/sw/app/platform_config.h`，每次 5 MHz），`build_SoC.tcl` 用它設定 CPU 和 NPU 的 clock，firmware 印 ms 也用它。
 
-- 60 MHz 的 period 是 16.67 ns，這條 path 目前推測會有約 +1.0 ns 的 slack，尚待合成確認。
-- 換算：sample 1–4 平均 125.30M 在 60 MHz 是 2.09 s，Opt A 在 65 MHz 是 2.25 s。用時間算還是少 7.1%，用 cycle 算少 14.2%。
-- firmware 印 ms 也用 `PLATFORM_CLOCK_HZ`，要整個 team 一起改，尚待決定。
+**完整 SoC 的 post-route（2026-12-15，60 MHz）：timing 過了。**
+
+- WNS = +0.103 ns、WHS = +0.012 ns。最慢的是 reset 的 recovery path：`cpu_psr` → CPU register file 的 async clear，0 層 logic。
+- 不是 reset 的最慢 path 還是 CPU 的 `m_EX_MEM` → `m_pc_queue` 的 CE，+0.115 ns，delay 從 15.30 ns 變 16.12 ns。之前估這條 path 會有約 +1.0 ns，結果沒有：period 變長以後 Vivado 把它擺得比較鬆，timing 過了就不再往下收。
+- 資源和 65 MHz 那一版一樣。
+- Vivado 會把 `MMIO.bd` 和 9 個 IP 的 `.xci` 裡的頻率改成 60 MHz（UART Lite 也是）。build 時會從 `platform_config.h` 重新產生，不用 commit。
+
+**上板（2026-12-15，劉冠璘的板子，60 MHz）：** firmware 是 `integration-v2` `d57632e`，裡面的 `PLATFORM_CLOCK_HZ` 還是 65 MHz，所以 log 印的 ms 不對，下面的時間是用 cycles 除以 60 MHz 算的。選單 `t` 五筆都 PASS。
+
+| | Opt A（65 MHz） | Opt B（65 MHz，timing 沒過） | Opt B（60 MHz） |
+|---|---|---|---|
+| sample 0 | 155.13M | 134.33M | 133.71M |
+| sample 1–4 平均 | 146.10M | 125.30M | 124.69M |
+| 五筆平均 | 147.90M | 127.11M | 126.49M |
+| sample 1–4 平均的時間 | 2.248 s | 1.928 s | 2.078 s |
+| 五筆合計 | 11.38 s | 9.78 s | 10.54 s |
+
+- 每一筆（60 MHz）：133.71M、124.35M、124.53M、124.79M、125.09M。
+- 和 Opt A 比：sample 1–4 平均少 21.4M（−14.7%），時間少 7.5%。
+- 60 MHz 比 65 MHz 每筆再少約 0.61M cycles。目前推測是 DDR 的 clock 沒變，CPU 慢一點以後等 DDR 的 cycle 變少，尚待確認。
 
 ---
 

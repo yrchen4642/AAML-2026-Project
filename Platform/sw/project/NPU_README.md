@@ -1100,4 +1100,4 @@ BERT 大小的 tile（`NPU_tb` 的 C model case，固定 latency 的 memory mode
 
 - 65 MHz 的 post-route timing 沒過：WNS −0.255 ns，290 個 endpoint。報表列出的 10 條最慢的 path 都是 CPU 的 D-cache hit → instruction buffer 的 CE，不是 NPU 的 path。這條 path 在 Opt 5、Opt A 也是最慢的，只是那時還有 +0.17 ns 以上。細節在 `OPTIMIZATION_LOG.md` 的 v3 Opt B 一節。
 - 用這個 bitstream 上板只是量 cycle：5 筆都 PASS，sample 1–4 平均 146.10M → 125.30M（−20.8M，−14.2%），比估的 22–25M 少一點。
-- 要交的版本要先處理 timing，尚待決定。目前的選項是 `PLATFORM_CLOCK_HZ` 改成 60 MHz。
+- `PLATFORM_CLOCK_HZ` 改成 60 MHz 以後 timing 過了：WNS +0.103 ns。上板 5 筆都 PASS，sample 1–4 平均 124.69M，換成時間是 2.08 s（Opt A 在 65 MHz 是 2.25 s）。
