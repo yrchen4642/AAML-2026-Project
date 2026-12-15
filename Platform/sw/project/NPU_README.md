@@ -1046,3 +1046,52 @@ BERT 大小的 tile（`NPU_tb` 的 C model case，固定 latency 的 memory mode
 - 完整 SoC post-route（`make prog`，`hw-v3` `3c39781`）：WNS +0.166 ns、WHS +0.009 ns。NPU 多 356 LUT（LUTRAM 656 → 848，C buffer 變兩個 bank），BRAM、DSP 不變。
 - 上板（2026-12-15，firmware 和 Opt 5 一樣）：選單 `t` 五筆都 PASS，155.13M、145.75M、145.93M、146.20M、146.51M。sample 1–4 平均從 167.6M 變 146.1M（−21.5M），在 16.6 估的範圍裡。
 - sample 0 多的約 9.0M，目前推測是第一次 inference clean FC filter 的時間（7.5）。
+
+## 17. v3 Opt B：P = 128（`NPU.v`）
+
+指令、參數、C 的結果都和 v3 Opt A 一樣，driver 和 C model 不用改。只把 `NPU.v` 的 `NPU_P` 從 64 改成 128，一個 cycle 算 128 個 MAC。
+
+### 17.1 為什麼
+
+- Opt A 之後 FC 的 RUN 幾乎都是 COMPUTE。M = 128、K = 512 的 tile 一共 146,109 cycles，COMPUTE 佔 129,125、LOAD_A 佔 16,707，LOAD_B 和 WRITE_C 加起來不到 300（16.6）。NPU 這邊又卡在 MAC 數。
+- Opt 4 的紀錄寫「P = 128 RTL 不支援」，是根據當時的註解（P 是 4–64）。`gemm_engine`、`dot_array`、`tile_buffer` 的位寬都是用 P 算的。P = 128 時 E 最多 16（5 bits），B 一個 bank 16 entries，A buffer 768 entries，lint 和 simulation 都沒有問題，所以 RTL 只改了註解。
+
+### 17.2 會變的東西
+
+- `dot_array`：128 個 lane，adder tree 7 層。register 還是放在離 leaf 第 2、4、6 層，latency 還是 7 cycles，和 P = 64 一樣。root 那一層和 accumulator 在同一個 cycle 相加，和 P = 32 的排法一樣。
+- A buffer：32 塊 32-bit RAM 並排，深度 768（P = 64 時是 16 塊，深度 1,280）。B buffer：32 塊，兩個 bank 一共 32 entries。
+- 每個 token 的 COMPUTE（M·E）大約變一半：
+  - K = 512 時 E 從 8 變 4，K = 2048 時從 32 變 16。
+  - K = 125 的 BMM（P×V）E 從 2 變 1。
+  - K ≤ 64 的 tile E 本來就是 1，不會變快，例如 QKᵀ 的 BMM（K = 64）。
+- K = 2048 的 FC（FFN 的第二個 FC）一個 token 的 B 有 512 個 beat，和算一個 token 的 521 cycles 差不多，讀 B 可能會有一部分藏不掉。
+- 資源（目前推測，尚待 synthesis 確認）：
+  - `dot_array` 的 DSP 從 74 變成約 140，整個 SoC 從 124 變成約 190（一共 240）。
+  - A buffer 還是 32 個 RAMB36。
+  - B buffer 每塊只有 32 entries，可能變成 LUTRAM，或用 32 個 RAMB18。
+
+### 17.3 驗證和 simulation 的 cycle 數
+
+- `run_v2_sim.sh` 全部 PASS：
+  - `dot_array_tb` 在 P = 32、64、128、4 都 PASS，P = 128 的 latency 是 7 cycles。
+  - `NPU_tb`（P = 128）531 次 RUN，含 C model 的 59 + 31 個 RUN case、111 + 25 個 RUN_Q8 case，C 每個 byte 都和 C model 一樣。`READ_CNT` 和每個 cycle 的順序檢查（16.6）也都通過。
+  - `ln_tb` PASS。
+  - Verilator lint：整個 NPU 沒有 warning；`gemm_engine` 單獨在 P = 4、32、64、128 也沒有。
+- `NPU_EMU_P=128 bash project_tests/run_host_test.sh`：model test 1,137 / 1,137、host test 783 / 783、fast ops 5,280 / 5,280、q8 example 371 / 371，15 個 mutant 全部抓到。C model 的理想 COMPUTE（RUN_Q8）：FC 49.16M → 24.58M，BMM 2.02M → 1.51M。
+
+BERT 大小的 tile（`NPU_tb` 的 C model case，固定 latency 的 memory model，不 stall）：
+
+| | M | K | N | Opt A（P = 64） | Opt B（P = 128） | Opt B 的 LOAD_B | Opt B 的 COMPUTE | 少了 |
+|---|---|---|---|---|---|---|---|---|
+| RUN | 128 | 512 | 125 | 146,109 | 82,109 | 137 | 65,125 | 43.8% |
+| RUN | 32 | 2048 | 125 | 146,402 | 82,898 | 1,022 | 65,125 | 43.4% |
+| RUN | 125 | 64 | 125 | 19,015 | 19,015 | 40 | 16,750 | 0 |
+| RUN | 64 | 125 | 125 | 19,333 | 11,333 | 41 | 9,125 | 41.4% |
+| RUN_Q8 | 128 | 512 | 125 | 146,899 | 82,899 | 137 | 65,875 | 43.6% |
+| RUN_Q8 | 32 | 2048 | 125 | 147,168 | 83,168 | 526 | 65,875 | 43.5% |
+| RUN_Q8 | 125 | 64 | 125 | 19,612 | 19,612 | 25 | 17,500 | 0 |
+| RUN_Q8 | 64 | 125 | 125 | 20,035 | 12,035 | 41 | 9,875 | 39.9% |
+
+- 省下的都是 COMPUTE，LOAD_A 和 WRITE_C 和 Opt A 一樣。K = 64 的 BMM 沒有變。
+- RUN 的 M = 32、K = 2048：LOAD_B 從 526 變 1,022。讀一個 token 的 B 比算一個 token 長幾個 cycle，125 個 token 加起來約 500 cycles 藏不掉。RUN_Q8 每個 token 多算 6 cycles，所以還藏得住。板子上 DDR 的 latency 比 tb 長，這種 tile 藏不掉的部分會再多一些。
+- 目前推測每筆 inference 再少約 22–25M（有 2c 時約 22M，因為 Q、K 的 FC 已經不算了；沒有 2c 約 25M），尚待合成和上板確認。

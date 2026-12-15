@@ -211,8 +211,8 @@ module NPU (
     /* verilator lint_on UNUSEDSIGNAL */
 
     // ---------------- gemm_engine ----------------
-    // dot_array 的 lanes。Opt 1 用 4（一個 cycle 4 個 MAC，和 v1 一樣），Opt 2 改成 32，Opt 4 改成 64。
-    localparam NPU_P = 64;
+    // dot_array 的 lanes。Opt 1 用 4（一個 cycle 4 個 MAC，和 v1 一樣），Opt 2 改成 32，Opt 4 改成 64，v3 Opt B 改成 128。
+    localparam NPU_P = 128;
 
     wire       cmd_ready;
     wire       rsp_valid;

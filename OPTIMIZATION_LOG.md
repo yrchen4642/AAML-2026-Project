@@ -16,6 +16,7 @@
 | Opt 4 | P = 64：一個 cycle 64 個 MAC | 0.421G | 0.098G | 0.319G | 上板 5/5 PASS（`hw-v2` `7cb9b74`），完整 SoC post-route WNS +0.062 ns |
 | Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass）；driver 是張睿承寫的 | 0.168G | – | – | 上板 5/5 PASS（`integration-v2` `715299a`，含自訂模型），完整 SoC post-route WNS +0.151 ns |
 | v3 Opt A | `gemm_engine` 讀 B、算、寫 C 重疊（B、C buffer 各兩個 bank），指令和 driver 不變 | 0.148G | – | – | 上板 5/5 PASS（`hw-v3` `3c39781`，firmware 和 Opt 5 一樣），完整 SoC post-route WNS +0.166 ns |
+| v3 Opt B | P = 128：一個 cycle 128 個 MAC，只改 `NPU_P` | 尚待上板（目前推測再少約 22–25M） | – | – | simulation 通過（`hw-v3-optb`），尚待合成 |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -515,6 +516,23 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 
 ---
 
+## v3 Opt B：P = 128
+
+**改了什麼：** `NPU.v` 的 `NPU_P` 從 64 改成 128，一個 cycle 算 128 個 MAC。`gemm_engine`、`dot_array`、`tile_buffer` 的位寬本來就是用 P 算的，只改了註解裡寫的範圍（4–64 改成 4–128）。`run_v2_sim.sh` 的 `dot_array_tb` 多跑 P = 128。指令、driver、C model 都不用改。規格在 `Platform/sw/project/NPU_README.md` 第 17 節。分支是 `hw-v3-optb`，從 `hw-v3`（Opt A）開出來，和之後要合進 `hw-v3` 的 2c 分開。
+
+**為什麼：** Opt A 之後 FC 的 RUN 幾乎都是 COMPUTE。M = 128、K = 512 的 tile 一共 146,109 cycles，COMPUTE 佔 129,125、LOAD_A 佔 16,707，LOAD_B 和 WRITE_C 加起來不到 300。Opt 4 寫的「P = 128 RTL 不支援」是根據當時的註解，實際的位寬在 P = 128 也夠：E 最多 16、B 一個 bank 16 entries、A buffer 768 entries。
+
+**驗證（2026-12-15）：**
+
+- `run_v2_sim.sh` 全部 PASS：`dot_array_tb` 在 P = 32、64、128、4 都過（P = 128 的 latency 7 cycles，和 P = 64 一樣），`NPU_tb`（P = 128）531 次 RUN 全部 PASS，`ln_tb` PASS，Verilator lint 沒有 warning（整個 NPU，和 `gemm_engine` 單獨在 P = 4、32、64、128）。
+- `NPU_EMU_P=128 bash project_tests/run_host_test.sh`：model test 1,137 / 1,137、host test 783 / 783、fast ops 5,280 / 5,280、q8 example 371 / 371，15 個 mutant 全部抓到。
+- C model 的理想 COMPUTE（RUN_Q8，只算 RUN）：FC 49.16M → 24.58M，BMM 2.02M → 1.51M。
+- BERT 大小的 tile（固定 latency 的 memory model）：K = 512、2048 的 FC tile RUN 少約 43%（例如 RUN_Q8 M = 128、K = 512：146,899 → 82,899），K = 125 的 BMM 少約 40%，K = 64 的 BMM 不變。RUN 的 M = 32、K = 2048 讀 B 開始比算長一點，LOAD_B 從 526 變 1,022。完整的表在 `NPU_README.md` 17.3。
+
+**預估：** 目前推測每筆 inference 再少約 22–25M（有 2c 時約 22M，沒有約 25M）。資源上 `dot_array` 的 DSP 從 74 變約 140，整個 SoC 從 124 變約 190（一共 240），A buffer 還是 32 個 RAMB36。128 個 lane 的 DSP 分得比較開，從 buffer 到 DSP 的 routing 變長，是主要的 timing 風險。尚待合成確認。
+
+---
+
 ## 怎麼重現
 
 ```bash
@@ -523,6 +541,7 @@ cd Platform/hw && bash tb/run_ras_eq.sh                              # CPU 的 R
 cd Platform/sw && bash project_tests/run_host_test.sh                # C model、driver、fast ops 測試和理想 cycle 估計（P = 32）
 cd Platform/sw && NPU_EMU_P=4 bash project_tests/run_host_test.sh    # 同上，P = 4（Opt 1）
 cd Platform/sw && NPU_EMU_P=64 bash project_tests/run_host_test.sh   # 同上，P = 64（Opt 4）
+cd Platform/sw && NPU_EMU_P=128 bash project_tests/run_host_test.sh  # 同上，P = 128（v3 Opt B）
 # Opt 3：run_v2_sim.sh 已經包含 requant_unit_tb 和 RUN_Q8 的測資；host test 的 npu_model_test 和 q8_example_test 包含 RUN_Q8
 # Opt 5：run_v2_sim.sh 已經包含 ln_tb 和 gen_ln_vectors 的測資；host test 的 npu_model_test 包含 LayerNorm
 cd Platform && make sw_build -j12                                    # 先產生 host model 要用的 TFLM tree（套好 tflm_patches）

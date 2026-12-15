@@ -14,9 +14,9 @@
 //   S3：9 × 9 乘法，結果存在 DSP 內部的 register
 //   S4、S5：adder tree 每 2 層存一次（32 → 8 → 2）
 //   S6：剩下的 1 層加上 accumulator，last 時輸出
-// result_valid_o 在 valid_i 之後第 6 個 cycle（P = 64 時第 7 個），每個 cycle 都可以送新的 entry。
+// result_valid_o 在 valid_i 之後第 6 個 cycle（P = 64、128 時第 7 個），每個 cycle 都可以送新的 entry。
 module dot_array #(
-    parameter P = 32                        // lanes，2 的次方，4–64
+    parameter P = 32                        // lanes，2 的次方，4–128
 ) (
     input                       clk,
     input                       rst_n,
@@ -36,7 +36,7 @@ module dot_array #(
 
     localparam LANE_W = $clog2(P + 1);
     localparam LOG_P  = $clog2(P);
-    localparam TREE_W = 18 + LOG_P;         // 32 個 18-bit 乘積相加最多多 5 bits
+    localparam TREE_W = 18 + LOG_P;         // P 個 18-bit 乘積相加最多多 log2(P) bits
     localparam TREE_R = LOG_P / 2;          // adder tree 裡 register 的層數
 
     genvar l;
