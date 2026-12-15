@@ -16,7 +16,7 @@
 | Opt 4 | P = 64：一個 cycle 64 個 MAC | 0.421G | 0.098G | 0.319G | 上板 5/5 PASS（`hw-v2` `7cb9b74`），完整 SoC post-route WNS +0.062 ns |
 | Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass）；driver 是張睿承寫的 | 0.168G | – | – | 上板 5/5 PASS（`integration-v2` `715299a`，含自訂模型），完整 SoC post-route WNS +0.151 ns |
 | v3 Opt A | `gemm_engine` 讀 B、算、寫 C 重疊（B、C buffer 各兩個 bank），指令和 driver 不變 | 0.148G | – | – | 上板 5/5 PASS（`hw-v3` `3c39781`，firmware 和 Opt 5 一樣），完整 SoC post-route WNS +0.166 ns |
-| v3 Opt B | P = 128：一個 cycle 128 個 MAC，只改 `NPU_P` | 尚待上板（目前推測再少約 22–25M） | – | – | simulation 通過（`hw-v3-optb`），尚待合成 |
+| v3 Opt B | P = 128：一個 cycle 128 個 MAC，只改 `NPU_P` | 0.127G（65 MHz timing 沒過，只是量測） | – | – | 上板 5/5 PASS（`hw-v3-optb` `8052a6e`，firmware 和 Opt 5 一樣），但完整 SoC post-route 在 65 MHz WNS −0.255 ns，這個 bitstream 不能交 |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -530,6 +530,43 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - BERT 大小的 tile（固定 latency 的 memory model）：K = 512、2048 的 FC tile RUN 少約 43%（例如 RUN_Q8 M = 128、K = 512：146,899 → 82,899），K = 125 的 BMM 少約 40%，K = 64 的 BMM 不變。RUN 的 M = 32、K = 2048 讀 B 開始比算長一點，LOAD_B 從 526 變 1,022。完整的表在 `NPU_README.md` 17.3。
 
 **預估：** 目前推測每筆 inference 再少約 22–25M（有 2c 時約 22M，沒有約 25M）。資源上 `dot_array` 的 DSP 從 74 變約 140，整個 SoC 從 124 變約 190（一共 240），A buffer 還是 32 個 RAMB36。128 個 lane 的 DSP 分得比較開，從 buffer 到 DSP 的 routing 變長，是主要的 timing 風險。尚待合成確認。
+
+**完整 SoC 的 post-route（2026-12-15，`make prog`，`hw-v3-optb` `8052a6e`）：65 MHz 的 timing 沒過。**
+
+- WNS = −0.255 ns、TNS = −29.4 ns，65 MHz 的 clock（CPU 和 NPU）有 290 個 endpoint 沒過；WHS = +0.011 ns。
+- 報表列出的 10 條最慢的 path 都是 CPU 自己的：`m_EX_MEM` 的 `r_mem_addr` → D-cache tag（LUTRAM）比對 → `dcache_hit` → stall → instruction buffer `m_pc_queue` 的 CE，20 層 logic，routing 佔 74%。
+- 這條 path 在 Opt 5、Opt A 也是不是 reset 的最慢 path：14.86 ns、14.97 ns（slack +0.190、+0.172），這次 15.30 ns。logic 一樣，多的是 routing。目前推測是 NPU 多了 75 個 DSP 和 16 個 RAMB18，CPU 的 placement 被擠開。
+- 報表只列 10 條，另外 280 個 endpoint 是哪些 path 尚待確認。
+
+| 資源 | Opt A | Opt B | 多了 |
+|---|---|---|---|
+| NPU LUT | 7,472（LUTRAM 848） | 8,724（LUTRAM 848） | +1,252 |
+| NPU FF | 4,808 | 4,913 | +105 |
+| NPU BRAM | 48 RAMB36 + 16 RAMB18 | 48 RAMB36 + 32 RAMB18 | +16 RAMB18 |
+| NPU DSP | 120 | 195 | +75 |
+| 整個 SoC | 36,197 LUT（57.1%）、75 BRAM tile、124 DSP | 37,448 LUT（59.1%）、83 BRAM tile、199 DSP（82.9%） | +1,251 LUT、+8 BRAM tile、+75 DSP |
+
+- `dot_array` 的 DSP 從 74 變 149，LUT 從 416 變 740。
+- A buffer、B buffer 的 LUT 都約加倍（526 → 1,053、528 → 1,057），目前推測是 32 塊 RAM 前後的選擇 logic。B buffer 用 32 個 RAMB18，每塊只用到 32 entries。
+
+**上板（2026-12-15，劉冠璘的板子）：** bitstream 是上面這一版，65 MHz 的 timing 沒過，所以只是用來量 cycle，不能拿來交。firmware 是 `integration-v2` `d57632e`，和 Opt 5、Opt A 一樣。選單 `t` 五筆都 PASS。
+
+| | Opt A | Opt B | 差 |
+|---|---|---|---|
+| sample 0 | 155.13M | 134.33M | −20.8M |
+| sample 1–4 平均 | 146.10M | 125.30M | −20.8M（−14.2%） |
+| 五筆平均 | 147.90M | 127.11M | −20.8M（−14.1%） |
+| 五筆合計（65 MHz） | 11.38 s | 9.78 s | −1.60 s |
+
+- 每一筆：134.33M、124.95M、125.13M、125.41M、125.71M。每筆都少 20.79–20.80M，和輸入無關。
+- 比事先估的 22–25M 少一點。C model 的理想 COMPUTE 少 25.1M（FC 24.58M、BMM 0.51M），差的約 4M 目前推測是 K = 2048 的 FC 讀 B 開始藏不掉（`NPU_README.md` 17.3），加上板子 DDR 的 latency 比 tb 長，尚待 profile 確認。
+- sample 0 比其他筆多約 9.0M，和 Opt A 一樣，目前推測是第一次 inference 的 filter clean。
+
+**時脈：** 要交的版本不能是 65 MHz 這一版。不改 RTL 的話，能動的只有 `PLATFORM_CLOCK_HZ`（`Platform/sw/app/platform_config.h`，每次 5 MHz）。
+
+- 60 MHz 的 period 是 16.67 ns，這條 path 目前推測會有約 +1.0 ns 的 slack，尚待合成確認。
+- 換算：sample 1–4 平均 125.30M 在 60 MHz 是 2.09 s，Opt A 在 65 MHz 是 2.25 s。用時間算還是少 7.1%，用 cycle 算少 14.2%。
+- firmware 印 ms 也用 `PLATFORM_CLOCK_HZ`，要整個 team 一起改，尚待決定。
 
 ---
 

@@ -1065,10 +1065,10 @@ BERT 大小的 tile（`NPU_tb` 的 C model case，固定 latency 的 memory mode
   - K = 125 的 BMM（P×V）E 從 2 變 1。
   - K ≤ 64 的 tile E 本來就是 1，不會變快，例如 QKᵀ 的 BMM（K = 64）。
 - K = 2048 的 FC（FFN 的第二個 FC）一個 token 的 B 有 512 個 beat，和算一個 token 的 521 cycles 差不多，讀 B 可能會有一部分藏不掉。
-- 資源（目前推測，尚待 synthesis 確認）：
-  - `dot_array` 的 DSP 從 74 變成約 140，整個 SoC 從 124 變成約 190（一共 240）。
+- 資源（post-route，17.4）：
+  - `dot_array` 的 DSP 從 74 變成 149，整個 SoC 從 124 變成 199（一共 240）。
   - A buffer 還是 32 個 RAMB36。
-  - B buffer 每塊只有 32 entries，可能變成 LUTRAM，或用 32 個 RAMB18。
+  - B buffer 每塊只有 32 entries，用了 32 個 RAMB18（Opt A 是 16 個）。
 
 ### 17.3 驗證和 simulation 的 cycle 數
 
@@ -1094,4 +1094,10 @@ BERT 大小的 tile（`NPU_tb` 的 C model case，固定 latency 的 memory mode
 
 - 省下的都是 COMPUTE，LOAD_A 和 WRITE_C 和 Opt A 一樣。K = 64 的 BMM 沒有變。
 - RUN 的 M = 32、K = 2048：LOAD_B 從 526 變 1,022。讀一個 token 的 B 比算一個 token 長幾個 cycle，125 個 token 加起來約 500 cycles 藏不掉。RUN_Q8 每個 token 多算 6 cycles，所以還藏得住。板子上 DDR 的 latency 比 tb 長，這種 tile 藏不掉的部分會再多一些。
-- 目前推測每筆 inference 再少約 22–25M（有 2c 時約 22M，因為 Q、K 的 FC 已經不算了；沒有 2c 約 25M），尚待合成和上板確認。
+- 目前推測每筆 inference 再少約 22–25M（有 2c 時約 22M，因為 Q、K 的 FC 已經不算了；沒有 2c 約 25M），上板結果見 17.4。
+
+### 17.4 合成和板子
+
+- 65 MHz 的 post-route timing 沒過：WNS −0.255 ns，290 個 endpoint。報表列出的 10 條最慢的 path 都是 CPU 的 D-cache hit → instruction buffer 的 CE，不是 NPU 的 path。這條 path 在 Opt 5、Opt A 也是最慢的，只是那時還有 +0.17 ns 以上。細節在 `OPTIMIZATION_LOG.md` 的 v3 Opt B 一節。
+- 用這個 bitstream 上板只是量 cycle：5 筆都 PASS，sample 1–4 平均 146.10M → 125.30M（−20.8M，−14.2%），比估的 22–25M 少一點。
+- 要交的版本要先處理 timing，尚待決定。目前的選項是 `PLATFORM_CLOCK_HZ` 改成 60 MHz。
