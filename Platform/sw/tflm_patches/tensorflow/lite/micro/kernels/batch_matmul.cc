@@ -517,6 +517,7 @@ bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
 // where output is a C X A column-oriented, which is equivalent to
 // A X C row-oriented.
 TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
+  if (aaml_fusion_eval(context, node)) return kTfLiteOk;   // 2c: QK^T not needed
   EvalOpContext op_context(context, node);
   OpData* op_data = op_context.op_data;
   const TfLiteEvalTensor* lhs = op_context.lhs;
