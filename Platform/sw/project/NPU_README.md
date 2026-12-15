@@ -965,3 +965,50 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
   - FFN 兩個 FC 各約 0.7M（只剩 1 列，但 1 MB 的權重仍要整個讀過）；
   - BMM 約 0.6M；
   - pooler TANH 約 0.4M。
+
+## 16. 2c：分數是常數的 attention 只算一列（`fusion.cc`，陳彥儒）
+
+### 16.1 為什麼可以
+
+- 8 層 attention 裡有 6 層（layer 0、2、3、5、6、7，scale MUL 是 #24、#108、#150、#234、#276、#319），`MUL(scores, k1)` 對 256 種 int8 輸入都輸出同一個值（127）。所以 MUL → ADD(mask) → ADD(k2) 之後，分數只剩 mask 的部分，和 Q、K 無關。
+- mask 的 shape 是 [1,1,1,125]，廣播到每個 head、每一列，所以這 6 層每個 head、每一列的 softmax 結果都一樣。
+- 判斷只用 TFLM 在 Prepare 算好的 MUL 參數（`aaml_fusion_register_mul` 登記的 offset、multiplier、shift）和模型裡的常數 k1，256 種輸入全部試過，不看輸入資料，所以對任何輸入都成立（hidden case 也一樣）。layer 1、4 的 MUL 不是常數，照常算。
+
+### 16.2 做法
+
+- `plan_const_attn()`（在 `build_plan()` 最後）：每個 ATTN 組檢查三件事，全部符合才標記：
+  1. MUL 對 −128..127 都輸出同一個值（用 `ref_mul`，和 kernel 同一套算法）；
+  2. 分數來自一個 BATCH_MATMUL（QKᵀ），而且只有這個 MUL 讀它；
+  3. 這個 BATCH_MATMUL 的兩個輸入都是 FC_HEADS 組（13.9）的輸出，而且只有它讀。
+- 標記：Q、K 的 FC_HEADS 組 `dead`；QKᵀ 的角色是 3（不跑）；ATTN 組 `const_row`。`aaml_fusion_stats.const_attn` 是標記了幾層。
+- 執行時：
+  - `aaml_fusion_fc`：`dead` 的 FC 直接回傳 true，設 `g.done`，同組的 RESHAPE、TRANSPOSE 照 13.3 的機制跳過。
+  - `aaml_fusion_eval`：角色 3 的 op 直接回傳 true。`batch_matmul.cc` 的 Eval 開頭多一行 `aaml_fusion_eval`，其他 BMM 都拿到 false，照原本的方式跑。
+  - `run_attn`：查表結果對任何分數都一樣，所以只用 `luts[lut_of_col[c]][0]` 算第 0 列的 softmax，其他列直接複製。交給 P·V 的 `g_staged`（13.11）也一樣，第 0 列照算、其他列複製，padding 不動。
+- P·V 和 FC(O) 照常在 NPU 上跑 125 列。每次 inference FC 50 → 38 次、BMM 128 → 80 次、`RUN_Q8` 613 → 469 次，全部走 NPU。
+
+### 16.3 為什麼安全
+
+- Q、K、QKᵀ 的輸出只有被跳過的 op 讀（條件 2、3），也不是 graph output，所以不算不影響別人。
+- softmax 的輸出每一列都有寫：第 0 列照 TFLM 的算法算，其他列是複製，和照算的結果每個 byte 都一樣，所以 P·V 讀到的和原本完全相同。
+- 任何條件不符就不標記，那一層照原本融合的方式算。
+- 開關：`APP_DEFINES += -DAAML_NO_CONST_ATTN`（`project.mk`）只關 2c；`-DAAML_NO_FUSION` 也會關掉。執行時 `aaml_fusion_enabled = false` 時，QKᵀ 和 Q、K 的 FC 都照常算。
+
+### 16.4 測試（host model，`HOST_DEFINES=-DNPU_SW_EMU=1`）
+
+- golden 5/5，logits 和關掉 2c 時每個 bit 都一樣。stderr 的 `fusion:` 一行：`const_attn 6`，fused 57 → 45 組，跳過的 op 258 → 276 個；`npu:` 一行 FC 38 次、BMM 80 次，fallback 0、error 0。
+- 和原模型（自訂模型之前）、原版 TFLM kernel 的 host model 比 400 筆隨機輸入（`compare_random.sh`，seed 1、7）：logits 全部一樣。關掉 2c 的版本 200 筆也一樣。
+- 逐 op dump（2c 開對 2c 關，sample 0、3）：359 個 op 裡 279 個每個 byte 都一樣。不一樣的 80 個都是沒有被執行中的 op 讀到的中間結果：
+  - 6 層 Q、K、分數鏈的 Q TRANSPOSE、K FC、K TRANSPOSE、QKᵀ、MUL、ADD、ADD、SOFTMAX：2c 不算，或是 ATTN 組本來就不寫回（SOFTMAX 的結果在 `g_staged`）；
+  - 兩邊本來就不寫、內容是 buffer 殘值的 tensor：V 的 RESHAPE、P·V 的 BMM 和 TRANSPOSE（BMM_OUT），LN_NPU 裡的 MEAN、RSQRT、MUL。2c 改變了 arena 裡先前寫過的內容，所以殘值不同。
+  - 用模型的圖檢查過：每個不一樣的 tensor，讀它的 op 要嘛也在不一樣的這 80 個裡（同一條被跳過的鏈），要嘛是融合組裡不執行的成員。沒有 graph output。每層真正往下傳的輸出（FC(O) 的輸入、17 組 LN 的輸出）都一樣。
+
+### 16.5 上板（2026-12-15，`integration-v2` `ad3119f`）
+
+- bitstream 從同一份 RTL 重新 build（Opt 4 + Opt 5）：WNS +0.151 ns、WHS +0.011 ns，資源和 14 節一樣（35,856 LUT）。
+- 選單 `t` 五筆都 PASS：127.90M、119.45M、119.60M、119.80M、120.01M，平均 121.35M，五筆合計 9.33 s。Opt 5 是 167.5M、12.88 s，少 46.15M（−27.6%）。
+- sample 0 多約 8M 是開機後第一次 inference 的一次性成本，和 2c 無關：FC 權重第一次用到時要 clean（+7.0M，13.11），第一次 Eval 建融合計畫（+1.3M，算在 op 3 SUB 上）。同一次開機先跑 `t` 再 profile sample 0，Invoke 是 119.82M。
+- profile（sample 0，暖機後 119.82M）：FC 66.4M（55%）、ADD 21.6M（18%，大部分是 17 組 LN_NPU）、MUL 20.5M（17%）、BMM 10.3M（9%），其他約 1.0M。
+  - MUL 幾乎都是 ATTN：layer 1、4 各 8.33M，2c 的 5 層各約 0.72M，最後一層 0.13M。
+- 和 Opt 5 一樣用第一次 inference 的 profile 比：176.9M → 128.15M。FC 84.5M → 73.4M、MUL 58.3M → 20.5M、BMM 12.5M → 10.3M。
+- Opt 4 的 bitstream 上（2026-12-14，沒有 LN_NPU、原模型）：平均 420.75M → 360.62M（−14.3%）。

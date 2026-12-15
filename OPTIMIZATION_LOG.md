@@ -15,6 +15,7 @@
 | Opt 3 + fusion | software：連續的 int8 op 合成一次算（`fusion.cc`），FC、BMM 直接寫出 TRANSPOSE、RESHAPE 之後的排列 | 0.469G | 0.149G | 0.319G | 上板 5/5 PASS（`integration-v2` `71f7494`） |
 | Opt 4 | P = 64：一個 cycle 64 個 MAC | 0.421G | 0.098G | 0.319G | 上板 5/5 PASS（`hw-v2` `7cb9b74`），完整 SoC post-route WNS +0.062 ns |
 | Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass）；driver 是張睿承寫的 | 0.168G | – | – | 上板 5/5 PASS（`integration-v2` `715299a`，含自訂模型），完整 SoC post-route WNS +0.151 ns |
+| Opt 5 + 2c | software（陳彥儒）：6 層 attention 的分數是常數，Q、K、QKᵀ 不算，分數鏈只算一列 | 0.121G | 0.084G | 0.044G | 上板 5/5 PASS（`integration-v2` `ad3119f`），bitstream 和 Opt 5 同一份 RTL |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -460,6 +461,26 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - 這個差也包含自訂模型省下的部分。自訂模型在 Opt 4 的 bitstream 上沒有單獨量過，所以分不出兩邊各省多少。
 - profile（sample 0，176.9M）：LN 17 組合計 17.0M，其中 NPU 的三個 pass 3.5M，其他是 cbo、每列 MEAN 的 float 步驟和輸入重疊段的備份。剩下最大的是 FC 84.5M（48%）、MUL 58.3M（幾乎都在 8 組 ATTN 裡）、BMM 12.5M。
 - 細節見 `Platform/sw/project/NPU_README.md` 的 14.9。
+
+---
+
+## 2c：分數是常數的 attention 只算一列（software，陳彥儒）
+
+**改了什麼：** `fusion.cc` 的 `plan_const_attn()`。8 層 attention 裡有 6 層（layer 0、2、3、5、6、7）的 scale MUL 對 256 種 int8 輸入都輸出同一個值，所以分數只剩 mask，每個 head、每一列都一樣。這 6 層的 Q FC、K FC（連同它們的 RESHAPE、TRANSPOSE）和 QKᵀ 都不跑，MUL → ADD → ADD → SOFTMAX 只算第 0 列，其他列複製。P·V、FC(O) 照常在 NPU 上跑。判斷只用量化參數和模型常數，對任何輸入都成立。細節見 `Platform/sw/project/NPU_README.md` 第 16 節。
+
+**為什麼：** Opt 5 的 profile（sample 0，176.9M）裡 MUL 58.3M 幾乎都在 8 組 ATTN，是 FC 之後最大的一塊。
+
+**驗證：** host model golden 5/5；和原模型、原版 TFLM kernel 比 400 筆隨機輸入，logits 每個 bit 都一樣；逐 op dump 不一樣的 80 個都是沒有被執行中的 op 讀到的中間結果。每次 inference FC 50 → 38 次、BMM 128 → 80 次，板上 `npu_stats` 沒有 fallback、error。
+
+**上板（2026-12-15，`integration-v2` `ad3119f`）：** bitstream 從同一份 RTL 重新 build（WNS +0.151 ns、WHS +0.011 ns）。選單 `t` 五筆都 PASS。
+
+| | Opt 5（自訂模型） | Opt 5 + 2c | 差 |
+|---|---|---|---|
+| 五筆平均 | 167.5M | 121.35M | −46.15M（−27.6%） |
+| 五筆合計 | 12.88 s | 9.33 s | −3.55 s |
+
+- 每一筆：127.90M、119.45M、119.60M、119.80M、120.01M。sample 0 多的約 8M 是開機後第一次 inference 的一次性成本（FC 權重第一次 clean 7.0M、建融合計畫 1.3M）；同一次開機先跑 `t` 再 profile sample 0 是 119.82M。
+- 總表的 FC + BMM、其他 op 是第一次 inference 的 profile（128.15M），和前面幾列一樣。暖機後（119.82M）：FC 66.4M（55%）、ADD 21.6M（18%，大部分是 LN_NPU）、MUL 20.5M（17%，layer 1、4 的 ATTN 各 8.33M）、BMM 10.3M（9%）。
 
 ---
 
