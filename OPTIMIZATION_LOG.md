@@ -15,7 +15,7 @@
 | Opt 3 + fusion | software：連續的 int8 op 合成一次算（`fusion.cc`），FC、BMM 直接寫出 TRANSPOSE、RESHAPE 之後的排列 | 0.469G | 0.149G | 0.319G | 上板 5/5 PASS（`integration-v2` `71f7494`） |
 | Opt 4 | P = 64：一個 cycle 64 個 MAC | 0.421G | 0.098G | 0.319G | 上板 5/5 PASS（`hw-v2` `7cb9b74`），完整 SoC post-route WNS +0.062 ns |
 | Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass）；driver 是張睿承寫的 | 0.168G | – | – | 上板 5/5 PASS（`integration-v2` `715299a`，含自訂模型），完整 SoC post-route WNS +0.151 ns |
-| v3 Opt A | `gemm_engine` 讀 B、算、寫 C 重疊（B、C buffer 各兩個 bank），指令和 driver 不變 | 尚待上板（目前推測約 0.145G） | – | – | simulation 通過（`hw-v3`），尚待合成 |
+| v3 Opt A | `gemm_engine` 讀 B、算、寫 C 重疊（B、C buffer 各兩個 bank），指令和 driver 不變 | 0.148G | – | – | 上板 5/5 PASS（`hw-v3` `3c39781`，firmware 和 Opt 5 一樣），完整 SoC post-route WNS +0.166 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -484,6 +484,34 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - BERT 大小的 tile（固定 latency 的 memory model）：RUN 少 13–50%，LOAD_A、COMPUTE 不變，LOAD_B 只剩第一個 token、WRITE_C 只剩最後一個 token。例如 FC 的 M = 128、K = 512、N = 125：RUN_Q8 168,597 → 146,899。完整的表在 `NPU_README.md` 16.6。
 
 **預估：** 目前推測 FC、BMM 的 LOAD_B 和 WRITE_C 幾乎都會藏掉，每筆 inference 約少 20–24M（167.5M → 約 145M）。資源上 B buffer 深度加倍、C buffer 的 LUTRAM 從 4 × 256 × 8 變 4 × 512 × 8，尚待合成確認。
+
+**完整 SoC 的 post-route（2026-12-15，`make prog`，`hw-v3` `3c39781`）：timing 過了。**
+
+- WNS = +0.166 ns、WHS = +0.009 ns（Opt 5 是 +0.151、+0.011）。最慢的是 reset 的 recovery path：`cpu_psr` → `u_gemm_engine` 的 `w_entry_r` async clear，0 層 logic，14.7 ns 幾乎都是 routing。Opt 5 最慢的也是這種 path，終點在 CPU 的 register file。
+- 不是 reset 的最慢 path 還是 CPU 的 `m_EX_MEM` → instruction queue 的 CE，+0.172 ns（Opt 5 是 +0.190 ns）。報表列出的 path 裡沒有 NPU 的同步 path，所以 NPU 的 setup slack 至少 +0.172 ns。
+
+| 資源 | Opt 5 | Opt A | 多了 |
+|---|---|---|---|
+| NPU LUT | 7,116（LUTRAM 656） | 7,472（LUTRAM 848） | +356 |
+| NPU FF | 4,770 | 4,808 | +38 |
+| NPU BRAM | 48 RAMB36 + 16 RAMB18 | 48 RAMB36 + 16 RAMB18 | 0 |
+| NPU DSP | 120 | 120 | 0 |
+| 整個 SoC | 35,856 LUT（56.6%）、75 BRAM tile、124 DSP | 36,197 LUT（57.1%）、75 BRAM tile、124 DSP | +341 LUT |
+
+- `gemm_engine` 自己的 LUTRAM 從 368 變 560，是 C buffer 變兩個 bank。B buffer 深度加倍後還是 16 個 RAMB18。`axi_write_engine` 的 LUT 從 157 變 223。
+
+**上板（2026-12-15，劉冠璘的板子）：** bitstream 是上面這一版，firmware 是 `integration-v2` `d57632e`，和 Opt 5 一樣。選單 `t` 五筆都 PASS。
+
+| | Opt 5 | Opt A | 差 |
+|---|---|---|---|
+| sample 0 | 167.3M | 155.13M | −12.2M |
+| sample 1–4 平均 | 167.6M | 146.10M | −21.5M（−12.8%） |
+| 五筆平均 | 167.5M | 147.90M | −19.6M（−11.7%） |
+| 五筆合計 | 12.88 s | 11.38 s | −1.50 s |
+
+- 每一筆：155.13M、145.75M、145.93M、146.20M、146.51M。
+- sample 1–4 少 21.5M，在事先估的 20–24M 裡面。
+- 這次 sample 0 比其他筆多約 9.0M。目前推測是第一次 inference 要 clean FC 的 filter（約 786k 條 cache line，`NPU_README.md` 7.5）。Opt 5 那次 sample 0 沒有多，目前推測是 `t` 之前先跑過 profile，filter 已經 clean 過，尚待確認。所以這裡用 sample 1–4 比。
 
 ---
 

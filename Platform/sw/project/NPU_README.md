@@ -1039,4 +1039,10 @@ BERT 大小的 tile（`NPU_tb` 的 C model case，固定 latency 的 memory mode
 | RUN_Q8 | 64 | 125 | 125 | 27,845 | 20,035 | 41 | 24 | 28.0% |
 
 - LOAD_A、COMPUTE 和 v2 完全一樣。v3 剩下的 LOAD_B 是第一個 token 的 B，WRITE_C 是最後一個 token 的寫回，其他都藏在 COMPUTE 裡。
-- tb 的 memory latency 比板子上的 DDR 短，所以上板省的比例會比這張表多。Opt 4 上板 sample 0：FC 的 LOAD_B 18.51M、WRITE_C 3.45M，BMM 1.24M、1.00M。這幾種 tile 每個 token 讀 B、寫 C 的時間都比算的時間短，目前推測幾乎都會藏掉，每筆 inference 約少 20–24M（Opt 5 的 167.5M → 約 145M）。尚待上板確認。
+- tb 的 memory latency 比板子上的 DDR 短，所以上板省的比例會比這張表多。Opt 4 上板 sample 0：FC 的 LOAD_B 18.51M、WRITE_C 3.45M，BMM 1.24M、1.00M。這幾種 tile 每個 token 讀 B、寫 C 的時間都比算的時間短，目前推測幾乎都會藏掉，每筆 inference 約少 20–24M（Opt 5 的 167.5M → 約 145M）。上板結果見 16.7。
+
+### 16.7 板子
+
+- 完整 SoC post-route（`make prog`，`hw-v3` `3c39781`）：WNS +0.166 ns、WHS +0.009 ns。NPU 多 356 LUT（LUTRAM 656 → 848，C buffer 變兩個 bank），BRAM、DSP 不變。
+- 上板（2026-12-15，firmware 和 Opt 5 一樣）：選單 `t` 五筆都 PASS，155.13M、145.75M、145.93M、146.20M、146.51M。sample 1–4 平均從 167.6M 變 146.1M（−21.5M），在 16.6 估的範圍裡。
+- sample 0 多的約 9.0M，目前推測是第一次 inference clean FC filter 的時間（7.5）。
