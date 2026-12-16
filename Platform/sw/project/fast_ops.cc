@@ -515,9 +515,18 @@ bool fast_softmax_rows_mapped(const tflite::SoftmaxParams& params, const int8_t*
   const SoftmaxTable& t =
       softmax_table(params.input_multiplier, params.input_left_shift, params.diff_min);
   uint8_t v[kSoftmaxMappedMaxDepth];   // 127 - lut[x]: the row max is the smallest
+  uint8_t uu[256];                     // 127 - lut[x], by x + 128
+  for (int i = 0; i < 256; ++i) uu[i] = (uint8_t)(127 - lut[i]);
+  // Only d < ncut has an exp sum term and an output above -128 (exp0 < 0 for
+  // every d >= ncut). With few such d, each row's outputs come from a table
+  // olut[0..ncut) set up per row, and olut[d >= ncut] stays -128.
+  const bool few = t.ncut <= kSoftmaxFewD;
   int8_t olut[256];
-  uint16_t stamp[256];                 // olut[d] valid when stamp[d] == row id
-  for (int d = 0; d < 256; ++d) stamp[d] = 0;
+  uint16_t stamp[256];                 // !few: olut[d] valid when stamp[d] == row id
+  for (int d = 0; d < 256; ++d) {
+    olut[d] = -128;
+    stamp[d] = 0;
+  }
   uint16_t id = 0;
   // Plateaus of the table: every x in [plo[x], phi[x]] maps to lut[x]. A row
   // whose values all lie in in[0]'s plateau maps to one value everywhere:
@@ -531,14 +540,28 @@ bool fast_softmax_rows_mapped(const tflite::SoftmaxParams& params, const int8_t*
   int8_t flat_out = 0;
   bool flat_ready = false;
   int32_t flat_sum = 0;
+  // The loops below have no data-dependent branches and do several columns
+  // per iteration: this core pays for every taken branch.
   for (int i = 0; i < outer_size; ++i) {
     const int8_t* in = input_data + (size_t)i * in_stride;
     int8_t* out = output_data + (size_t)i * out_stride;
     {
-      const int lo = plo[in[0] + 128], hi = phi[in[0] + 128];
-      int c = 1;
-      while (c < depth && in[c] >= lo && in[c] <= hi) ++c;
-      if (c == depth) {
+      const int lo = plo[in[0] + 128];
+      const uint32_t w = (uint32_t)(phi[in[0] + 128] - lo);
+      uint32_t bad = 0;   // x - lo > w (unsigned): x outside [lo, hi]
+      int c = 0;
+      for (; c + 8 <= depth && !bad; c += 8) {
+        bad |= (uint32_t)(in[c] - lo) > w;
+        bad |= (uint32_t)(in[c + 1] - lo) > w;
+        bad |= (uint32_t)(in[c + 2] - lo) > w;
+        bad |= (uint32_t)(in[c + 3] - lo) > w;
+        bad |= (uint32_t)(in[c + 4] - lo) > w;
+        bad |= (uint32_t)(in[c + 5] - lo) > w;
+        bad |= (uint32_t)(in[c + 6] - lo) > w;
+        bad |= (uint32_t)(in[c + 7] - lo) > w;
+      }
+      for (; c < depth && !bad; ++c) bad |= (uint32_t)(in[c] - lo) > w;
+      if (!bad) {
         if (!flat_ready) {
           flat_sum = 0;
           for (int k = 0; k < depth; ++k) flat_sum += t.acc[0];   // the same adds as below
@@ -550,16 +573,52 @@ bool fast_softmax_rows_mapped(const tflite::SoftmaxParams& params, const int8_t*
       }
     }
     // pass 1: map, keep the max (as the smallest 127 - value)
-    int lo = 255;
-    for (int c = 0; c < depth; ++c) {
-      const int u = 127 - lut[in[c] + 128];
-      v[c] = (uint8_t)u;
-      lo = u < lo ? u : lo;
+    uint32_t lo = 255;
+    {
+      int c = 0;
+      for (; c + 4 <= depth; c += 4) {
+        const uint32_t u0 = uu[in[c] + 128], u1 = uu[in[c + 1] + 128];
+        const uint32_t u2 = uu[in[c + 2] + 128], u3 = uu[in[c + 3] + 128];
+        v[c] = (uint8_t)u0;
+        v[c + 1] = (uint8_t)u1;
+        v[c + 2] = (uint8_t)u2;
+        v[c + 3] = (uint8_t)u3;
+        const uint32_t m01 = u0 < u1 ? u0 : u1, m23 = u2 < u3 ? u2 : u3;
+        const uint32_t m = m01 < m23 ? m01 : m23;
+        lo = m < lo ? m : lo;
+      }
+      for (; c < depth; ++c) {
+        const uint32_t u = uu[in[c] + 128];
+        v[c] = (uint8_t)u;
+        lo = u < lo ? u : lo;
+      }
     }
-    // pass 2: d = max - value = v[c] - lo
+    // pass 2: d = max - value = v[c] - lo (the same adds in the same order)
     int32_t sum = 0;
-    for (int c = 0; c < depth; ++c) sum += t.acc[v[c] - lo];
+    {
+      int c = 0;
+      for (; c + 4 <= depth; c += 4) {
+        sum += t.acc[v[c] - lo];
+        sum += t.acc[v[c + 1] - lo];
+        sum += t.acc[v[c + 2] - lo];
+        sum += t.acc[v[c + 3] - lo];
+      }
+      for (; c < depth; ++c) sum += t.acc[v[c] - lo];
+    }
     const SoftmaxRow rr = softmax_row(sum);
+    if (few) {
+      // pass 3: every d < ncut first (at most kSoftmaxFewD), then a lookup
+      for (int d = 0; d < t.ncut; ++d) olut[d] = softmax_out(t, rr, d);
+      int c = 0;
+      for (; c + 4 <= depth; c += 4) {
+        out[c] = olut[v[c] - lo];
+        out[c + 1] = olut[v[c + 1] - lo];
+        out[c + 2] = olut[v[c + 2] - lo];
+        out[c + 3] = olut[v[c + 3] - lo];
+      }
+      for (; c < depth; ++c) out[c] = olut[v[c] - lo];
+      continue;
+    }
     // pass 3: each distinct d computed once, on first use
     if (++id == 0) {
       for (int d = 0; d < 256; ++d) stamp[d] = 0;

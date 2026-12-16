@@ -130,6 +130,18 @@ struct NpuStats {
 };
 extern NpuStats npu_stats;
 
+// Ranges known to hold no dirty cache line (section 14.15): written by a
+// RUN_Q8 FC or an LN pass 3 behind the cache (no line left after
+// out_finish), and not written by the CPU since. An operand inside one is not
+// cleaned. The CPU writes are reported from the op loop (aaml_op_begin in
+// fusion.cc): reset at the start of every Invoke, forget before an op writes.
+void npu_known_clean_reset(void);
+void npu_known_clean_forget(const void* p, size_t bytes);
+extern uint64_t npu_clean_skipped_lines;   // lines not cleaned thanks to them
+#ifdef NPU_SW_EMU
+extern uint32_t npu_known_clean_violations;   // host check (npu_api.cc)
+#endif
+
 // true (default): use RUN_Q8 whenever section 12.3 allows it. false: always
 // RUN + CPU requantize (the v2 flow), for A/B measurements and the host test.
 extern bool npu_use_q8;

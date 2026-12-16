@@ -208,6 +208,14 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
           npu_stats.fc.b_copies, npu_stats.bmm.a_copies, npu_stats.bmm.b_copies);
   fprintf(stderr, "invoke %u npu ln: %u calls %u fallbacks, %u passes, %u errors\n", id,
           npu_stats.ln.calls, npu_stats.ln.fallbacks, npu_stats.ln.runs, npu_stats.ln.run_errors);
+  fprintf(stderr, "invoke %u npu clean lines: done %lu, skipped (known clean) %lu\n", id,
+          (unsigned long)(npu_stats.fc.clean_lines + npu_stats.bmm.clean_lines +
+                          npu_stats.ln.clean_lines),
+          (unsigned long)npu_clean_skipped_lines);
+#ifdef NPU_SW_EMU
+  fprintf(stderr, "invoke %u npu known-clean violations (cumulative) %u\n", id,
+          npu_known_clean_violations);
+#endif
 #ifdef HOST_HAS_FUSION
   fprintf(stderr, "invoke %u ln out overlaps input %u, lost %u\n", id,
           aaml_fusion_stats.ln_overlap, aaml_fusion_stats.ln_lost);

@@ -98,6 +98,10 @@ void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, 
 // BATCH_MATMUL; aaml_fusion_eval and aaml_fusion_fc check it themselves.
 bool aaml_fusion_skip_dead(TfLiteContext* context, const TfLiteNode* node);
 
+// Called by MicroGraph::InvokeSubgraph (tflm_patches) before op op_index
+// runs: keeps npu_api's known-clean ranges true (section 14.15).
+void aaml_op_begin(TfLiteContext* ctx, const TfLiteNode* node, int op_index);
+
 // Run-time switch (default true) and counters for the report.
 extern bool aaml_fusion_enabled;
 struct AamlFusionStats {

@@ -664,7 +664,8 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + 刪掉權重 clean、多餘的 inval、LN 重疊備份（14.11） | 153.1M | −80.4% |
 | + uniform 層：ATTN 只算一列、BMM 用 column sum、out-proj FC 只算一列、跳過死掉的 Q / K / Q·Kᵀ（14.12） | 98.8M | −87.4% |
 | + 非 uniform 層的 ATTN 融合 softmax、整列落在同一個平台就直接填（14.13） | 85.25M | −89.1% |
-| + LN 每列 MEAN 的區間快取、RSQRT 表跨 inference 保留（14.14） | **84.1M** | **−89.3%** |
+| + LN 每列 MEAN 的區間快取、RSQRT 表跨 inference 保留（14.14） | 84.1M | −89.3% |
+| + 非 uniform 層 ATTN 的迴圈無分支、跳過已知乾淨的 clean（14.15） | **81.6M** | **−89.6%** |
 
 BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一版見 13.11）：
 
@@ -678,7 +679,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 | MEAN | 34 | 12.9M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
 | TRANSPOSE / RESHAPE | 32 / 33 | 44k / 39k | 32 個 TRANSPOSE 和 32 個 RESHAPE 都跳過（原本合計 43.4M） |
 
-5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）→ 12.9 s（14.9，Opt 5 bitstream）→ 12.2 s（14.10）→ 11.8 s（14.11）→ 7.6 s（14.12）→ 6.56 s（14.13）→ 6.47 s（14.14）。
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）→ 12.9 s（14.9，Opt 5 bitstream）→ 12.2 s（14.10）→ 11.8 s（14.11）→ 7.6 s（14.12）→ 6.56 s（14.13）→ 6.47 s（14.14）→ 6.28 s（14.15）。
 
 ### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
 
@@ -1130,6 +1131,63 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
 - 5 筆全部 PASS：85.7M / 83.3M / 83.4M / 83.8M / 84.3M。sample 0 是冷的，比其他筆多約 2M。
 - 這一版 sample 0 的 profile：FC 63.9M（76.5%，NPU run 約 59.7M：compute 36.5M、load_b 14.0M、load_a 6.8M、write 2.4M）、MUL 6.7M、BMM 5.9M、ADD（LN）5.7M。
 - 剩下最大的是 FC 的 load_b 和 write：要和 compute 重疊得改 `gemm_engine.v`（B、C 雙 buffer），這次沒有做。
+
+### 14.15 非 uniform 層 ATTN 的迴圈、跳過已知乾淨的 clean
+
+**1. 非 uniform 層的 ATTN（`fast_softmax_rows_mapped`）**
+
+上板量 14.13 版本的時間分布（sample 0，兩層合計 5.9M）：
+
+| 部分 | 列數 | cycles | 每列 |
+|---|---|---|---|
+| 整列平的 | 1716 | 3.26M | 約 1.9k |
+| 不平的：pass 1（查表、找最大） | 284 | 0.86M | 約 3.0k |
+| 不平的：pass 2（exp sum） | 284 | 0.54M | 約 1.9k |
+| 不平的：GetReciprocal | 284 | 0.12M | 約 0.4k |
+| 不平的：pass 3（輸出） | 284 | 1.02M | 約 3.6k |
+| 建表（`attn_tables`，8 層） | — | 0.72M | — |
+
+- 每個元素約 15 cycles：這顆 CPU 每個 taken branch 都要付代價。
+- 這兩層的 softmax 參數 `diff_min = 0`：只有 d = 0 有 exp 項，其他輸出都是 −128（`ncut = 1`）。
+- 改法（結果不變）：
+  - 平台檢查改成 `(unsigned)(x − lo) > w` 的 OR 累加，一次 8 個，每 8 個才判斷一次；
+  - pass 1、2、3 一次做 4 個；pass 1 用預先算好的 127 − lut 表，最大值用兩兩比較；
+  - `ncut ≤ 16`（`kSoftmaxFewD`）時，每列先算 d < ncut 的輸出，其他固定 −128，pass 3 只剩查表；否則照舊用 stamp。
+- 結果：#66 2.73M → 2.25M，#192 3.09M → 2.51M。剩下的大多應該是讀 x、寫輸出的 cache miss（推測，沒有再拆開量）。
+- 驗證：`fast_ops_test` 5780 項通過；故意改錯（ncut 少算一個、平台檢查漏一個、最大值少比一個、sum 漏一個、輸出用錯欄）都會被抓到或 crash。
+
+**2. 跳過已知乾淨的 clean（`npu_api.cc` 的 known-clean、`tflm_patches` 的 `micro_graph.cc`）**
+
+- 觀察：NPU 讀的運算元大多是上一個 NPU op 寫出的。RUN_Q8 / LN pass 3 寫完並 `out_finish` 之後，那段在 cache 裡一條 line 都沒有；只要 CPU 之後沒寫，就不會有 dirty line，`cbo.clean` 是白做。
+- 紀錄（最多 32 段）只表示「這段沒有 dirty line」：
+  - 新增：`npu_fc_int8`（RUN_Q8）、`npu_fc_int8_heads` 成功後加 [out, out + N·M)；`npu_layernorm` 成功後加 out；
+  - 移除：NPU 要寫的範圍（`out_prepare`）；TFLM 每個 op 執行前，這個 op 的輸出（CPU 可能寫）；
+  - CPU group（LN_TAIL、SQD_MEAN、ATTN、BMM_OUT）的 head 會提前寫 group 的最後輸出，所以 head 執行前移除整個 group 所有 op 的輸出；
+  - 已經跑過的 group 成員不寫任何東西，不動；
+  - 每次 Invoke 的 op 0 前全部清掉（輸入是 CPU 寫的）；
+  - 移除永遠安全（只是照舊 clean），所以滿了就丟最舊的。
+- `clean_operand` 的範圍整段落在某一段紀錄內就不 clean。
+- hook：`MicroGraph::InvokeSubgraph` 在每個 op 的 invoke 前呼叫 `aaml_op_begin(context, node, i)`（weak，沒有 `fusion.cc` 的程式也能 link）。這是 `tflm_patches` 新增的檔案，tflite-micro 本身沒改。
+- 為什麼正確：紀錄只加在剛被 NPU 寫的 live tensor 上。它活著時，planner 不會讓別的 tensor 或 scratch 和它重疊，所以 CPU 寫進來只可能是寫它自己，而會這樣寫的地方（op 的輸出、group 提前寫出）都在寫之前移除。它死後同一塊被重用時，新 tensor 的寫入者在寫之前也會移除（CPU 寫），或者由 `out_prepare` 移除（NPU 寫）。
+- host 驗證不到 cache（cbo 在 host 上沒有作用），所以 host 加了一個檢查器（`NPU_SW_EMU`）：
+  - 新增紀錄時存一份資料，跳過 clean 時比對，不同就印 `known-clean VIOLATION`；
+  - golden 和隨機輸入都是 0 次；
+  - 故意在 LN 成功後用 CPU 改一個 byte（沒有移除紀錄），檢查器每次 inference 都會報出來。
+- 注意：把 hook 整個拿掉，在目前的輸入上也是 0 次違規。也就是說這個模型目前的記憶體配置用不到它，hook 是給其他情況的保險（例如不同輸入讓不同層變成 uniform，CPU 寫的位置跟著變）。
+- 板子上 clean 的條數（sample 0）：FC 98242 → 4151，LN 58086 → 12031，BMM 20158 → 12126；共跳過 148128 條。
+
+**驗證**
+- host：golden 5/5，`compare_random.sh` 和 14.14 比 400 筆完全一樣，`run_host_test.sh` 全部通過（C model 1137、host 785、fast ops 5780、q8 371、mutant 15/15，ASan/UBSan 乾淨）。
+
+**板子**（Opt 5 bitstream，65 MHz，sample 0 是冷的）
+
+| 版本 | ATTN #66 + #192 | FC 的 NPU 外時間 | LN setup | 每筆平均 | 5 筆合計 |
+|---|---|---|---|---|---|
+| 14.14 | 5.82M | 2.00M | 0.72M | 84.1M（1.29 s） | 420.5M（6.47 s） |
+| 這一版 | 4.76M | 1.07M | 0.27M | **81.6M（1.26 s）** | **408.1M（6.28 s）** |
+
+- 5 筆全部 PASS：83.2M / 80.9M / 81.0M / 81.3M / 81.7M。
+- sample 0 的 profile（81.0M）：FC 63.0M（77.7%，NPU run 59.7M）、BMM 5.8M、MUL 5.6M、ADD（LN）5.3M。
 
 ## 15. 自訂模型：最後一層只算 token 0
 

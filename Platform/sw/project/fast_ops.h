@@ -67,6 +67,7 @@ bool fast_softmax_rows(const tflite::SoftmaxParams& params, const int8_t* input_
 // / out_stride bytes apart; depth <= kSoftmaxMappedMaxDepth. Bit-identical to
 // mapping each row and calling fast_softmax_rows; output must not overlap input.
 const int kSoftmaxMappedMaxDepth = 1024;
+const int kSoftmaxFewD = 16;   // up to this many d with an output above -128: per-row table
 bool fast_softmax_rows_mapped(const tflite::SoftmaxParams& params, const int8_t* lut,
                               const int8_t* input_data, int in_stride, int8_t* output_data,
                               int out_stride, int outer_size, int depth);

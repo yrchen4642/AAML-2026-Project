@@ -32,8 +32,86 @@
 NpuStats npu_stats;
 bool npu_use_q8 = true;
 
+uint64_t npu_clean_skipped_lines;
+
 void npu_reset_stats(void) {
   npu_stats = NpuStats();
+  npu_clean_skipped_lines = 0;
+}
+
+// -----------------------------------------------------------------------------
+// Known-clean ranges (section 14.15). Each entry is [lo, hi). Dropping an entry
+// is always safe (the operand is then cleaned as before); adding one is safe
+// only right after the NPU wrote the range behind the cache.
+// -----------------------------------------------------------------------------
+const int kKnown = 32;
+struct KnownClean {
+  uintptr_t lo[kKnown], hi[kKnown];
+  int n;
+};
+static KnownClean g_known;   // a struct: .bss (zeroed), not .sbss
+
+#ifdef NPU_SW_EMU
+// Host check: each entry keeps a copy of its bytes from when the NPU wrote
+// them. A skipped clean whose bytes differ means the CPU wrote them without
+// a forget: on the board that write could still sit dirty in the cache.
+#include <stdlib.h>
+static uint8_t* g_known_copy[kKnown];
+uint32_t npu_known_clean_violations;
+static void known_copy_drop(int i) { free(g_known_copy[i]); g_known_copy[i] = nullptr; }
+#endif
+
+static void known_remove(int i) {
+#ifdef NPU_SW_EMU
+  known_copy_drop(i);
+#endif
+  for (int k = i + 1; k < g_known.n; ++k) {
+    g_known.lo[k - 1] = g_known.lo[k];
+    g_known.hi[k - 1] = g_known.hi[k];
+#ifdef NPU_SW_EMU
+    g_known_copy[k - 1] = g_known_copy[k];
+    g_known_copy[k] = nullptr;
+#endif
+  }
+  g_known.n--;
+}
+
+void npu_known_clean_reset(void) {
+  while (g_known.n > 0) known_remove(g_known.n - 1);
+}
+
+void npu_known_clean_forget(const void* p, size_t bytes) {
+  const uintptr_t a = (uintptr_t)p, e = a + bytes;
+  for (int i = g_known.n - 1; i >= 0; --i)
+    if (g_known.lo[i] < e && a < g_known.hi[i]) known_remove(i);
+}
+
+static void known_clean_add(const void* p, size_t bytes) {
+  if (bytes == 0) return;
+  if (g_known.n == kKnown) known_remove(0);   // full: drop the oldest
+  g_known.lo[g_known.n] = (uintptr_t)p;
+  g_known.hi[g_known.n] = (uintptr_t)p + bytes;
+#ifdef NPU_SW_EMU
+  g_known_copy[g_known.n] = (uint8_t*)malloc(bytes);
+  if (g_known_copy[g_known.n]) memcpy(g_known_copy[g_known.n], p, bytes);
+#endif
+  g_known.n++;
+}
+
+static bool known_clean(const void* p, uint32_t bytes) {
+  const uintptr_t a = (uintptr_t)p, e = a + bytes;
+  for (int i = 0; i < g_known.n; ++i)
+    if (g_known.lo[i] <= a && e <= g_known.hi[i]) {
+#ifdef NPU_SW_EMU
+      if (g_known_copy[i] && memcmp(g_known_copy[i] + (a - g_known.lo[i]), p, bytes) != 0) {
+        if (npu_known_clean_violations++ == 0)
+          printf("[NPU] known-clean VIOLATION: %lu bytes at %p changed since the NPU wrote them\n",
+                 (unsigned long)bytes, p);
+      }
+#endif
+      return true;
+    }
+  return false;
 }
 
 static void print_u64(uint64_t v) {
@@ -77,6 +155,9 @@ void npu_print_stats(void) {
   print_op_stats("fc", npu_stats.fc);
   print_op_stats("bmm", npu_stats.bmm);
   print_op_stats("ln", npu_stats.ln);
+  printf("[NPU] known clean: skipped_clean_lines=");
+  print_u64(npu_clean_skipped_lines);
+  printf("\n");
 }
 
 // -----------------------------------------------------------------------------
@@ -139,10 +220,18 @@ extern "C" const char _srodata[], _erodata[];
 static uint32_t clean_operand(const void* p, uint32_t bytes) {
   const uintptr_t a = (uintptr_t)p;
   if (a >= (uintptr_t)_srodata && a + bytes <= (uintptr_t)_erodata) return 0;
+  if (known_clean(p, bytes)) {
+    npu_clean_skipped_lines += (bytes + NPU_CACHE_LINE - 1) / NPU_CACHE_LINE;
+    return 0;
+  }
   return cache_clean(p, bytes);
 }
 #else
 static inline uint32_t clean_operand(const void* p, uint32_t bytes) {
+  if (known_clean(p, bytes)) {   // the host counts the lines it would skip
+    npu_clean_skipped_lines += (bytes + NPU_CACHE_LINE - 1) / NPU_CACHE_LINE;
+    return 0;
+  }
   return cache_clean(p, bytes);
 }
 #endif
@@ -153,6 +242,9 @@ static inline uint32_t clean_operand(const void* p, uint32_t bytes) {
 // dirty copy can be evicted later over the NPU's result. After the last RUN
 // the caller invalidates the whole range (all lines are clean by then).
 static inline void out_prepare(void* p, uint32_t bytes, NpuOpStats& st) {
+  // the NPU is about to change these bytes: entries over them are dropped
+  // (still clean, but the host check compares bytes)
+  npu_known_clean_forget(p, bytes);
 #ifndef NPU_HW_COHERENCE
   const uintptr_t line = NPU_CACHE_LINE;
   const uintptr_t a = (uintptr_t)p, end = a + bytes;
@@ -434,16 +526,22 @@ static bool run_op(NpuOpStats& st, const int8_t* A, const int32_t* bias, int M, 
 // -----------------------------------------------------------------------------
 // fully_connected: output[b*M + m]   (== reference out_c + output_depth*b)
 // -----------------------------------------------------------------------------
+// The output is known clean after a RUN_Q8 call that succeeded (RUN: the CPU
+// requantized it). Its bytes are [output, output + batches * M) either way.
 bool npu_fc_int8(const int8_t* input, const int8_t* filter, const int32_t* bias,
                  int8_t* output, int batches, int K, int M, const NpuQuant& q) {
-  return run_op(npu_stats.fc, filter, bias, M, K, input, batches, output, q);
+  const bool ok = run_op(npu_stats.fc, filter, bias, M, K, input, batches, output, q);
+  if (ok && q8_ok(q)) known_clean_add(output, (size_t)batches * M);
+  return ok;
 }
 
 // fully_connected, output split by heads: output[(m/H)*batches*H + b*H + m%H]
 bool npu_fc_int8_heads(const int8_t* input, const int8_t* filter, const int32_t* bias,
                        int8_t* output, int batches, int K, int M, int H, const NpuQuant& q) {
   if (H < 1) return false;
-  return run_op(npu_stats.fc, filter, bias, M, K, input, batches, output, q, H);
+  const bool ok = run_op(npu_stats.fc, filter, bias, M, K, input, batches, output, q, H);
+  if (ok) known_clean_add(output, (size_t)batches * M);   // heads: RUN_Q8 only
+  return ok;
 }
 
 // -----------------------------------------------------------------------------
@@ -671,6 +769,7 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
   st.inval_lines += out_finish(j.out, n, status != 0);
   st.cnt[NPU_CNT_WRITE_C] += perf_get_mcycle64() - t0;
   if (status != 0) { st.run_errors++; return NPU_LN_OUT_BAD; }
+  known_clean_add(j.out, n);
   return NPU_LN_OK;
 }
 

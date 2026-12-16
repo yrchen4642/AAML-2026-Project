@@ -34,8 +34,46 @@
 bool aaml_fusion_enabled = true;
 AamlFusionStats aaml_fusion_stats;
 
+namespace {
+// Forget the known-clean ranges (npu_api.h) that tensor t's bytes overlap:
+// the CPU may write it. Unknown size: forget them all.
+void forget_tensor(TfLiteContext* ctx, int t) {
+  if (t < 0) return;
+  const TfLiteEvalTensor* e = ctx->GetEvalTensor(ctx, t);
+  if (e == nullptr || e->data.raw == nullptr) return;   // no bytes in the arena
+  size_t el = 0;
+  switch (e->type) {
+    case kTfLiteInt8: case kTfLiteUInt8: case kTfLiteBool: el = 1; break;
+    case kTfLiteInt16: case kTfLiteUInt16: case kTfLiteFloat16: el = 2; break;
+    case kTfLiteInt32: case kTfLiteUInt32: case kTfLiteFloat32: el = 4; break;
+    case kTfLiteInt64: case kTfLiteUInt64: case kTfLiteFloat64: el = 8; break;
+    default: break;
+  }
+  size_t n = 1;
+  bool known = el != 0 && e->dims != nullptr;
+  for (int i = 0; known && i < e->dims->size; ++i) {
+    if (e->dims->data[i] < 0) known = false;
+    else n *= (size_t)e->dims->data[i];
+  }
+  if (!known) {
+    npu_known_clean_reset();
+    return;
+  }
+  npu_known_clean_forget(e->data.raw, n * el);
+}
+
+void forget_outputs(TfLiteContext* ctx, const TfLiteNode* node) {
+  if (node == nullptr || node->outputs == nullptr) return;
+  for (int i = 0; i < node->outputs->size; ++i) forget_tensor(ctx, node->outputs->data[i]);
+}
+}  // namespace
+
 #if !defined(TFLM_MODEL_ENABLED) || !TFLM_MODEL_ENABLED
 // Firmware without a model: no TFLM kernels call in, and there is no g_model.
+void aaml_op_begin(TfLiteContext* ctx, const TfLiteNode* node, int op_index) {
+  if (op_index == 0) npu_known_clean_reset();
+  forget_outputs(ctx, node);
+}
 void aaml_fusion_register_arith(const TfLiteNode*, AamlOpKind, const tflite::ArithmeticParams&) {}
 void aaml_fusion_register_softmax(const TfLiteNode*, const tflite::SoftmaxParams&) {}
 void aaml_fusion_register_mean(const TfLiteNode*, int32_t, float, int32_t, float, int) {}
@@ -1407,6 +1445,26 @@ int op_of_node(const TfLiteNode* node) {
   return t >= 0 && t < kMaxTensors ? g_op_of_out[t] : -1;
 }
 }  // namespace
+
+// Before every op (MicroGraph::InvokeSubgraph, tflm_patches): the CPU may be
+// about to write the op's outputs, and a fused head also the group's final
+// output (LN_TAIL, SQD_MEAN, ATTN, BMM_OUT write it, or g_staged's tensor
+// later, from the head). A member of a group that ran writes nothing. LN_NPU
+// and FC_HEADS write their final output with the NPU only (on a fallback their
+// ops run one by one and come here as usual).
+void aaml_op_begin(TfLiteContext* ctx, const TfLiteNode* node, int op_index) {
+  if (op_index == 0) npu_known_clean_reset();   // a new Invoke: inputs were written
+  if (kFusionBuilt && !g_st.planned) build_plan();
+  const int op = kFusionBuilt ? op_index : -1;
+  if (op >= 0 && op < g_graph.nops && g_role[op] != 0) {
+    const Group& g = g_groups[g_group_of_op[op]];
+    if (g_role[op] == 2 && g.done) return;
+    if (g_role[op] == 1 && g.kind != kLnNpu && g.kind != kFcHeads)
+      for (int k = g.first; k <= g.last; ++k)
+        for (int i = 0; i < n_out(k); ++i) forget_tensor(ctx, op_at(k)->outputs()->Get(i));
+  }
+  forget_outputs(ctx, node);
+}
 
 bool aaml_fusion_skip_dead(TfLiteContext* context, const TfLiteNode* node) {
   if (!kFusionBuilt) return false;
