@@ -73,8 +73,8 @@ NPU 裡有 4 個 32-bit counter，分別記 NPU 花在每個 phase 的 cycle 數
 | 其他 | – | 讀到 0，rs1 用完整 32 bits 判斷 |
 
 - **一直累加**：每個 counter 只在 NPU 處於那個 phase 時加 1，所有 RUN 一直加上去。只有 board reset 會清成 0，`SET_*`、`RUN`、`READ_CNT` 都不會清。
-- **不算在內的 cycle**：每次 RUN 開頭的參數檢查和結尾回傳 status 的幾個 cycle。回傳 `PARAM_ERR` 的 RUN 不會進任何 phase，counter 不變。AXI error 的 RUN 記到回傳 status 為止（v3 出錯後要等還在進行的讀寫結束，見第 16 節）。
-- **v3 之後**：讀 B、算、寫 C 會重疊，LOAD_B 和 WRITE_C 改成記「沒在算、在等 B」和「沒在算、在等寫回」的 cycle，見 16.5。表格裡的說明是 v2 的意思。
+- **不算在內的 cycle**：每次 RUN 開頭的參數檢查和結尾回傳 status 的幾個 cycle。回傳 `PARAM_ERR` 的 RUN 不會進任何 phase，counter 不變。AXI error 的 RUN 記到回傳 status 為止（v3 出錯後要等還在進行的讀寫結束，見第 17 節）。
+- **v3 之後**：讀 B、算、寫 C 會重疊，LOAD_B 和 WRITE_C 改成記「沒在算、在等 B」和「沒在算、在等寫回」的 cycle，見 17.5。表格裡的說明是 v2 的意思。
 - **讀的時機**：RUN 是 blocking，CPU 只會在兩次 RUN 之間讀到 counter，讀的時候值不會變。`READ_CNT` 不影響 `SET_*` 存的值。
 - **會繞回去**：65 MHz 下 2³² cycles 大約 66 秒。要在每個 op（例如一次 `npu_fc_int8`）前後各讀一次，用 `uint32_t` 相減，再加進 `uint64_t` 的總數。不要整筆 inference 只讀頭尾。
 
@@ -114,7 +114,7 @@ K4 = K 往上取到 4 的倍數。每個值都用完整 32 bits 比較，例如 
 | ldc | M ~ 4096 | C 一列至少要放得下 M 個結果 |
 | a_off、b_off | -128 ~ 128 | TFLM 的 offset 是 `-zero_point`，範圍 [-127, 128]，加上 int8 之後還是 9-bit signed |
 | 對齊 | A、B、C 的 address 都是 word 對齊 | |
-| B 和 C | N 個 B 向量的範圍和 C 寫到的範圍不能重疊 | v3 寫回 token t 時可能還在讀 t + 1、t + 2 的 B（第 16 節），hardware 不檢查 |
+| B 和 C | N 個 B 向量的範圍和 C 寫到的範圍不能重疊 | v3 寫回 token t 時可能還在讀 t + 1、t + 2 的 B（第 17 節），hardware 不檢查 |
 
 AXI burst 的切法由 hardware 決定，software 不用管。
 
@@ -970,15 +970,62 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
 
 ---
 
-## 16. v3 Opt A：讀 B、算、寫 C 重疊（`gemm_engine.v`）
+## 16. 2c：分數是常數的 attention 只算一列（`fusion.cc`，陳彥儒）
+
+### 16.1 為什麼可以
+
+- 8 層 attention 裡有 6 層（layer 0、2、3、5、6、7，scale MUL 是 #24、#108、#150、#234、#276、#319），`MUL(scores, k1)` 對 256 種 int8 輸入都輸出同一個值（127）。所以 MUL → ADD(mask) → ADD(k2) 之後，分數只剩 mask 的部分，和 Q、K 無關。
+- mask 的 shape 是 [1,1,1,125]，廣播到每個 head、每一列，所以這 6 層每個 head、每一列的 softmax 結果都一樣。
+- 判斷只用 TFLM 在 Prepare 算好的 MUL 參數（`aaml_fusion_register_mul` 登記的 offset、multiplier、shift）和模型裡的常數 k1，256 種輸入全部試過，不看輸入資料，所以對任何輸入都成立（hidden case 也一樣）。layer 1、4 的 MUL 不是常數，照常算。
+
+### 16.2 做法
+
+- `plan_const_attn()`（在 `build_plan()` 最後）：每個 ATTN 組檢查三件事，全部符合才標記：
+  1. MUL 對 −128..127 都輸出同一個值（用 `ref_mul`，和 kernel 同一套算法）；
+  2. 分數來自一個 BATCH_MATMUL（QKᵀ），而且只有這個 MUL 讀它；
+  3. 這個 BATCH_MATMUL 的兩個輸入都是 FC_HEADS 組（13.9）的輸出，而且只有它讀。
+- 標記：Q、K 的 FC_HEADS 組 `dead`；QKᵀ 的角色是 3（不跑）；ATTN 組 `const_row`。`aaml_fusion_stats.const_attn` 是標記了幾層。
+- 執行時：
+  - `aaml_fusion_fc`：`dead` 的 FC 直接回傳 true，設 `g.done`，同組的 RESHAPE、TRANSPOSE 照 13.3 的機制跳過。
+  - `aaml_fusion_eval`：角色 3 的 op 直接回傳 true。`batch_matmul.cc` 的 Eval 開頭多一行 `aaml_fusion_eval`，其他 BMM 都拿到 false，照原本的方式跑。
+  - `run_attn`：查表結果對任何分數都一樣，所以只用 `luts[lut_of_col[c]][0]` 算第 0 列的 softmax，其他列直接複製。交給 P·V 的 `g_staged`（13.11）也一樣，第 0 列照算、其他列複製，padding 不動。
+- P·V 和 FC(O) 照常在 NPU 上跑 125 列。每次 inference FC 50 → 38 次、BMM 128 → 80 次、`RUN_Q8` 613 → 469 次，全部走 NPU。
+
+### 16.3 為什麼安全
+
+- Q、K、QKᵀ 的輸出只有被跳過的 op 讀（條件 2、3），也不是 graph output，所以不算不影響別人。
+- softmax 的輸出每一列都有寫：第 0 列照 TFLM 的算法算，其他列是複製，和照算的結果每個 byte 都一樣，所以 P·V 讀到的和原本完全相同。
+- 任何條件不符就不標記，那一層照原本融合的方式算。
+- 開關：`APP_DEFINES += -DAAML_NO_CONST_ATTN`（`project.mk`）只關 2c；`-DAAML_NO_FUSION` 也會關掉。執行時 `aaml_fusion_enabled = false` 時，QKᵀ 和 Q、K 的 FC 都照常算。
+
+### 16.4 測試（host model，`HOST_DEFINES=-DNPU_SW_EMU=1`）
+
+- golden 5/5，logits 和關掉 2c 時每個 bit 都一樣。stderr 的 `fusion:` 一行：`const_attn 6`，fused 57 → 45 組，跳過的 op 258 → 276 個；`npu:` 一行 FC 38 次、BMM 80 次，fallback 0、error 0。
+- 和原模型（自訂模型之前）、原版 TFLM kernel 的 host model 比 400 筆隨機輸入（`compare_random.sh`，seed 1、7）：logits 全部一樣。關掉 2c 的版本 200 筆也一樣。
+- 逐 op dump（2c 開對 2c 關，sample 0、3）：359 個 op 裡 279 個每個 byte 都一樣。不一樣的 80 個都是沒有被執行中的 op 讀到的中間結果：
+  - 6 層 Q、K、分數鏈的 Q TRANSPOSE、K FC、K TRANSPOSE、QKᵀ、MUL、ADD、ADD、SOFTMAX：2c 不算，或是 ATTN 組本來就不寫回（SOFTMAX 的結果在 `g_staged`）；
+  - 兩邊本來就不寫、內容是 buffer 殘值的 tensor：V 的 RESHAPE、P·V 的 BMM 和 TRANSPOSE（BMM_OUT），LN_NPU 裡的 MEAN、RSQRT、MUL。2c 改變了 arena 裡先前寫過的內容，所以殘值不同。
+  - 用模型的圖檢查過：每個不一樣的 tensor，讀它的 op 要嘛也在不一樣的這 80 個裡（同一條被跳過的鏈），要嘛是融合組裡不執行的成員。沒有 graph output。每層真正往下傳的輸出（FC(O) 的輸入、17 組 LN 的輸出）都一樣。
+
+### 16.5 上板（2026-12-15，`integration-v2` `ad3119f`）
+
+- bitstream 從同一份 RTL 重新 build（Opt 4 + Opt 5）：WNS +0.151 ns、WHS +0.011 ns，資源和 14 節一樣（35,856 LUT）。
+- 選單 `t` 五筆都 PASS：127.90M、119.45M、119.60M、119.80M、120.01M，平均 121.35M，五筆合計 9.33 s。Opt 5 是 167.5M、12.88 s，少 46.15M（−27.6%）。
+- sample 0 多約 8M 是開機後第一次 inference 的一次性成本，和 2c 無關：FC 權重第一次用到時要 clean（+7.0M，13.11），第一次 Eval 建融合計畫（+1.3M，算在 op 3 SUB 上）。同一次開機先跑 `t` 再 profile sample 0，Invoke 是 119.82M。
+- profile（sample 0，暖機後 119.82M）：FC 66.4M（55%）、ADD 21.6M（18%，大部分是 17 組 LN_NPU）、MUL 20.5M（17%）、BMM 10.3M（9%），其他約 1.0M。
+  - MUL 幾乎都是 ATTN：layer 1、4 各 8.33M，2c 的 5 層各約 0.72M，最後一層 0.13M。
+- 和 Opt 5 一樣用第一次 inference 的 profile 比：176.9M → 128.15M。FC 84.5M → 73.4M、MUL 58.3M → 20.5M、BMM 12.5M → 10.3M。
+- Opt 4 的 bitstream 上（2026-12-14，沒有 LN_NPU、原模型）：平均 420.75M → 360.62M（−14.3%）。
+
+## 17. v3 Opt A：讀 B、算、寫 C 重疊（`gemm_engine.v`）
 
 指令、參數、C 的結果都和 v2 一樣，driver 和 C model 不用改。改的是一次 RUN 裡面的順序，還有 `READ_CNT` 裡 LOAD_B、WRITE_C 的意思。
 
-### 16.1 為什麼
+### 17.1 為什麼
 
 v2 每個 token 依序做 LOAD_B → COMPUTE → WRITE_C，讀寫的時候 dot array 是空的。Opt 4 上板 sample 0 的 FC：RUN 79.8M 裡 LOAD_B 18.5M、WRITE_C 3.5M，約佔 28%。AXI 的讀（AR/R）和寫（AW/W/B）是分開的 channel，`axi_read_engine` 和 `axi_write_engine` 也是兩個獨立的 engine，所以讀下一個 token 的 B、寫上一個 token 的 C 都可以和算這個 token 同時進行。
 
-### 16.2 怎麼做
+### 17.2 怎麼做
 
 - B buffer 和 C buffer 各分兩個 bank，token t 用 bank t % 2。
 - bias、LOAD_A 照舊先做完，之後讀、算、寫各自往前：
@@ -988,7 +1035,7 @@ v2 每個 token 依序做 LOAD_B → COMPUTE → WRITE_C，讀寫的時候 dot a
 - 最後一個 token 的 BRESP 收到才回 response，和 v2 一樣。
 - 資源（目前推測，尚待 synthesis 確認）：B buffer 深度加倍（P = 64 時一個 bank 32 entries，兩個 bank 64），每個 32-bit slot 還是一個 RAMB18；C buffer 的 LUTRAM 從 4 × 256 × 8 變 4 × 512 × 8。
 
-### 16.3 新的限制：B 和 C 不能重疊
+### 17.3 新的限制：B 和 C 不能重疊
 
 寫回 token t 的 C 時，可能還在讀 token t + 1、t + 2 的 B。v2 每個 token 寫回完才讀下一個 B，所以就算重疊結果也剛好對；v3 不保證。hardware 不檢查，由 software 保證。現在的 driver 都符合：
 
@@ -998,11 +1045,11 @@ v2 每個 token 依序做 LOAD_B → COMPUTE → WRITE_C，讀寫的時候 dot a
 
 A 和 bias 在第一個 token 寫回之前就讀完，和 C 重疊沒有關係（和 v2 一樣）。
 
-### 16.4 AXI 出錯
+### 17.4 AXI 出錯
 
 R 或 B 回非 OKAY 之後不再開始新的讀、算、寫，等還在進行的做完（最多一個 B、一個 token 的計算、一個 token 的寫回）才回 status 1，避免下一個指令碰到還沒結束的 AXI transaction。C 可能已經寫了出錯前開始寫回的 token，寫了幾個要看時間。driver 本來就不用出錯那次 RUN 的 C：FC 回 false 照原本的 kernel 重算；BMM 從出錯的 batch 開始用 CPU 重算（`npu_api.cc` 的 `npu_bmm_int8_kn_batch`）。
 
-### 16.5 `READ_CNT` 的意思
+### 17.5 `READ_CNT` 的意思
 
 每個 cycle 還是剛好記在一個 phase，4 個加起來 + 固定的幾個 cycle = RUN 的時間：
 
@@ -1015,7 +1062,7 @@ R 或 B 回非 OKAY 之後不再開始新的讀、算、寫，等還在進行的
 
 所以 LOAD_B、WRITE_C 變成「沒藏掉的時間」。C model 的理想值（2.1 節）照舊是 v2 的定義，和 v3 的 LOAD_B、WRITE_C 不能直接比。
 
-### 16.6 驗證和 simulation 的 cycle 數
+### 17.6 驗證和 simulation 的 cycle 數
 
 - `NPU_tb`（P = 64）全部 PASS：531 次 RUN，含 C model 的 59 + 31 個 RUN case、111 + 25 個 RUN_Q8 case，C 每個 byte 都和 C model 一樣。
   - `READ_CNT`：每個 cycle 剛好記在一個 phase，4 個加起來 + 4 = RUN 的時間；COMPUTE 每個 token 和 v2 一樣多。
@@ -1039,10 +1086,10 @@ BERT 大小的 tile（`NPU_tb` 的 C model case，固定 latency 的 memory mode
 | RUN_Q8 | 64 | 125 | 125 | 27,845 | 20,035 | 41 | 24 | 28.0% |
 
 - LOAD_A、COMPUTE 和 v2 完全一樣。v3 剩下的 LOAD_B 是第一個 token 的 B，WRITE_C 是最後一個 token 的寫回，其他都藏在 COMPUTE 裡。
-- tb 的 memory latency 比板子上的 DDR 短，所以上板省的比例會比這張表多。Opt 4 上板 sample 0：FC 的 LOAD_B 18.51M、WRITE_C 3.45M，BMM 1.24M、1.00M。這幾種 tile 每個 token 讀 B、寫 C 的時間都比算的時間短，目前推測幾乎都會藏掉，每筆 inference 約少 20–24M（Opt 5 的 167.5M → 約 145M）。上板結果見 16.7。
+- tb 的 memory latency 比板子上的 DDR 短，所以上板省的比例會比這張表多。Opt 4 上板 sample 0：FC 的 LOAD_B 18.51M、WRITE_C 3.45M，BMM 1.24M、1.00M。這幾種 tile 每個 token 讀 B、寫 C 的時間都比算的時間短，目前推測幾乎都會藏掉，每筆 inference 約少 20–24M（Opt 5 的 167.5M → 約 145M）。上板結果見 17.7。
 
-### 16.7 板子
+### 17.7 板子
 
 - 完整 SoC post-route（`make prog`，`hw-v3` `3c39781`）：WNS +0.166 ns、WHS +0.009 ns。NPU 多 356 LUT（LUTRAM 656 → 848，C buffer 變兩個 bank），BRAM、DSP 不變。
-- 上板（2026-12-15，firmware 和 Opt 5 一樣）：選單 `t` 五筆都 PASS，155.13M、145.75M、145.93M、146.20M、146.51M。sample 1–4 平均從 167.6M 變 146.1M（−21.5M），在 16.6 估的範圍裡。
+- 上板（2026-12-15，firmware 和 Opt 5 一樣）：選單 `t` 五筆都 PASS，155.13M、145.75M、145.93M、146.20M、146.51M。sample 1–4 平均從 167.6M 變 146.1M（−21.5M），在 17.6 估的範圍裡。
 - sample 0 多的約 9.0M，目前推測是第一次 inference clean FC filter 的時間（7.5）。

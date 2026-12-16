@@ -230,10 +230,14 @@ struct Group {
   // variance + eps, the eps constant's value and var's position in that ADD
   int32_t in1, in2, sq, var, ve;
   int8_t eps_val, eps_var_pos;
+  // 2c: dead = FC_HEADS whose output only feeds a skipped QK^T (not run);
+  //     const_row = ATTN whose scores are constant (one row, then copies)
+  bool dead, const_row;
 };
 
 Group g_groups[kMaxGroups];
-int8_t g_role[kMaxOps];       // 0 none, 1 head, 2 member
+int8_t g_role[kMaxOps];       // 0 none, 1 head, 2 member, 3 dead (2c)
+constexpr int8_t kRoleDead = 3;
 int16_t g_group_of_op[kMaxOps];
 int16_t g_op_of_out[kMaxTensors];
 
@@ -705,6 +709,52 @@ bool try_bmm_out(int i) {
   return add_group(g);
 }
 
+// 2c: when MUL(scores, k1) gives one value for every int8 score, the scores
+// do not matter: QK^T and the FC_HEADS groups that make Q and K are not run,
+// and run_attn computes one row and copies it (the mask is the same for
+// every row and head).
+void plan_const_attn() {
+#ifndef AAML_NO_CONST_ATTN
+  using namespace tflite;
+  for (int gi = 0; gi < g_st.num_groups; ++gi) {
+    Group& g = g_groups[gi];
+    if (g.kind != kAttn) continue;
+    // (1) the MUL gives one value for all 256 scores
+    const Reg* r1 = reg_of(g.m12, kAamlMul);
+    if (r1 == nullptr) continue;
+    const int8_t k1 =
+        (int8_t)g_graph.model->buffers()->Get(tensor(g.k1)->buffer())->data()->Get(0);
+    int32_t c0 = 0;
+    bool same = true;
+    for (int v = -128; v <= 127 && same; ++v) {
+      const int32_t y = g.mul_x_pos == 1 ? ref_mul(*r1, v, k1) : ref_mul(*r1, k1, v);
+      if (v == -128) c0 = y;
+      same = y == c0;
+    }
+    if (!same) continue;
+    // (2) the scores come from a BATCH_MATMUL that only this MUL reads
+    if (!private_to(g.x, 1)) continue;
+    const int qk = g_op_of_out[g.x];
+    if (qk < 0 || !is_op(qk, BuiltinOperator_BATCH_MATMUL, 2) || g_role[qk] != 0) continue;
+    // (3) both of its inputs are FC_HEADS outputs that only it reads
+    Group* src[2] = {nullptr, nullptr};
+    for (int k = 0; k < 2; ++k) {
+      const int t = in_t(qk, k);
+      const int op = t < 0 ? -1 : g_op_of_out[t];
+      if (op < 0 || g_role[op] == 0 || !private_to(t, 1)) break;
+      Group& s = g_groups[g_group_of_op[op]];
+      if (s.kind == kFcHeads && s.out == t) src[k] = &s;
+    }
+    if (src[0] == nullptr || src[1] == nullptr || src[0] == src[1]) continue;
+    // mark: Q, K and QK^T are not run; the chain computes one row
+    src[0]->dead = src[1]->dead = true;
+    g_role[qk] = kRoleDead;
+    g.const_row = true;
+    aaml_fusion_stats.const_attn++;
+  }
+#endif
+}
+
 void build_plan() {
   g_st.planned = true;
   memset(g_role, 0, sizeof(g_role));
@@ -745,6 +795,7 @@ void build_plan() {
     if (try_fc_heads(op)) { aaml_fusion_stats.fc_heads++; continue; }
     if (try_bmm_out(op)) { aaml_fusion_stats.bmm_out++; continue; }
   }
+  plan_const_attn();
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,6 +1191,10 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
   g_st.staged = false;
   if (g.to_bmm && (long)K4 * rows <= kStagedBytes) {
     for (long r = 0; r < rows; ++r) {
+      if (g.const_row && r > 0) {    // 2c: every row equals row 0
+        memcpy(g_staged + r * K4, g_staged, (size_t)C);
+        continue;
+      }
       const int8_t* xr = x + r * C;
       for (int c = 0; c < C; ++c) v[c] = luts[lut_of_col[c]][xr[c] + 128];
       if (!fast_softmax_rows(sp, v, g_staged + r * K4, 1, C)) return false;   // cannot fail
@@ -1149,6 +1204,12 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
     g_st.staged_rows = (int)rows;
     g_st.staged_c = C;
     g_st.staged_k4 = K4;
+    return true;
+  }
+  if (g.const_row) {                 // 2c: every row is the same; x is not read
+    for (int c = 0; c < C; ++c) v[c] = luts[lut_of_col[c]][0];
+    if (!fast_softmax_rows(sp, v, out, 1, C)) return false;
+    for (long r = 1; r < rows; ++r) memcpy(out + r * C, out, (size_t)C);
     return true;
   }
   const bool back = rows_backward(out, x);
@@ -1224,6 +1285,11 @@ bool aaml_fusion_eval(TfLiteContext* context, const TfLiteNode* node) {
   if (t < 0 || t >= kMaxTensors) return false;
   const int op = g_op_of_out[t];
   if (op < 0 || g_role[op] == 0) return false;
+  if (g_role[op] == kRoleDead) {     // 2c: QK^T is not needed
+    if (!aaml_fusion_enabled) return false;
+    aaml_fusion_stats.skipped_ops++;
+    return true;
+  }
   Group& g = g_groups[g_group_of_op[op]];
   if (g_role[op] == 2) {             // member: skip only if the head fused
     if (!g.done) return false;
@@ -1266,6 +1332,11 @@ bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
   if (g.kind != kFcHeads) return false;
   g.done = false;
   if (!aaml_fusion_enabled) return false;
+  if (g.dead) {                      // 2c: only the skipped QK^T reads Q / K
+    g.done = true;                   // RESHAPE and TRANSPOSE skip too
+    aaml_fusion_stats.skipped_ops++;
+    return true;
+  }
 
   TfLiteEvalTensor* ein = T(context, node->inputs->data[0]);
   TfLiteEvalTensor* ew = T(context, node->inputs->data[1]);

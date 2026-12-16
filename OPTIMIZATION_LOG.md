@@ -15,9 +15,12 @@
 | Opt 3 + fusion | software：連續的 int8 op 合成一次算（`fusion.cc`），FC、BMM 直接寫出 TRANSPOSE、RESHAPE 之後的排列 | 0.469G | 0.149G | 0.319G | 上板 5/5 PASS（`integration-v2` `71f7494`） |
 | Opt 4 | P = 64：一個 cycle 64 個 MAC | 0.421G | 0.098G | 0.319G | 上板 5/5 PASS（`hw-v2` `7cb9b74`），完整 SoC post-route WNS +0.062 ns |
 | Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass）；driver 是張睿承寫的 | 0.168G | – | – | 上板 5/5 PASS（`integration-v2` `715299a`，含自訂模型），完整 SoC post-route WNS +0.151 ns |
+| Opt 5 + 2c | software（陳彥儒）：6 層 attention 的分數是常數，Q、K、QKᵀ 不算，分數鏈只算一列 | 0.121G | 0.084G | 0.044G | 上板 5/5 PASS（`integration-v2` `ad3119f`），bitstream 和 Opt 5 同一份 RTL |
 | v3 Opt A | `gemm_engine` 讀 B、算、寫 C 重疊（B、C buffer 各兩個 bank），指令和 driver 不變 | 0.148G | – | – | 上板 5/5 PASS（`hw-v3` `3c39781`，firmware 和 Opt 5 一樣），完整 SoC post-route WNS +0.166 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
+
+v3 Opt A 那一列是在沒有 2c 的 firmware（和 Opt 5 一樣）上量的，和 2c 合在一起的數字尚待上板。
 
 Opt 3 的兩列是張睿承用 Opt 3 的 bitstream 上板量的，total 是選單 `t` 五筆的平均（`Platform/sw/project/NPU_README.md` 第 13.8 節）。Opt 3 + fusion 的 FC + BMM 和其他 op 是 2026-12-12 在劉冠璘的板子上跑 sample 0 profile 量的（467.85M），同一塊板子 `t` 五筆平均 471.66M，比張睿承量的多 0.5%。Driver 和 fusion 都是張睿承的 software，見下面 Opt 3 一節。
 
@@ -464,6 +467,26 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 
 ---
 
+## 2c：分數是常數的 attention 只算一列（software，陳彥儒）
+
+**改了什麼：** `fusion.cc` 的 `plan_const_attn()`。8 層 attention 裡有 6 層（layer 0、2、3、5、6、7）的 scale MUL 對 256 種 int8 輸入都輸出同一個值，所以分數只剩 mask，每個 head、每一列都一樣。這 6 層的 Q FC、K FC（連同它們的 RESHAPE、TRANSPOSE）和 QKᵀ 都不跑，MUL → ADD → ADD → SOFTMAX 只算第 0 列，其他列複製。P·V、FC(O) 照常在 NPU 上跑。判斷只用量化參數和模型常數，對任何輸入都成立。細節見 `Platform/sw/project/NPU_README.md` 第 16 節。
+
+**為什麼：** Opt 5 的 profile（sample 0，176.9M）裡 MUL 58.3M 幾乎都在 8 組 ATTN，是 FC 之後最大的一塊。
+
+**驗證：** host model golden 5/5；和原模型、原版 TFLM kernel 比 400 筆隨機輸入，logits 每個 bit 都一樣；逐 op dump 不一樣的 80 個都是沒有被執行中的 op 讀到的中間結果。每次 inference FC 50 → 38 次、BMM 128 → 80 次，板上 `npu_stats` 沒有 fallback、error。
+
+**上板（2026-12-15，`integration-v2` `ad3119f`）：** bitstream 從同一份 RTL 重新 build（WNS +0.151 ns、WHS +0.011 ns）。選單 `t` 五筆都 PASS。
+
+| | Opt 5（自訂模型） | Opt 5 + 2c | 差 |
+|---|---|---|---|
+| 五筆平均 | 167.5M | 121.35M | −46.15M（−27.6%） |
+| 五筆合計 | 12.88 s | 9.33 s | −3.55 s |
+
+- 每一筆：127.90M、119.45M、119.60M、119.80M、120.01M。sample 0 多的約 8M 是開機後第一次 inference 的一次性成本（FC 權重第一次 clean 7.0M、建融合計畫 1.3M）；同一次開機先跑 `t` 再 profile sample 0 是 119.82M。
+- 總表的 FC + BMM、其他 op 是第一次 inference 的 profile（128.15M），和前面幾列一樣。暖機後（119.82M）：FC 66.4M（55%）、ADD 21.6M（18%，大部分是 LN_NPU）、MUL 20.5M（17%，layer 1、4 的 ATTN 各 8.33M）、BMM 10.3M（9%）。
+
+---
+
 ## v3 Opt A：讀 B、算、寫 C 重疊
 
 **改了什麼：** 只改 `gemm_engine.v`。v2 每個 token 依序做 LOAD_B → COMPUTE → WRITE_C；v3 在 bias、LOAD_A 之後讓讀、算、寫各自往前：
@@ -473,7 +496,7 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - 一個 token 算完的同一個 cycle 決定下一個，可以接著算。
 - 指令、參數、C 的結果都不變，driver 和 C model 不用改。新的前提是 B 和 C 的範圍不能重疊，現在的 driver 都符合。
 - `READ_CNT` 的 LOAD_B、WRITE_C 改成「沒在算、在等 B」和「沒在算、在等寫回」，每個 cycle 還是剛好記一個 phase。
-- 規格在 `Platform/sw/project/NPU_README.md` 第 16 節。
+- 規格在 `Platform/sw/project/NPU_README.md` 第 17 節。
 
 **為什麼：** Opt 4 上板 sample 0 的 FC：RUN 79.77M 裡 LOAD_B 18.51M、WRITE_C 3.45M，BMM 還有 1.24M、1.00M。AXI 的讀和寫是分開的 channel，讀寫的時候 dot array 是空的。
 
@@ -481,7 +504,7 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 
 - `NPU_tb`（P = 64）531 次 RUN 全部 PASS，包括 C model 的 case、新加的 24 個重疊 case、AXI 錯誤，另外每個 cycle 檢查讀、算、寫的順序和 bank 有沒有被提早覆蓋。
 - `ln_tb` PASS；Verilator lint 沒有 warning（整個 NPU，和 `gemm_engine` 單獨在 P = 4、32、64）。
-- BERT 大小的 tile（固定 latency 的 memory model）：RUN 少 13–50%，LOAD_A、COMPUTE 不變，LOAD_B 只剩第一個 token、WRITE_C 只剩最後一個 token。例如 FC 的 M = 128、K = 512、N = 125：RUN_Q8 168,597 → 146,899。完整的表在 `NPU_README.md` 16.6。
+- BERT 大小的 tile（固定 latency 的 memory model）：RUN 少 13–50%，LOAD_A、COMPUTE 不變，LOAD_B 只剩第一個 token、WRITE_C 只剩最後一個 token。例如 FC 的 M = 128、K = 512、N = 125：RUN_Q8 168,597 → 146,899。完整的表在 `NPU_README.md` 17.6。
 
 **預估：** 目前推測 FC、BMM 的 LOAD_B 和 WRITE_C 幾乎都會藏掉，每筆 inference 約少 20–24M（167.5M → 約 145M）。資源上 B buffer 深度加倍、C buffer 的 LUTRAM 從 4 × 256 × 8 變 4 × 512 × 8，尚待合成確認。
 

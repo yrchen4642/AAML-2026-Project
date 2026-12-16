@@ -21,3 +21,20 @@ builds it. The build generates the C files from the `.tflite`:
 - The tool that made it, and the details: `Platform/sw/project_tests/model_tools/`
   and `Platform/sw/project/NPU_README.md` section 15.
 
+### Attention layers with constant scores (skipped work, exact for any input)
+In 6 of the 8 attention layers (layers 0, 2, 3, 5, 6, 7) the score scale `MUL`
+gives the same int8 value for all 256 inputs, given the model's quantization
+parameters and its constant. Every score row then equals the attention-mask
+row, so the result does not depend on Q or K.
+
+- What we skip there: the Q and K `FULLY_CONNECTED` (with their `RESHAPE` /
+  `TRANSPOSE`) and the Q*K^T `BATCH_MATMUL`. The scale/mask/softmax chain
+  computes row 0 and copies it to the other rows. P*V and the output projection
+  still run on the NPU. Per inference, 38 FC and 80 BMM calls run, all on the NPU.
+- The check looks only at the quantization parameters and the model constant,
+  never at the input, so it holds for any input (hidden cases included). Layers
+  1 and 4 do not pass the check and run in full.
+- Checked on the host: 5 public samples plus 400 random inputs give logits
+  bit-identical to the original model run with the plain TFLM kernels.
+- Details: `Platform/sw/project/NPU_README.md` section 16. Switch:
+  `APP_DEFINES += -DAAML_NO_CONST_ATTN`.
