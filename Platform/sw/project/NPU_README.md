@@ -1028,6 +1028,7 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
   - inval：FC 26.0 萬 → 13.0 萬，BMM 27.7 萬 → 13.9 萬，LN 6.0 萬 → 3.0 萬；
   - LN 的 out 階段：0.58M → 0.28M。
 - LN 備份拿掉後，每筆再少約 2.2M，和 profile 估的一樣：有備份的 6 組每組約 0.84M，其他組約 0.50M。
+- 和 v3 hardware、2c 合在一起（`integration-v3` `7f1509c`，60 MHz）：5 筆都 PASS，sample 1–4 平均 66.83M，1.114 s；LN 17 組從 19.71M 降到 6.90M。細節在 `OPTIMIZATION_LOG.md` 的「v3 + `sw-v3`」。
 
 ## 15. 自訂模型：最後一層只算 token 0
 
@@ -1249,3 +1250,4 @@ BERT 大小的 tile（`NPU_tb` 的 C model case，固定 latency 的 memory mode
 - 用這個 bitstream 上板只是量 cycle：5 筆都 PASS，sample 1–4 平均 146.10M → 125.30M（−20.8M，−14.2%），比估的 22–25M 少一點。
 - `PLATFORM_CLOCK_HZ` 改成 60 MHz 以後 timing 過了：WNS +0.103 ns。上板 5 筆都 PASS，sample 1–4 平均 124.69M，換成時間是 2.08 s（Opt A 在 65 MHz 是 2.25 s）。
 - 和 2c 合在一起以後（`hw-v3` `fec7329`，60 MHz）：5 筆都 PASS，sample 1–4 平均 83.60M，1.393 s。Opt 5 + 2c 是 119.72M，65 MHz 1.842 s。細節在 `OPTIMIZATION_LOG.md` 的「v3：Opt A + Opt B + 2c 合併」。
+- 再合進 `sw-v3`（`integration-v3` `7f1509c`）：sample 1–4 平均 66.83M，1.114 s（14.11）。

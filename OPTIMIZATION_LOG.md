@@ -19,10 +19,11 @@
 | v3 Opt A | `gemm_engine` 讀 B、算、寫 C 重疊（B、C buffer 各兩個 bank），指令和 driver 不變 | 0.148G | – | – | 上板 5/5 PASS（`hw-v3` `3c39781`，firmware 和 Opt 5 一樣），完整 SoC post-route WNS +0.166 ns |
 | v3 Opt B | P = 128：一個 cycle 128 個 MAC，只改 `NPU_P`；clock 從 65 MHz 改成 60 MHz | 0.126G | – | – | 上板 5/5 PASS（`hw-v3-optb` `901a231`，firmware 和 Opt 5 一樣），完整 SoC post-route（60 MHz）WNS +0.103 ns |
 | v3 Opt A + Opt B + 2c | 合併：team/main（`v2`，含 2c）加上 v3 Opt A、Opt B，clock 60 MHz | 0.084G | 0.040G | 0.043G | 上板 5/5 PASS（`hw-v3` `fec7329`），完整 SoC post-route（60 MHz）WNS +0.103 ns |
+| v3 + `sw-v3` | software（張睿承）：LN 每列 MEAN 改用整數算（`MeanQuant`），刪掉不需要的 cbo 和 LN 備份 | 0.067G | 0.038G | 0.029G | 上板 5/5 PASS（`integration-v3` `7f1509c`），bitstream 和上一列相同 |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
-v3 Opt A、Opt B 那兩列是在沒有 2c 的 firmware（和 Opt 5 一樣）上量的，三個合在一起是最後一列。最後一列的每筆 inference 是 sample 1–4 的平均，FC + BMM、其他 op 是暖機後 sample 0 的 profile（83.55M），和前面幾列用第一次 inference 不同。
+v3 Opt A、Opt B 那兩列是在沒有 2c 的 firmware（和 Opt 5 一樣）上量的，三個合在一起是「v3 Opt A + Opt B + 2c」那一列。最後兩列的每筆 inference 是 sample 1–4 的平均，FC + BMM、其他 op 是暖機後 sample 0 的 profile，和前面幾列用第一次 inference 不同。
 
 v3 Opt B 起 clock 是 60 MHz，之前都是 65 MHz。表裡是 cycles，換成時間要用各自的 clock。
 
@@ -650,6 +651,45 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - 陳彥儒在 Opt 5 + 2c 量的 FC 是 66.4M（55%）。Opt A、Opt B 之後 FC 降到 31.7M（38%），現在 LN 的 CPU 部分（約 16M）和 ATTN（20.4M）加起來比 FC 多。
 - FC 裡 NPU 沒在算的部分主要剩 LOAD_A 6.7M：每個 tile 先把 A 讀進來，這段時間 dot array 是空的。
 - Log 在 integration 資料夾的 `Platform/build/board_logs/20261216-230148_v3-merged-60MHz.log`，profile 在 `Platform/build/profiles/`（不在 git 裡）。
+
+---
+
+## v3 + `sw-v3`：LN 整數 MEAN、減少 cbo（`integration-v3`）
+
+**合併了什麼：** `integration-v3` 從 `hw-v3`（`74e71e3`）開出來，`7f1509c` 合進張睿承的 `sw-v3`（`5ab7dbe`、`bea4263`），沒有衝突：`fusion.h` 的統計欄位兩邊都保留（2c 的 `const_attn`、`sw-v3` 的 `ln_lost`）。`sw-v3` 改的內容在 `NPU_README.md` 14.10、14.11，hardware 沒有變。
+
+**驗證（host，2026-12-16）：**
+
+- golden 5/5，logits 和 `hw-v3` 每個 bit 都一樣。每次 inference：2c 標記 6 層，FC 38 次、BMM 80 次、LN 17 次，沒有 fallback、error，`MeanQuant` 的 float fallback 是 0。
+- 和 `hw-v3` 的 host model 比 400 筆隨機輸入（`compare_random.sh`，seed 1、7）：logits 每個 bit 都一樣。
+- C model 暫時加上 B、C 重疊的檢查（`NPU_README.md` 17.3），golden 和 400 筆隨機輸入都沒有觸發，檢查沒有 commit。
+- `NPU_EMU_P=128 bash project_tests/run_host_test.sh`：model test 1,137、host test 783、fast ops 5,620、q8 example 371 全部通過，15 個 mutant 全部抓到。rv32 `make sw_build` 沒有 warning。
+
+**上板（2026-12-17，劉冠璘的板子）：** bitstream 是 v3 Opt B 60 MHz 那一版，firmware 是 `7f1509c`。選單 `t` 五筆都 PASS。
+
+| | `hw-v3`（Opt A + Opt B + 2c） | `integration-v3`（+ `sw-v3`） | 差 |
+|---|---|---|---|
+| sample 0 | 91.77M | 67.97M | −23.8M |
+| sample 1–4 平均 | 83.60M | 66.83M | −16.8M（−20.1%） |
+| sample 1–4 平均的時間（60 MHz） | 1.393 s | 1.114 s | −0.279 s |
+| 五筆合計 | 7.10 s | 5.59 s | −1.51 s |
+
+- 每一筆：67.97M、66.65M、66.75M、66.88M、67.04M。
+- sample 0 只比其他筆多約 1.1M：第一次 inference 不再 clean `.rodata`（14.11），原本多出的約 8M 沒有了。
+- 和 Opt 5 + 2c（119.72M，65 MHz 1.842 s）比，時間少 39.5%；和 v2 的 Opt 5（167.6M，65 MHz 2.58 s）比，時間少 56.8%。
+
+**profile（sample 0，先跑 `t` 再 profile，66.79M）：**
+
+| op | `hw-v3` | `integration-v3` | 佔比 | 說明 |
+|---|---|---|---|---|
+| FULLY_CONNECTED | 31.68M | 30.56M | 46% | NPU 在跑 28.24M，和 `hw-v3` 一樣。inval 從 21.6 萬條 line 降到 10.8 萬條（只 inval 頭尾） |
+| MUL（8 組 ATTN） | 20.35M | 20.34M | 30% | `sw-v3` 沒有改這部分；layer 1、4 各約 8.3M |
+| ADD（17 組 LN_NPU） | 21.83M | 7.38M | 11% | `npu_stats.ln` 19.71M → 6.90M：setup 0.65M、rows 2.45M、out 0.28M，NPU 三個 pass 3.51M |
+| BATCH_MATMUL | 8.60M | 7.39M | 11% | `npu_stats.bmm` 3.57M → 2.36M（inval 23.8 萬 → 11.9 萬條），NPU 在跑 1.14M |
+| 其他 | 0.98M | 1.02M | 2% | TANH 0.43M、GATHER 0.26M 等 |
+
+- 現在最大的是 FC 30.6M，其中 COMPUTE 19.87M、LOAD_A 6.68M、LOAD_B 1.63M；第二是 layer 1、4 的 ATTN 共約 16.6M，全部在 CPU 上算。
+- Log 在 integration 資料夾的 `Platform/build/board_logs/20261217-000232_integration-v3.log`，profile 在 `Platform/build/profiles/`（不在 git 裡）。
 
 ---
 
