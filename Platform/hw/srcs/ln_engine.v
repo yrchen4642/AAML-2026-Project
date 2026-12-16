@@ -257,7 +257,7 @@ module ln_engine (
         .rst_n         (rst_n),
         .start_i       (rd_start),
         .addr_i        (rd_addr),
-        .k_i           (rd_bytes),
+        .k_i           ({1'b0, rd_bytes}),
         .busy_o        (),
         .done_o        (eng_done),
         .err_o         (eng_err),

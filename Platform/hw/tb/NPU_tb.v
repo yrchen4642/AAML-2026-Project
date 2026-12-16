@@ -139,14 +139,14 @@ module NPU_tb;
     // NPU 收 RUN、送 cmd 給 gemm_engine、RESP、NPU_done 各 1 個 cycle
     localparam RUN_OVH = 4;
 
-    // memory 配置：A 在 +0x0_0000 附近（最多 64 KB），B 在 +0x2_0000（最多 256 KB），
-    // C 在 +0x6_0000 之後（BERT 的 FFN up：125 × 2048 words = 1 MB）。
+    // memory 配置：A 在 +0x0_1000 之後（v3 Opt D 最多 128 KB），bias 在 +0x2_4000，B 在 +0x2_8000（最多 256 KB），
+    // C 在 +0x7_0000 之後（BERT 的 FFN up：125 × 2048 words = 1 MB）。rand_addr 最多再加 0x1EFC。
     localparam [31:0] BASE      = 32'h8000_0000;
     localparam        MEM_WORDS = 524288;         // 2 MiB
     localparam [31:0] A_AREA    = BASE + 32'h0000_1000;
-    localparam [31:0] B_AREA    = BASE + 32'h0002_0000;
-    localparam [31:0] C_AREA    = BASE + 32'h0006_0000;
-    localparam [31:0] BIAS_AREA = BASE + 32'h0001_8000;   // RUN_Q8 的 bias，最多 1 KB
+    localparam [31:0] B_AREA    = BASE + 32'h0002_8000;
+    localparam [31:0] C_AREA    = BASE + 32'h0007_0000;
+    localparam [31:0] BIAS_AREA = BASE + 32'h0002_4000;   // RUN_Q8 的 bias，最多 1 KB
 
     integer seed;
     integer failures;
@@ -1182,7 +1182,7 @@ module NPU_tb;
         end
     endtask
 
-    // 隨機的合法 shape：M·K4 ≤ 65536，N ≤ 4，ldc 多半接近 M，偶爾 4096
+    // 隨機的合法 shape：M·ceil(K/128) ≤ 1024，N ≤ 4，ldc 多半接近 M，偶爾 4096
     integer rm;
     integer rk;
     integer rn;
@@ -1193,7 +1193,7 @@ module NPU_tb;
         integer kmax;
         begin
             rm   = ($unsigned($random(seed)) % 256) + 1;
-            kmax = 65536 / rm / 4 * 4;
+            kmax = 1024 / rm * 128;
             if (kmax > 2048)
                 kmax = 2048;
             rk   = ($unsigned($random(seed)) % kmax) + 1;
@@ -1412,9 +1412,14 @@ module NPU_tb;
         good_run(A_AREA, B_AREA, C_AREA, 6, 33, 3, 6, 128, 128);
         good_run(A_AREA, B_AREA, C_AREA, 2, 95, 2, 9, -128, -128);
 
-        // 2. 邊界：M·K4 剛好 65536、A buffer 最壞的排法、M = 256、K = 2048、ldc = 4096、跨 4 KiB
+        // 2. 邊界：M·ceil(K/128) 剛好 1024（v3 Opt D）、A buffer 最壞的排法、M = 256、K = 2048、ldc = 4096、跨 4 KiB
         good_run(A_AREA - 32'h10, B_AREA - 32'h10, C_AREA - 32'h10, 256, 256, 2, 256, -128, 128);
         good_run(A_AREA, B_AREA, C_AREA, 32, 2048, 2, 32, 128, -128);
+        good_run(A_AREA, B_AREA, C_AREA, 64, 2048, 2, 64, 128, -128);
+        good_run(A_AREA, B_AREA, C_AREA, 64, 2048, 3, 64, 0, 7);           // pack，1024 個 entries 全用到
+        good_run(A_AREA - 32'h4, B_AREA, C_AREA, 256, 512, 2, 256, 0, -127);
+        good_run(A_AREA, B_AREA, C_AREA, 204, 513, 2, 204, 0, 3);          // 每列 5 個 entries，1020 個
+        good_run(A_AREA, B_AREA, C_AREA, 255, 384, 2, 255, 0, 128);        // M 是奇數，765 個
         good_run(A_AREA, B_AREA, C_AREA, 252, 257, 2, 252, 7, -3);
         good_run(A_AREA - 32'h4, B_AREA - 32'h4, C_AREA - 32'h4, 1, 2048, 3, 1, -128, -128);
         good_run(A_AREA, B_AREA, C_AREA, 256, 1, 3, 4096, 128, 128);
@@ -1449,7 +1454,9 @@ module NPU_tb;
 
         // 5. 參數不合法（tb 自己再測幾個 C model 測資沒有的組合）
         stall_mode = 0;
-        bad_param_run(A_AREA, B_AREA, C_AREA, 64, 1025, 1, 64, 0, 0, 2);       // M·K4 = 65792
+        bad_param_run(A_AREA, B_AREA, C_AREA, 129, 1024, 1, 129, 0, 0, 2);     // M·ceil(K/128) = 1032
+        bad_param_run(A_AREA, B_AREA, C_AREA, 205, 513, 1, 205, 0, 0, 2);      // 1025，M·K4 = 105780 沒超過 128 KB
+        bad_param_run(A_AREA, B_AREA, C_AREA, 65, 2048, 1, 65, 0, 0, 2);       // 1040
         bad_param_run(A_AREA, B_AREA, C_AREA, 8, 4, 1, 32'h8000_0000, 0, 0, 2);
         bad_param_run(A_AREA, B_AREA, C_AREA, 8, 4, 32'hFFFF_FFFF, 8, 0, 0, 2);
         bad_param_run(A_AREA, B_AREA, C_AREA, 8, 4, 1, 8, 32'hFFFF_FF7F, 0, 2); // -129
@@ -1542,7 +1549,7 @@ module NPU_tb;
                     ($unsigned($random(seed)) % 7) - 3, ($unsigned($random(seed)) % 7) - 3);
         end
 
-        // 邊界：從 byte 3 開始的 M = 256（65 words、C buffer 的 byte 位置到 258）、M·K4 = 65536、
+        // 邊界：從 byte 3 開始的 M = 256（65 words、C buffer 的 byte 位置到 258）、M·ceil(K/128) = 1024、
         //       A buffer 最壞的排法、K = 2048、ldc = 4096、一列跨 4 KiB、ldc = 1
         stall_mode = 0;
         q8_params(1'b1, 32'h7FFF_FFFF, -9, -7, -128, 127);
@@ -1553,6 +1560,8 @@ module NPU_tb;
         good_q8(C_AREA + 1, 252, 257, 2, 252, 1, 1);
         q8_params(1'b1, 32'h5555_5555, -13, 3, -128, 127);
         good_q8(C_AREA + 2, 32, 2048, 2, 32, 1, -1);
+        good_q8(C_AREA + 1, 64, 2048, 2, 64, 0, -3);
+        good_q8(C_AREA + 3, 256, 512, 2, 256, 0, 5);
         q8_params(1'b1, 32'h7FFF_FFFF, -7, 0, -128, 127);
         good_q8(C_AREA + 2, 256, 1, 3, 4096, 3, 3);
         stall_mode = 1;

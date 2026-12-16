@@ -81,7 +81,7 @@ void npu_print_stats(void) {
 // them never touches unrelated data). .bss lives in DDR (runtime/linker.ld).
 // -----------------------------------------------------------------------------
 #define NPU_C_WORDS    (1 << 18)          // 1 MB int32: [125][2048] (FFN up) in one chunk
-#define NPU_APAD_BYTES NPU_A_BUF_BYTES    // one A tile, M * K4 <= 64 KB
+#define NPU_APAD_BYTES NPU_A_BUF_BYTES    // one A tile, M * K4 <= 128 KB
 #define NPU_BPAD_BYTES (1 << 18)          // 256 KB: [125][2048] in one chunk
 
 static int32_t  g_C[NPU_C_WORDS] __attribute__((aligned(NPU_CACHE_LINE)));
@@ -315,7 +315,7 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
 
   // Tiles: Mc rows of A per RUN (NPU limits); Nc vectors per chunk (NPU limit,
   // g_Bpad when B is copied, and g_C for RUN). Every chunk runs all M tiles.
-  int Mc = min_i(min_i(M, NPU_MAX_M), NPU_A_BUF_BYTES / K4);
+  int Mc = min_i(min_i(M, NPU_MAX_M), NPU_A_MAX_ROWS(K));
   if (head > 0) {   // one RUN must stay inside one block: Mc divides head
     Mc = min_i(Mc, head);
     while (head % Mc != 0) --Mc;

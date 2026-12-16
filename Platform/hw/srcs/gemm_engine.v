@@ -39,7 +39,11 @@
 //   K > P 表示每列至少 2 個 entries，兩組結果至少差 2 個 cycle，晚一個 cycle 不會撞到下一組。
 //   M 是奇數時最後一列單獨送。其他情況（BMM 等）和原本一樣一次一列。
 //
-// 前提：參數已經由 NPU.v 檢查過（M 1–256、K 1–2048、M·K4 ≤ 65536、N 1–4096、
+// v3 Opt D：A buffer 的上限從 M·K4 ≤ 65536 改成 M·ceil(K/128) ≤ 1024（最多 128 KB）。
+//   P = 128 時 A buffer 剛好 1024 個 entries，RAMB36 的深度本來就是 1K，BRAM 數量不變。
+//   K = 2048 的 FC 一個 tile 可以有 64 列（原本 32），每個 token 的 B 只讀一半的次數。
+//
+// 前提：參數已經由 NPU.v 檢查過（M 1–256、K 1–2048、M·ceil(K/128) ≤ 1024、N 1–4096、
 // M ≤ ldc ≤ 4096、offset 在 [-128, 128]、A、B word aligned，int32 模式 C 也 word aligned；
 // int8 模式 bias word aligned、shift 在 [-31, 0]、act_min ≤ act_max）。
 // 另外 software 保證 B 和 C 的範圍不重疊（寫回 token t 的 C 時可能還在讀後面 token 的 B）。
@@ -106,7 +110,7 @@ module gemm_engine #(
     localparam LOG_P   = $clog2(P);
     localparam LANE_W  = $clog2(P + 1);
     localparam E_W     = 12 - LOG_P;            // E 最多 2048/P
-    localparam A_DEPTH = 65536 / P + ((P > 4) ? 256 : 0);   // P > 4 時每列最多多佔 1 個 entry，M ≤ 256
+    localparam A_DEPTH = 131072 / P;            // 每列 ceil(K/P) ≤ (128/P)·ceil(K/128) 個 entries
     localparam A_AW    = $clog2(A_DEPTH);
     localparam B_DEPTH = 2048 / P;              // 一個 bank
     localparam B_AW    = $clog2(B_DEPTH);
@@ -139,7 +143,7 @@ module gemm_engine #(
     reg [A_AW-1:0]      e_num_r;            // E，下一列同一個 entry 差幾個 entry
     reg                 pack_r;             // v3 Opt C：一次送兩列
     reg [LANE_W-1:0]    lanes_last_r;       // 最後一個 entry 的有效 lanes，K - (E-1)·P
-    reg [16:0]          a_bytes_r;          // M·K4
+    reg [17:0]          a_bytes_r;          // M·K4，最多 131072
     reg [12:0]          n_r;                // N
     reg [14:0]          c_stride_r;         // 下一個 token 的 C 差幾個 bytes：RUN 是 ldc·4，RUN_Q8 是 ldc
     reg signed [8:0]    a_off_r;
@@ -208,7 +212,7 @@ module gemm_engine #(
 
     wire        rd_start = in_a_start || in_bias_start || ld_go;
     wire [31:0] rd_addr  = in_bias_start ? bias_addr_r : (in_a_start ? a_addr_r : b_addr_r);
-    wire [16:0] rd_bytes = in_bias_start ? {6'd0, m_r, 2'b00} : (in_a_start ? a_bytes_r : {5'd0, k4_r});
+    wire [17:0] rd_bytes = in_bias_start ? {7'd0, m_r, 2'b00} : (in_a_start ? a_bytes_r : {6'd0, k4_r});
 
     // 下游每個 cycle 都能收（寫進 buffer），所以 beat_ready 接 1。
     /* verilator lint_off PINCONNECTEMPTY */
@@ -695,7 +699,7 @@ module gemm_engine #(
             e_num_r         <= {A_AW{1'b0}};
             pack_r          <= 1'b0;
             lanes_last_r    <= {LANE_W{1'b0}};
-            a_bytes_r       <= 17'd0;
+            a_bytes_r       <= 18'd0;
             n_r             <= 13'd0;
             c_stride_r      <= 15'd0;
             a_off_r         <= 9'sd0;
@@ -725,7 +729,7 @@ module gemm_engine #(
                         pack_r       <= (cmd_a_off_i == 9'sd0) && (cmd_b_off_i != -9'sd128) &&
                                         (e_calc[E_W-1:1] != {(E_W - 1){1'b0}});
                         lanes_last_r <= lanes_calc;
-                        a_bytes_r    <= a_bytes_calc[16:0];
+                        a_bytes_r    <= a_bytes_calc[17:0];
                         n_r          <= cmd_n_i;
                         c_stride_r   <= cmd_q8_i ? {2'd0, cmd_ldc_i} : {cmd_ldc_i, 2'b00};
                         a_off_r      <= cmd_a_off_i;

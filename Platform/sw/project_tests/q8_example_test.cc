@@ -101,7 +101,7 @@ static bool example_matrix_times_vectors(const int8_t* A, const int32_t* bias, i
   }
 
   int Mc = std::min(M, NPU_MAX_M);
-  Mc = std::min(Mc, NPU_A_BUF_BYTES / K4);
+  Mc = std::min(Mc, NPU_A_MAX_ROWS(K));
 
   // Opt 3: the NPU writes the int8 output itself. out is [nvec][M], so ldc = M
   // bytes and each tile starts at out + v0*M + m0 (any byte); bias moves with m0.
@@ -307,8 +307,7 @@ static void test_flow() {
 // RUNs per BERT-Medium inference with the same tiling (for the notes).
 static void count_bert_runs() {
   auto runs = [](int M, int K) {
-    const int K4 = npu_k4(K);
-    const int Mc = std::min(std::min(M, NPU_MAX_M), NPU_A_BUF_BYTES / K4);
+    const int Mc = std::min(std::min(M, NPU_MAX_M), NPU_A_MAX_ROWS(K));
     return (M + Mc - 1) / Mc;
   };
   const int per_layer = 4 * runs(512, 512) + runs(2048, 512) + runs(512, 2048);

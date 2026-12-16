@@ -110,7 +110,9 @@
 // ---- Limits of one RUN (every value is checked on its full 32 bits) ---------
 #define NPU_MAX_M         256
 #define NPU_MAX_K         2048
-#define NPU_A_BUF_BYTES   65536    // M * K4 <= 65536
+#define NPU_A_BUF_CHUNKS  1024     // M * ceil(K / 128) <= 1024 (v3 Opt D; was M * K4 <= 65536)
+#define NPU_A_BUF_BYTES   131072   // follows from the line above: M * K4 <= 131072
+#define NPU_A_MAX_ROWS(K) (NPU_A_BUF_CHUNKS / (((K) + 127) / 128))   // largest M for this K
 #define NPU_MAX_N         4096
 #define NPU_MAX_LDC       4096     // M <= ldc <= 4096
 #define NPU_OFS_MIN       (-128)   // a_off, b_off in [-128, 128]

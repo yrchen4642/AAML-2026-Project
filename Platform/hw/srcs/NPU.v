@@ -26,7 +26,7 @@
 // 跨 RUN 一直累加，只有 rst_n 會清 0，software 取前後的差。
 //
 // RUN 先用完整 32 bits 檢查參數，規則和 npu_emu.cc 的 params_ok 一樣：
-//   1 ≤ M ≤ 256、1 ≤ K ≤ 2048、M·K4 ≤ 65536、1 ≤ N ≤ 4096、M ≤ ldc ≤ 4096、
+//   1 ≤ M ≤ 256、1 ≤ K ≤ 2048、M·ceil(K/128) ≤ 1024（v3 Opt D，A 最多 128 KB）、1 ≤ N ≤ 4096、M ≤ ldc ≤ 4096、
 //   -128 ≤ a_off、b_off ≤ 128、A/B/C 都 word aligned。
 // RUN_Q8 的 ldc 單位是 byte、C 不用對齊，另外要 bias word aligned、0 ≤ multiplier < 2^31、
 //   -31 ≤ shift ≤ 0、-128 ≤ output_offset ≤ 127、-128 ≤ act_min ≤ act_max ≤ 127（都用完整的值檢查）。
@@ -185,10 +185,10 @@ module NPU (
     wire        m_ok       = (m_r != 32'd0) && (m_r <= 32'd256);
     wire        k_ok       = (k_r != 32'd0) && (k_r <= 32'd2048);
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [12:0] k_plus3    = {1'b0, k_r[11:0]} + 13'd3;
+    wire [12:0] k_plus127  = {1'b0, k_r[11:0]} + 13'd127;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [20:0] a_bytes    = m_r[8:0] * {k_plus3[11:2], 2'b00};    // M、K 在範圍內時才有意義
-    wire        a_bytes_ok = (a_bytes <= 21'd65536);
+    wire [13:0] a_chunks   = m_r[8:0] * k_plus127[11:7];          // M·ceil(K/128)，M、K 在範圍內時才有意義
+    wire        a_bytes_ok = (a_chunks <= 14'd1024);
     wire        n_ok       = (n_r != 32'd0) && (n_r <= 32'd4096);
     wire        ldc_ok     = (ldc_r >= m_r) && (ldc_r <= 32'd4096);
     wire        a_off_ok   = ($signed(a_off_r) >= -32'sd128) && ($signed(a_off_r) <= 32'sd128);
