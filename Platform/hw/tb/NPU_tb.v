@@ -538,8 +538,9 @@ module NPU_tb;
     reg [31:0] cnt_pre  [0:3];
     reg [31:0] cnt_post [0:3];
     integer    tb_p;            // gemm_engine 的 P
-    integer    dot_lat;         // dot_array 從 valid_i 到 result_valid_o：4 + log2(P)/2
+    integer    dot_lat;         // dot_array 從 valid_i 到 result_valid_o：5 + log2(P)/2（v3 Opt C 多 1 個 cycle）
     integer    cnt_reads;
+    integer    n_pack_runs;     // v3 Opt C：一次算兩列的 RUN 數
 
     always @(posedge clk) begin
         if (rst_n) begin
@@ -607,6 +608,7 @@ module NPU_tb;
 
     // RUN 前後的差。PARAM_ERR：4 個都不變。其他：加起來 + RUN_OVH = latency。
     // status 0：COMPUTE 剛好 N·(M·E + dot_lat + 2)（RUN_Q8 再加 RQ_LAT）；LOAD_A 不能少於 beats 數；
+    // v3 Opt C 的 pack（a_off = 0、b_off ≠ -128、K > P）：M 換成 ceil(M/2)，最後一組是兩列時第二個結果晚 1 個 cycle。
     // LOAD_B、WRITE_C 在 v3 會和 COMPUTE 重疊，只檢查藏不掉的部分：第一個 token 的 B、最後一個 token 的寫回。
     function integer bias_beats;
         input integer dummy;
@@ -648,6 +650,9 @@ module NPU_tb;
         input integer lat;
         integer k4;
         integer e;
+        integer pk;
+        integer rows;
+        integer cp_exp;
         begin
             d_la = cnt_post[0] - cnt_pre[0];
             d_lb = cnt_post[1] - cnt_pre[1];
@@ -666,10 +671,15 @@ module NPU_tb;
                 end
                 if (status == 32'd0) begin
                     k4 = (k + 3) / 4 * 4;
-                    e  = (k + tb_p - 1) / tb_p;
-                    if (d_cp != n * (m * e + dot_lat + 2 + (cur_q8 ? RQ_LAT : 0))) begin
-                        $display("FAIL M=%0d K=%0d N=%0d q8=%0d: COMPUTE %0d cycles, expected %0d",
-                                 m, k, n, cur_q8, d_cp, n * (m * e + dot_lat + 2 + (cur_q8 ? RQ_LAT : 0)));
+                    e      = (k + tb_p - 1) / tb_p;
+                    pk     = (cur_ao == 0) && (cur_bo != -128) && (k > tb_p);
+                    rows   = pk ? (m + 1) / 2 : m;
+                    cp_exp = n * (rows * e + dot_lat + 2 + (cur_q8 ? RQ_LAT : 0) + ((pk && m % 2 == 0) ? 1 : 0));
+                    if (pk)
+                        n_pack_runs = n_pack_runs + 1;
+                    if (d_cp != cp_exp) begin
+                        $display("FAIL M=%0d K=%0d N=%0d q8=%0d pack=%0d: COMPUTE %0d cycles, expected %0d",
+                                 m, k, n, cur_q8, pk, d_cp, cp_exp);
                         failures = failures + 1;
                     end
                     if (d_la < m * k4 / 4 + bias_beats(0) || d_lb < k4 / 4 || d_wc < row_beats(n - 1)) begin
@@ -1374,6 +1384,7 @@ module NPU_tb;
         w_strb_hold    = 4'd0;
         done_t         = 0;
         cnt_reads      = 0;
+        n_pack_runs    = 0;
         for (i = 0; i < 4; i = i + 1)
             ref_cnt[i] = 32'd0;
         for (i = 0; i < MEM_WORDS; i = i + 1)
@@ -1384,7 +1395,7 @@ module NPU_tb;
         @(negedge clk);
 
         tb_p    = dut.u_gemm_engine.P;
-        dot_lat = 4 + $clog2(tb_p) / 2;
+        dot_lat = 5 + $clog2(tb_p) / 2;
         $display("NOTE: gemm_engine P = %0d, dot_array latency %0d", tb_p, dot_lat);
 
         // 0. reset 之後 4 個 counter 都是 0
@@ -1683,8 +1694,8 @@ module NPU_tb;
             good_run(A_AREA, B_AREA, C_AREA, 13, 37, 3, 20, -9, 11);
 
         if (failures == 0)
-            $display("PASS (%0d RUNs incl. %0d + %0d RUN and %0d + %0d RUN_Q8 C model cases, %0d CUSTOM-0 instructions incl. %0d READ_CNT, %0d AR / %0d AW bursts)",
-                     runs, vec_ok, vec_bad, vec8_ok, vec8_bad, ops, cnt_reads, ar_count, aw_count);
+            $display("PASS (%0d RUNs incl. %0d + %0d RUN and %0d + %0d RUN_Q8 C model cases, %0d of them packed, %0d CUSTOM-0 instructions incl. %0d READ_CNT, %0d AR / %0d AW bursts)",
+                     runs, vec_ok, vec_bad, vec8_ok, vec8_bad, n_pack_runs, ops, cnt_reads, ar_count, aw_count);
         else
             $display("FAIL: %0d errors in %0d RUNs", failures, runs);
 
