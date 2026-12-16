@@ -20,6 +20,10 @@ builds it. The build generates the C files from the `.tflite`:
   (200 random inputs) and with our kernels (5 public samples + 400 random inputs).
 - The tool that made it, and the details: `Platform/sw/project_tests/model_tools/`
   and `Platform/sw/project/NPU_README.md` section 15.
+- The generated `model_data.h` only declares `g_model` and `g_model_len`; the
+  model bytes go to `model_data.c` (about 206 MB of C source, over GitHub's
+  100 MB file limit). Neither is committed: `make prog` / `make run` regenerate
+  both from the committed `.tflite` with the provided Makefile rule.
 
 ### Attention layers with constant scores (skipped work, exact for any input)
 In 6 of the 8 attention layers (layers 0, 2, 3, 5, 6, 7) the score scale `MUL`
@@ -46,3 +50,21 @@ row, so the result does not depend on Q or K.
 inside the CPU (D-cache hit -> stall -> instruction buffer), not in the NPU.
 At 60 MHz the post-route WNS is +0.103 ns. Details:
 `Platform/sw/project/NPU_README.md` section 18.
+
+### Build settings: `Platform/sw/project.mk` is committed
+It is added with `git add -f` (allowed by the TAs) so grading builds the same
+configuration we tested on the board:
+`MODEL_FILE := bert_medium_int8.tflite`, `MODEL_PROFILE := bert_stream_fe`,
+`TENSOR_ARENA_SIZE := 4194304` (4 MiB). No `APP_EXTRA_SRCS` or `APP_DEFINES`
+are needed: the Makefile already compiles everything in `Platform/sw/project/`.
+
+### Extra work in `Prepare`
+Seven patched kernels (`ADD`, `SUB`, `MUL`, `SQUARED_DIFFERENCE`, `RSQRT`,
+`MEAN`, `SOFTMAX`) first run the stock TFLM `Prepare`, then copy the
+quantization parameters it computed (offsets, multipliers, shifts, activation
+range) into a per-node table for the fusion code (`aaml_fusion_register_*` in
+`Platform/sw/project/fusion.cc`). Nothing else is done in `Prepare`: no weight
+pre-packing and no extra tensors, and the `FULLY_CONNECTED` and `BATCH_MATMUL`
+`Prepare` are unchanged. The fusion plan (which op chains are fused, and the
+constant-score check above) is built in the first `Eval` call, so its cost is
+counted in the first inference.
