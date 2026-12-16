@@ -537,6 +537,9 @@ bool AamlBmmUniform(TfLiteContext* context, TfLiteNode* node, const int8_t* stag
 // the transposed operand itself, so TransposeRowsColumns (a full generic
 // transpose of RHS every call) is skipped. false: nothing usable was written,
 // the caller runs the original path (which rewrites the whole output).
+// Outputs of the compact hand-off's distinct rows (BERT: at most 8 * 125 * 64).
+int8_t g_bmm_comp[1 << 17] __attribute__((aligned(64)));
+
 bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
                    const RuntimeShape& lhs_shape,
                    const TfLiteEvalTensor& lhs, const RuntimeShape& rhs_shape,
@@ -578,6 +581,32 @@ bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
   int8_t* dst = to_merged ? merged : out;
   const size_t bstride = to_merged ? (size_t)C : (size_t)R * C;
   const int ldo = to_merged ? batches * C : 0;
+  // Compact hand-off: each batch's distinct LHS rows only (run_attn). The
+  // NPU computes them into g_bmm_comp, the CPU copies each output row to
+  // every row that has that LHS row. Must not fall through to the paths
+  // below (they read staged as full rows): false = released unused.
+  int cb = 0, cr = 0;
+  const uint16_t *cn = nullptr, *cbase = nullptr, *cslot = nullptr;
+  if (staged && aaml_fusion_staged_compact(node, &cb, &cr, &cn, &cbase, &cslot)) {
+    if (cb != batches || cr != R) return false;
+    const int K4 = (K + 3) & ~3;
+    const int total = cbase[batches - 1] + cn[batches - 1];
+    if ((size_t)total * C > sizeof(g_bmm_comp)) return false;
+    for (int b = 0; b < batches; ++b)
+      if (!npu_bmm_int8_kn_batch(x, y + (size_t)b * K * C, g_bmm_comp + (size_t)cbase[b] * C, 1,
+                                 cn[b], C, K, q, 0, 0, false, staged + (size_t)cbase[b] * K4))
+        return false;   // dst not written yet
+    const size_t row_stride = to_merged ? (size_t)batches * C : (size_t)C;
+    for (int b = 0; b < batches; ++b) {
+      int8_t* base = dst + (size_t)b * bstride;
+      const int8_t* src = g_bmm_comp + (size_t)cbase[b] * C;
+      for (int r = 0; r < R; ++r)
+        memcpy(base + (size_t)r * row_stride, src + (size_t)cslot[b * R + r] * C, (size_t)C);
+    }
+    aaml_fusion_stats.bmm_compact++;
+    if (to_merged) aaml_fusion_bmm_done(node);
+    return true;
+  }
   if (staged && staged_uniform >= 1 && AamlBmmUniform(context, node, staged, x, y, dst, batches,
                                                         R, C, K, q, bstride, to_merged)) {
     aaml_fusion_stats.bmm_uniform++;

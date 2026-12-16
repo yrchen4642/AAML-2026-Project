@@ -364,18 +364,35 @@ static void test_softmax_mapped(int rows, int depth, int in_stride, int out_stri
   const RuntimeShape s = shape({1, depth});
   const bool used = fast_softmax_rows_mapped(p, lut, x.data(), in_stride, f.data(), out_stride,
                                              rows, depth);
-  int bad = 0, pad = 0;
+  // the same with flat rows left out (flags + one value)
+  std::vector<int8_t> f2((size_t)rows * out_stride, 0x55);
+  std::vector<uint8_t> flag((size_t)rows, 7);
+  int8_t fv = 0x33;
+  const bool used2 = fast_softmax_rows_mapped(p, lut, x.data(), in_stride, f2.data(), out_stride,
+                                              rows, depth, flag.data(), &fv);
+  int bad = 0, pad = 0, bad2 = 0, nflat = 0;
   for (int r = 0; r < rows; ++r) {
     for (int c = 0; c < depth; ++c) mapped[c] = lut[x[(size_t)r * in_stride + c] + 128];
     reference_ops::Softmax(p, s, mapped.data(), s, ref.data());
     for (int c = 0; c < depth; ++c) bad += ref[c] != f[(size_t)r * out_stride + c];
     for (int c = depth; c < out_stride; ++c) pad += f[(size_t)r * out_stride + c] != 0x55;
+    if (flag[r] > 1) {
+      ++bad2;
+      continue;
+    }
+    nflat += flag[r];
+    for (int c = 0; c < depth; ++c) {
+      const int8_t got = flag[r] ? fv : f2[(size_t)r * out_stride + c];
+      bad2 += ref[c] != got;
+      if (flag[r]) bad2 += f2[(size_t)r * out_stride + c] != 0x55;   // not written
+    }
+    for (int c = depth; c < out_stride; ++c) pad += f2[(size_t)r * out_stride + c] != 0x55;
   }
-  char msg[200];
+  char msg[220];
   snprintf(msg, sizeof msg, "SOFTMAX_MAPPED %s rows=%d depth=%d strides %d/%d lut %d scale=%g "
-           "(%d mismatches, %d pad bytes touched)", tag, rows, depth, in_stride, out_stride,
-           lut_kind, in_scale, bad, pad);
-  report(used && bad == 0 && pad == 0, msg);
+           "(%d mismatches, %d pad bytes touched; flat-rows mode %d flat, %d bad)", tag, rows,
+           depth, in_stride, out_stride, lut_kind, in_scale, bad, pad, nflat, bad2);
+  report(used && used2 && bad == 0 && pad == 0 && bad2 == 0, msg);
 }
 
 static void test_mean(std::vector<int> d, Q in, Q out, const char* tag = "") {

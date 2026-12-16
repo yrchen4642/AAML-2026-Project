@@ -90,6 +90,10 @@ const int8_t* aaml_fusion_staged_input(TfLiteContext*, const TfLiteNode*, int*, 
   return nullptr;
 }
 void aaml_fusion_staged_release(TfLiteContext*, const TfLiteNode*, bool) {}
+bool aaml_fusion_staged_compact(const TfLiteNode*, int*, int*, const uint16_t**,
+                                const uint16_t**, const uint16_t**) {
+  return false;
+}
 #else
 
 extern const uint8_t g_model[];   // generated model_data.c (board and host model)
@@ -153,6 +157,13 @@ struct State {
   // uni_row_bytes, all equal to row 0); the FC that reads it must take it
   // (aaml_fusion_fc) or write the other rows first. -1: none.
   int uni_rows_t, uni_rows, uni_row_bytes;
+  // staged_compact: g_staged holds, per batch (comp_batches of comp_rows
+  // rows), only the rows that are not flat, then one flat row if the batch
+  // has any (all flat rows are the same row: comp_flat everywhere). See
+  // g_comp_* and run_attn.
+  bool staged_compact;
+  int comp_batches, comp_rows;
+  int8_t comp_flat;
   int pad[2];
 };
 State g_st;
@@ -162,6 +173,15 @@ State g_st;
 const int kStagedBytes = 1 << 17;
 const int kUniformRows = 64;   // rows of a uniform ATTN output put in g_staged
 int8_t g_staged[kStagedBytes] __attribute__((aligned(64)));
+
+// Compact hand-off (State::staged_compact): batch b's rows start at g_staged
+// row g_comp_base[b] (K4 apart), g_comp_n[b] of them; row r of the tensor
+// (batch r / comp_rows) is that batch's row g_comp_slot[r].
+const int kCompMaxRows = 4096;
+const int kCompMaxBatches = 64;
+uint16_t g_comp_n[kCompMaxBatches], g_comp_base[kCompMaxBatches];
+uint16_t g_comp_slot[kCompMaxRows];
+uint8_t g_comp_flat_row[kCompMaxRows];   // fast_softmax_rows_mapped's flags
 
 Reg* reg_for(const TfLiteNode* node, AamlOpKind kind) {
   if (!g_st.regs_init) {
@@ -1317,6 +1337,7 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
   const bool uniform = a.uniform;
   const int K4 = npu_k4(C);
   g_st.staged = false;
+  g_st.staged_compact = false;
   if (uniform) {
     aaml_fusion_stats.attn_uniform++;
     for (int c = 0; c < C; ++c) v[c] = luts[0][0];
@@ -1340,7 +1361,47 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
   // g_staged, already in the NPU's padded layout; the tensor itself is
   // written only if that BMM cannot use it (aaml_fusion_staged_release).
   if (g.to_bmm && (long)K4 * rows <= kStagedBytes) {
-    if (a.nvals == 1) {   // one table for every column: map, max, sum, output fused per row
+    // rows per batch (the BMM's R): the second to last dimension
+    const int R = eo->dims->size >= 2 ? eo->dims->data[eo->dims->size - 2] : 0;
+    if (a.nvals == 1 && R > 0 && rows % R == 0 && rows <= kCompMaxRows &&
+        rows / R <= kCompMaxBatches) {
+      // Compact: flat rows (one value everywhere, the same row for all) are
+      // not written; per batch the other rows move up, and one flat row
+      // follows them. The BMM computes each distinct row once.
+      int8_t fv = 0;
+      if (!fast_softmax_rows_mapped(sp, luts[0], x, C, g_staged, K4, (int)rows, C,
+                                    g_comp_flat_row, &fv))
+        return false;   // cannot fail (C <= kMaxDepth = kSoftmaxMappedMaxDepth)
+      const int nb = (int)(rows / R);
+      int next = 0;   // next free compact row; never past the row being moved
+      for (int b = 0; b < nb; ++b) {
+        g_comp_base[b] = (uint16_t)next;
+        int nf = 0;
+        bool any_flat = false;
+        for (int r = 0; r < R; ++r) {
+          const int gr = b * R + r;
+          if (g_comp_flat_row[gr]) {
+            any_flat = true;
+            continue;
+          }
+          if (next + nf != gr)
+            memmove(g_staged + (size_t)(next + nf) * K4, g_staged + (size_t)gr * K4, (size_t)C);
+          g_comp_slot[gr] = (uint16_t)nf++;
+        }
+        if (any_flat) {   // at row next + nf <= b * R + R - 1: rows of batch b only
+          memset(g_staged + (size_t)(next + nf) * K4, fv, (size_t)C);
+          for (int r = 0; r < R; ++r)
+            if (g_comp_flat_row[b * R + r]) g_comp_slot[b * R + r] = (uint16_t)nf;
+        }
+        g_comp_n[b] = (uint16_t)(nf + (any_flat ? 1 : 0));
+        next += g_comp_n[b];
+      }
+      g_st.staged_compact = true;
+      g_st.comp_batches = nb;
+      g_st.comp_rows = R;
+      g_st.comp_flat = fv;
+      aaml_fusion_stats.attn_compact_rows += (uint32_t)next;
+    } else if (a.nvals == 1) {   // one table for every column: map, max, sum, output fused
       if (!fast_softmax_rows_mapped(sp, luts[0], x, C, g_staged, K4, (int)rows, C))
         return false;   // cannot fail (C <= kMaxDepth = kSoftmaxMappedMaxDepth)
     } else {
@@ -1676,6 +1737,22 @@ const int8_t* aaml_fusion_staged_input(TfLiteContext*, const TfLiteNode* node, i
   return g_staged;
 }
 
+// Compact hand-off (the BMM must use it this way, or release it unused):
+// false when the staged rows are not compact.
+bool aaml_fusion_staged_compact(const TfLiteNode* node, int* batches, int* rows,
+                                const uint16_t** n, const uint16_t** base,
+                                const uint16_t** slot) {
+  if (!g_st.staged || !g_st.staged_compact || node == nullptr || node->inputs == nullptr ||
+      node->inputs->size < 1 || node->inputs->data[0] != g_st.staged_t)
+    return false;
+  *batches = g_st.comp_batches;
+  *rows = g_st.comp_rows;
+  *n = g_comp_n;
+  *base = g_comp_base;
+  *slot = g_comp_slot;
+  return true;
+}
+
 // used = false: the BMM goes another way, so write the tensor from the
 // staged rows first.
 void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, bool used) {
@@ -1683,9 +1760,20 @@ void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, 
       node->inputs->data[0] != g_st.staged_t)
     return;
   g_st.staged = false;
+  const bool compact = g_st.staged_compact;
+  g_st.staged_compact = false;
   if (used) return;
   TfLiteEvalTensor* e = T(context, g_st.staged_t);
   int8_t* dst = (int8_t*)e->data.raw;
+  if (compact) {
+    for (int r = 0; r < g_st.staged_rows; ++r) {
+      const int b = r / g_st.comp_rows;
+      memcpy(dst + (size_t)r * g_st.staged_c,
+             g_staged + (size_t)(g_comp_base[b] + g_comp_slot[r]) * g_st.staged_k4,
+             (size_t)g_st.staged_c);
+    }
+    return;
+  }
   for (int r = 0; r < g_st.staged_rows; ++r) {
     const int sr = g_st.staged_uniform > 0 ? 0 : r;   // uniform: row 0 holds every row
     memcpy(dst + (size_t)r * g_st.staged_c, g_staged + (size_t)sr * g_st.staged_k4,

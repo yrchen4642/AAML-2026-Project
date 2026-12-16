@@ -665,7 +665,8 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + uniform 層：ATTN 只算一列、BMM 用 column sum、out-proj FC 只算一列、跳過死掉的 Q / K / Q·Kᵀ（14.12） | 98.8M | −87.4% |
 | + 非 uniform 層的 ATTN 融合 softmax、整列落在同一個平台就直接填（14.13） | 85.25M | −89.1% |
 | + LN 每列 MEAN 的區間快取、RSQRT 表跨 inference 保留（14.14） | 84.1M | −89.3% |
-| + 非 uniform 層 ATTN 的迴圈無分支、跳過已知乾淨的 clean（14.15） | **81.6M** | **−89.6%** |
+| + 非 uniform 層 ATTN 的迴圈無分支、跳過已知乾淨的 clean（14.15） | 81.6M | −89.6% |
+| + 非 uniform 層 ATTN → BMM 只交不同的列（14.16） | **80.9M** | **−89.7%** |
 
 BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一版見 13.11）：
 
@@ -679,7 +680,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 | MEAN | 34 | 12.9M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
 | TRANSPOSE / RESHAPE | 32 / 33 | 44k / 39k | 32 個 TRANSPOSE 和 32 個 RESHAPE 都跳過（原本合計 43.4M） |
 
-5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）→ 12.9 s（14.9，Opt 5 bitstream）→ 12.2 s（14.10）→ 11.8 s（14.11）→ 7.6 s（14.12）→ 6.56 s（14.13）→ 6.47 s（14.14）→ 6.28 s（14.15）。
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）→ 12.9 s（14.9，Opt 5 bitstream）→ 12.2 s（14.10）→ 11.8 s（14.11）→ 7.6 s（14.12）→ 6.56 s（14.13）→ 6.47 s（14.14）→ 6.28 s（14.15）→ 6.22 s（14.16）。
 
 ### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
 
@@ -1188,6 +1189,39 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
 
 - 5 筆全部 PASS：83.2M / 80.9M / 81.0M / 81.3M / 81.7M。
 - sample 0 的 profile（81.0M）：FC 63.0M（77.7%，NPU run 59.7M）、BMM 5.8M、MUL 5.6M、ADD（LN）5.3M。
+
+### 14.16 非 uniform 層：ATTN 只把不同的列交給 BMM（compact hand-off）
+
+- 觀察：非 uniform 的 2 層裡約 85% 的列是「平的」（14.13），它們的 softmax 輸出都是同一列，所以 BMM（機率 × V）在同一個 head 裡對這些列的輸出也都一樣。
+- ATTN（`run_attn`）：
+  - `fast_softmax_rows_mapped` 多兩個參數 `flat_rows`、`flat_value`：平的列不寫，只標記並回傳那個值；
+  - 每個 batch（head）把不平的列往前搬（`memmove`，目的地永遠不超過來源），後面接一列平的列（若有）；
+  - 記下每個 batch 的起點和列數（`g_comp_base`、`g_comp_n`），以及每一列對應到第幾列（`g_comp_slot`）；
+  - BERT 兩層的 2000 列只剩約 300–360 列。
+- BMM（`batch_matmul.cc` patch，`aaml_fusion_staged_compact`）：
+  - 每個 head 呼叫一次 `npu_bmm_int8_kn_batch`，只算壓緊的列，輸出到 `g_bmm_comp`（128 KB）；
+  - 全部算完才由 CPU 把每列複製到輸出（或 BMM_OUT 的 merged 排列）的每個位置，所以輸出和 V 重疊也沒關係；
+  - 失敗就回 false，不會落到後面讀完整列的路徑；`aaml_fusion_staged_release(false)` 依對應寫回完整的機率矩陣，再走原本的路。
+- 每一列的 NPU 計算和原本完全相同（同一個機率列、同一個 V），所以結果逐位元一樣。
+
+**驗證**
+- `fast_ops_test`：每個 mapped 測試都另外跑 `flat_rows` 模式，平的列不能被寫，用回傳值補回後要和參考一樣；共 5780 項通過。
+- host：
+  - golden 5/5；`compare_random.sh` 和 14.15 比 400 筆完全一樣；
+  - 強迫 compact 路徑失敗（走 release 寫回）的版本比 100 筆，也完全一樣；
+  - 故意寫錯列的對應（平的列指到第 0 列、不平的列差一列）都會讓 golden 失敗；
+  - `run_host_test.sh` 全部通過，known-clean 檢查 0 次違規。
+
+**板子**（Opt 5 bitstream，65 MHz，sample 0 是冷的）
+
+| 版本 | #66 / #192（ATTN） | #73 / #199（BMM） | BMM 的 NPU run | 每筆平均 | 5 筆合計 |
+|---|---|---|---|---|---|
+| 14.15 | 2.25M / 2.51M | 1.10M / 1.10M | 1.21M | 81.6M（1.26 s） | 408.1M（6.28 s） |
+| 這一版 | 1.93M / 2.27M | 0.94M / 0.98M | 0.73M | **80.9M（1.24 s）** | **404.4M（6.22 s）** |
+
+- 5 筆全部 PASS：82.4M / 80.1M / 80.2M / 80.5M / 81.1M。
+- 比預估（2–3M）少：BMM 剩下的大多是和列數無關的 CPU 開銷（每個 head 轉置 V、clean，最後複製回 1000 列）；ATTN 省掉寫平的列，但讀 x 的 cache miss 還在。
+- sample 0 的 profile（80.1M）：FC 63.0M（78.6%，NPU run 59.7M）、BMM 5.5M、ADD（LN）5.3M、MUL 5.1M。之後軟體剩下的每項都在 1M 以下，FC 的 NPU 時間要改硬體（`gemm_engine.v`）才動得了。
 
 ## 15. 自訂模型：最後一層只算 token 0
 

@@ -92,6 +92,13 @@ bool aaml_fusion_bmm_row0_only(TfLiteContext* context, const TfLiteNode* node, i
 const int8_t* aaml_fusion_staged_input(TfLiteContext* context, const TfLiteNode* node,
                                        int* row_stride, int* rows, int* uniform_rows);
 void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, bool used);
+// Compact hand-off: the staged rows are, per batch b (batches of rows rows),
+// n[b] distinct rows starting at staged row base[b]; tensor row r is row
+// slot[r] of its batch (r / rows). A BMM that gets true must use exactly this
+// layout or release the input unused (which writes the full tensor).
+bool aaml_fusion_staged_compact(const TfLiteNode* node, int* batches, int* rows,
+                                const uint16_t** n, const uint16_t** base,
+                                const uint16_t** slot);
 
 // An op whose result is not needed this invocation (it only feeds an ATTN
 // chain whose softmax input is one constant): true = skip it. Used by
@@ -111,6 +118,8 @@ struct AamlFusionStats {
   uint32_t ln_lost;                   // of those, pass 3 failed: result invalid, since reset
   uint32_t attn_uniform;              // ATTN calls with a constant softmax input, since reset
   uint32_t bmm_uniform;               // BMMs that ran one row of a uniform LHS, since reset
+  uint32_t attn_compact_rows;          // distinct rows ATTN handed to a BMM compacted, since reset
+  uint32_t bmm_compact;                // BMMs that used them
   uint32_t dead_skipped;              // ops skipped as unused (aaml_fusion_skip_dead), since reset
   uint32_t bmm_colsum;                // uniform BMMs done from column sums on the CPU, since reset
   uint32_t fc_uniform;                // FCs that ran one row of a uniform input, since reset

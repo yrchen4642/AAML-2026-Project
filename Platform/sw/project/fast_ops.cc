@@ -510,7 +510,8 @@ bool fast_softmax_rows(const tflite::SoftmaxParams& params, const int8_t* input_
 
 bool fast_softmax_rows_mapped(const tflite::SoftmaxParams& params, const int8_t* lut,
                               const int8_t* input_data, int in_stride, int8_t* output_data,
-                              int out_stride, int outer_size, int depth) {
+                              int out_stride, int outer_size, int depth, uint8_t* flat_rows,
+                              int8_t* flat_value) {
   if (!kFastOpsEnabled || depth < 1 || depth > kSoftmaxMappedMaxDepth) return false;
   const SoftmaxTable& t =
       softmax_table(params.input_multiplier, params.input_left_shift, params.diff_min);
@@ -568,10 +569,16 @@ bool fast_softmax_rows_mapped(const tflite::SoftmaxParams& params, const int8_t*
           flat_out = softmax_out(t, softmax_row(flat_sum), 0);
           flat_ready = true;
         }
-        memset(out, flat_out, (size_t)depth);
+        if (flat_rows) {
+          flat_rows[i] = 1;
+          *flat_value = flat_out;
+        } else {
+          memset(out, flat_out, (size_t)depth);
+        }
         continue;
       }
     }
+    if (flat_rows) flat_rows[i] = 0;
     // pass 1: map, keep the max (as the smallest 127 - value)
     uint32_t lo = 255;
     {

@@ -190,7 +190,8 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
   aaml_fusion_stats.fused_calls = aaml_fusion_stats.skipped_ops = aaml_fusion_stats.ln_overlap =
       aaml_fusion_stats.ln_lost = aaml_fusion_stats.attn_uniform =
           aaml_fusion_stats.bmm_uniform = aaml_fusion_stats.dead_skipped =
-              aaml_fusion_stats.bmm_colsum = aaml_fusion_stats.fc_uniform = 0;
+              aaml_fusion_stats.bmm_colsum = aaml_fusion_stats.fc_uniform =
+                  aaml_fusion_stats.attn_compact_rows = aaml_fusion_stats.bmm_compact = 0;
 #endif
   if (interp.Invoke() != kTfLiteOk) {
     printf("invoke %u: Invoke failed after %u ops\n", id, dumper.ops_seen());
@@ -229,6 +230,8 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
           id, aaml_fusion_stats.attn_uniform, aaml_fusion_stats.bmm_uniform,
           aaml_fusion_stats.bmm_colsum, aaml_fusion_stats.fc_uniform,
           aaml_fusion_stats.dead_skipped);
+  fprintf(stderr, "invoke %u attn compact rows %u, bmm compact %u\n", id,
+          aaml_fusion_stats.attn_compact_rows, aaml_fusion_stats.bmm_compact);
 #endif
 #endif
 #ifdef HOST_HAS_FUSION

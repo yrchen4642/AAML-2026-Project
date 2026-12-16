@@ -68,9 +68,13 @@ bool fast_softmax_rows(const tflite::SoftmaxParams& params, const int8_t* input_
 // mapping each row and calling fast_softmax_rows; output must not overlap input.
 const int kSoftmaxMappedMaxDepth = 1024;
 const int kSoftmaxFewD = 16;   // up to this many d with an output above -128: per-row table
+// flat_rows != nullptr: a row whose outputs are all one value (every input in
+// one plateau of lut) is not written: flat_rows[i] = 1 and *flat_value is that
+// value (the same for every such row); other rows are written, flat_rows[i] = 0.
 bool fast_softmax_rows_mapped(const tflite::SoftmaxParams& params, const int8_t* lut,
                               const int8_t* input_data, int in_stride, int8_t* output_data,
-                              int out_stride, int outer_size, int depth);
+                              int out_stride, int outer_size, int depth,
+                              uint8_t* flat_rows = nullptr, int8_t* flat_value = nullptr);
 
 // reference_ops::Transpose for int8 when the last dimensions keep their
 // place (perm[i] == i at the end) and span at least 8 bytes: whole blocks
