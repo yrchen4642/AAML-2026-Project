@@ -37,7 +37,7 @@
 // int8 模式 bias word aligned、shift 在 [-31, 0]、act_min ≤ act_max）。
 // 另外 software 保證 B 和 C 的範圍不重疊（寫回 token t 的 C 時可能還在讀後面 token 的 B）。
 module gemm_engine #(
-    parameter P = 32                            // dot_array 的 lanes，4–64
+    parameter P = 32                            // dot_array 的 lanes，4–128
 ) (
     input                       clk,
     input                       rst_n,

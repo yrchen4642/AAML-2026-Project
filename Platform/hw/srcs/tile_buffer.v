@@ -7,7 +7,7 @@
 // A buffer 寫完才開始讀。B buffer 分兩個 bank（v3），同時讀寫時一定是不同的 bank，
 // 所以同一個 entry 不會同時讀寫。
 module tile_buffer #(
-    parameter P     = 32,                       // entry 的 bytes 數，4–64
+    parameter P     = 32,                       // entry 的 bytes 數，4–128
     parameter DEPTH = 2304
 ) (
     input                           clk,
