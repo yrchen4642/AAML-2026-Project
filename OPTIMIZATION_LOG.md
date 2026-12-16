@@ -18,10 +18,11 @@
 | Opt 5 + 2c | software（陳彥儒）：6 層 attention 的分數是常數，Q、K、QKᵀ 不算，分數鏈只算一列 | 0.121G | 0.084G | 0.044G | 上板 5/5 PASS（`integration-v2` `ad3119f`），bitstream 和 Opt 5 同一份 RTL |
 | v3 Opt A | `gemm_engine` 讀 B、算、寫 C 重疊（B、C buffer 各兩個 bank），指令和 driver 不變 | 0.148G | – | – | 上板 5/5 PASS（`hw-v3` `3c39781`，firmware 和 Opt 5 一樣），完整 SoC post-route WNS +0.166 ns |
 | v3 Opt B | P = 128：一個 cycle 128 個 MAC，只改 `NPU_P`；clock 從 65 MHz 改成 60 MHz | 0.126G | – | – | 上板 5/5 PASS（`hw-v3-optb` `901a231`，firmware 和 Opt 5 一樣），完整 SoC post-route（60 MHz）WNS +0.103 ns |
+| v3 Opt A + Opt B + 2c | 合併：team/main（`v2`，含 2c）加上 v3 Opt A、Opt B，clock 60 MHz | 0.084G | 0.040G | 0.043G | 上板 5/5 PASS（`hw-v3` `fec7329`），完整 SoC post-route（60 MHz）WNS +0.103 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
-v3 Opt A、Opt B 那兩列是在沒有 2c 的 firmware（和 Opt 5 一樣）上量的，和 2c 合在一起的數字尚待上板。
+v3 Opt A、Opt B 那兩列是在沒有 2c 的 firmware（和 Opt 5 一樣）上量的，三個合在一起是最後一列。最後一列的每筆 inference 是 sample 1–4 的平均，FC + BMM、其他 op 是暖機後 sample 0 的 profile（83.55M），和前面幾列用第一次 inference 不同。
 
 v3 Opt B 起 clock 是 60 MHz，之前都是 65 MHz。表裡是 cycles，換成時間要用各自的 clock。
 
@@ -609,6 +610,46 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - 每一筆（60 MHz）：133.71M、124.35M、124.53M、124.79M、125.09M。
 - 和 Opt A 比：sample 1–4 平均少 21.4M（−14.7%），時間少 7.5%。
 - 60 MHz 比 65 MHz 每筆再少約 0.61M cycles。目前推測是 DDR 的 clock 沒變，CPU 慢一點以後等 DDR 的 cycle 變少，尚待確認。
+
+---
+
+## v3：Opt A + Opt B + 2c 合併
+
+**合併了什麼：** `hw-v3` 的 `0e053c3` 把 team/main（`v2` tag，`744036a`，含陳彥儒的 2c）合進 v3 Opt A，`fec7329` 再合進 v3 Opt B（`hw-v3-optb`）。SW 和 main 一樣，只有 `PLATFORM_CLOCK_HZ` 改成 60 MHz；RTL 和 `hw-v3-optb` 一樣。`NPU_README.md` 的 2c 留在第 16 節，Opt A、Opt B 改成第 17、18 節。張睿承的 `sw-v3` 還沒合進來。
+
+**驗證（host，2026-12-16）：**
+
+- golden 5/5。每次 inference：2c 標記 6 層，FC 38 次、BMM 80 次、`RUN_Q8` 469 次，沒有 fallback、error。
+- 和合併前（沒有 2c，`d57632e`）的 host model 比 400 筆隨機輸入（`compare_random.sh`，seed 1、7）：logits 每個 bit 都一樣。
+- C model 暫時加上「B 和 C 的範圍不能重疊」的檢查（Opt A 的前提，`NPU_README.md` 17.3），golden 和 400 筆隨機輸入都沒有觸發。這個檢查只用來驗證，沒有 commit。
+- `NPU_EMU_P=128 bash project_tests/run_host_test.sh`：model test 1,137、host test 783、fast ops 5,280、q8 example 371 全部通過，15 個 mutant 全部抓到。rv32 `make sw_build` 沒有 warning。
+
+**上板（2026-12-16，劉冠璘的板子）：** bitstream 是 v3 Opt B 60 MHz 那一版（WNS +0.103 ns），firmware 是 `fec7329`。選單 `t` 五筆都 PASS。
+
+| | Opt 5 + 2c（65 MHz） | 合併（60 MHz） | 差 |
+|---|---|---|---|
+| sample 0 | 127.90M | 91.77M | −36.1M |
+| sample 1–4 平均 | 119.72M | 83.60M | −36.1M（−30.2%） |
+| sample 1–4 平均的時間 | 1.842 s | 1.393 s | −24.3% |
+| 五筆合計 | 9.33 s | 7.10 s | −2.23 s |
+
+- 每一筆：91.77M、83.33M、83.49M、83.67M、83.91M。sample 0 多約 8M，和 2c 那次一樣是第一次 inference 的一次性成本（第 16 節）。
+- Opt 5 + 2c 的 sample 1–4 平均是用陳彥儒量的每一筆算的（119.45M、119.60M、119.80M、120.01M）。
+- 和 v2 的 Opt 5（sample 1–4 平均 167.6M，65 MHz 2.58 s）比，時間少 46%。
+
+**profile（sample 0，先跑 `t` 再 profile，83.55M）：**
+
+| op | cycles | 佔比 | 說明 |
+|---|---|---|---|
+| FULLY_CONNECTED | 31.68M | 38% | NPU 在跑 28.24M：COMPUTE 19.87M、LOAD_A 6.68M、LOAD_B 1.64M。其餘是 cbo（clean 10.8 萬條、inval 21.6 萬條 line）和下指令 |
+| ADD（17 組 LN_NPU） | 21.83M | 26% | `npu_stats.ln` 19.71M，NPU 三個 pass 只佔 3.51M，其他是 CPU：每列 MEAN 的 float 步驟、cbo、重疊段的備份（14.9） |
+| MUL（8 組 ATTN） | 20.35M | 24% | layer 1、4 各 8.31M，是沒有被 2c 跳過的兩層 |
+| BATCH_MATMUL | 8.60M | 10% | NPU 在跑 1.15M，`npu_stats.bmm` 3.57M，其餘是 cbo 和複製 |
+| 其他 | 0.98M | 1% | TANH 0.42M、GATHER 0.26M 等 |
+
+- 陳彥儒在 Opt 5 + 2c 量的 FC 是 66.4M（55%）。Opt A、Opt B 之後 FC 降到 31.7M（38%），現在 LN 的 CPU 部分（約 16M）和 ATTN（20.4M）加起來比 FC 多。
+- FC 裡 NPU 沒在算的部分主要剩 LOAD_A 6.7M：每個 tile 先把 A 讀進來，這段時間 dot array 是空的。
+- Log 在 integration 資料夾的 `Platform/build/board_logs/20261216-230148_v3-merged-60MHz.log`，profile 在 `Platform/build/profiles/`（不在 git 裡）。
 
 ---
 

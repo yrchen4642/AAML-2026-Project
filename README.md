@@ -38,3 +38,11 @@ row, so the result does not depend on Q or K.
   bit-identical to the original model run with the plain TFLM kernels.
 - Details: `Platform/sw/project/NPU_README.md` section 16. Switch:
   `APP_DEFINES += -DAAML_NO_CONST_ATTN`.
+
+### Clock: 60 MHz
+`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h` is set to 60 MHz
+(changed only through this setting, as the spec allows). With the v3 NPU
+(128 MACs per cycle) the full SoC misses timing at 65 MHz: the failing path is
+inside the CPU (D-cache hit -> stall -> instruction buffer), not in the NPU.
+At 60 MHz the post-route WNS is +0.103 ns. Details:
+`Platform/sw/project/NPU_README.md` section 18.
