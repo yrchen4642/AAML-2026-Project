@@ -59,13 +59,16 @@ static void print_op_stats(const char* name, const NpuOpStats& s) {
   print_u64(s.clean_lines);
   printf(" inval_lines=");
   print_u64(s.inval_lines);
-  printf("\n[NPU] %-3s phase load_a=", name);
+  const bool ln = &s == &npu_stats.ln;   // ln: CPU-side phases (layernorm_body)
+  printf("\n[NPU] %-3s phase %s=", name, ln ? "setup" : "load_a");
   print_u64(s.cnt[NPU_CNT_LOAD_A]);
-  printf(" load_b=");
+  printf(ln ? " rows=" : " load_b=");
   print_u64(s.cnt[NPU_CNT_LOAD_B]);
-  printf(" compute=");
-  print_u64(s.cnt[NPU_CNT_COMPUTE]);
-  printf(" write_c=");
+  if (!ln) {
+    printf(" compute=");
+    print_u64(s.cnt[NPU_CNT_COMPUTE]);
+  }
+  printf(ln ? " out=" : " write_c=");
   print_u64(s.cnt[NPU_CNT_WRITE_C]);
   printf("\n");
 }
@@ -124,36 +127,19 @@ static inline uint32_t cache_inval(const void* p, uint32_t bytes) {
 }
 
 // Clean an operand the NPU reads in place. A range inside .rodata (the model's
-// constant FC filters) can never become dirty again once cleaned, so each such
-// range is cleaned only on its first use; everything else (activations in the
-// arena) is cleaned every time. Board only: the host has no _srodata and its
-// cbo is a no-op anyway.
+// FC filters and biases) is never cleaned: the firmware is uploaded with
+// JTAG-to-AXI straight into DDR (sw/upload.py), .rodata is used where it was
+// loaded (no copy in crt0) and the CPU never writes it, so no cache line of it
+// can be dirty. (A dirty line left by an earlier program after a CPU-only
+// reset would not be fixed by a clean either: that case needs `make prog`.)
+// Everything else (activations in the arena) is cleaned every time. Board
+// only: the host has no _srodata and its cbo is a no-op anyway.
 #if defined(__riscv) && !defined(NPU_HW_COHERENCE)
 extern "C" const char _srodata[], _erodata[];
-// BERT-Medium: 50 FC filters + 50 biases (RUN_Q8 reads the bias in place too).
-// With 64 slots the last 18 FCs' weights were cleaned on every inference.
-#define NPU_CLEAN_ONCE_SLOTS 160
-// The count lives in the same struct as the slots: an int on its own goes to
-// .sbss, which crt0 does not zero (linker.ld clears .bss/.bss.*/COMMON only).
-static struct {
-  int n;
-  struct { uintptr_t p; uint32_t bytes; } slot[NPU_CLEAN_ONCE_SLOTS];
-} g_clean_once;
-
 static uint32_t clean_operand(const void* p, uint32_t bytes) {
   const uintptr_t a = (uintptr_t)p;
-  const bool rodata = a >= (uintptr_t)_srodata && a + bytes <= (uintptr_t)_erodata;
-  if (rodata) {
-    for (int i = 0; i < g_clean_once.n; ++i)
-      if (g_clean_once.slot[i].p == a && g_clean_once.slot[i].bytes >= bytes) return 0;
-  }
-  const uint32_t lines = cache_clean(p, bytes);
-  if (rodata && g_clean_once.n < NPU_CLEAN_ONCE_SLOTS) {
-    g_clean_once.slot[g_clean_once.n].p = a;
-    g_clean_once.slot[g_clean_once.n].bytes = bytes;
-    ++g_clean_once.n;
-  }
-  return lines;
+  if (a >= (uintptr_t)_srodata && a + bytes <= (uintptr_t)_erodata) return 0;
+  return cache_clean(p, bytes);
 }
 #else
 static inline uint32_t clean_operand(const void* p, uint32_t bytes) {
@@ -184,6 +170,37 @@ static inline void out_prepare(void* p, uint32_t bytes, NpuOpStats& st) {
 #else
   (void)p; (void)bytes; (void)st;
 #endif
+}
+
+// After the NPU has written [p, p + bytes) behind the cache, following
+// out_prepare. Every full line inside was invalidated there and stays invalid
+// as long as the CPU has not touched the range since (the dcache has no
+// prefetch): then only the partial first / last line (cleaned, kept valid,
+// now stale) is invalidated. touched: the CPU may have read the range (or a
+// RUN failed): invalidate every line, as before.
+static inline uint32_t out_finish(const void* p, uint32_t bytes, bool touched) {
+#ifndef NPU_HW_COHERENCE
+  if (touched) return cache_inval(p, bytes);
+  const uintptr_t line = NPU_CACHE_LINE;
+  const uintptr_t a = (uintptr_t)p, end = a + bytes;
+  const uintptr_t lo = (a + line - 1) & ~(line - 1), hi = end & ~(line - 1);
+  if (lo > hi) {                     // inside one line
+    cbo_invalidate((const volatile void*)(a & ~(line - 1)));
+    return 1;
+  }
+  uint32_t n = 0;
+  if (a != lo)   { cbo_invalidate((const volatile void*)(lo - line)); ++n; }
+  if (end != hi) { cbo_invalidate((const volatile void*)hi);        ++n; }
+  return n;
+#else
+  (void)p; (void)bytes; (void)touched;
+  return 0;
+#endif
+}
+
+static inline bool ranges_overlap(const void* p, size_t n, const void* q, size_t m) {
+  const uintptr_t a = (uintptr_t)p, b = (uintptr_t)q;
+  return a < b + m && b < a + n;
 }
 
 // rows x K bytes (stride K) -> stride K4. Pad bytes K..K4-1 are left as they
@@ -385,9 +402,16 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
     st.requant_cycles += perf_get_mcycle64() - t0;
   }
 
-  // RUN_Q8 wrote out behind the cache: drop every line of it (all clean since
-  // out_prepare), also after an error, before the CPU fallback writes it.
-  if (q8) st.inval_lines += cache_inval(out, out_bytes);
+  // RUN_Q8 wrote out behind the cache: drop its lines (out_finish), all of
+  // them after an error, before the CPU fallback writes it, or when a copy of
+  // A / B (CPU reads between RUNs) may have loaded lines of out.
+  if (q8) {
+    const bool touched =
+        !ok ||
+        (copy_a && ranges_overlap(A, (size_t)(M - 1) * lda + K, out, out_bytes)) ||
+        (copy_b && ranges_overlap(B, (size_t)(N - 1) * ldb + K, out, out_bytes));
+    st.inval_lines += out_finish(out, out_bytes, touched);
+  }
   return ok;
 }
 
@@ -576,7 +600,11 @@ static inline uint32_t ln_run(int pass) {
   return status;
 }
 
+// LN phases in NpuOpStats::cnt (printed as setup / rows / out): CSR setup and
+// input cleans, the per-row CPU steps after passes 1 and 2, out_prepare and
+// the final inval.
 static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
+  const uint64_t t_setup = perf_get_mcycle64();
   const int R = j.rows, C = j.cols;
   const uintptr_t align = (uintptr_t)j.in1 | (uintptr_t)j.out | (uintptr_t)j.gamma |
                           (uintptr_t)j.beta | (j.add ? (uintptr_t)j.in2 : 0);
@@ -604,6 +632,7 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
   if (j.add) st.clean_lines += clean_operand(j.in2, n);
   st.clean_lines += clean_operand(j.gamma, (uint32_t)C);
   st.clean_lines += clean_operand(j.beta, (uint32_t)C);
+  st.cnt[NPU_CNT_LOAD_A] += perf_get_mcycle64() - t_setup;
 
   // pass 1: X = ADD(in1, in2), S = row sums -> MEAN
   uint64_t t0 = perf_get_mcycle64();
@@ -611,7 +640,9 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
   st.run_cycles += perf_get_mcycle64() - t0;
   st.runs++;
   if (status != 0) { st.run_errors++; return NPU_LN_NOT_RUN; }
+  uint64_t t_rows = perf_get_mcycle64();
   for (int r = 0; r < R; ++r) npu_ln_set_mean(r, j.mean_of_sum(j.ctx, npu_ln_rd_sum(r)));
+  st.cnt[NPU_CNT_LOAD_B] += perf_get_mcycle64() - t_rows;
 
   // pass 2: S = row sums of SQD(X, MEAN) -> RS
   t0 = perf_get_mcycle64();
@@ -619,19 +650,26 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
   st.run_cycles += perf_get_mcycle64() - t0;
   st.runs++;
   if (status != 0) { st.run_errors++; return NPU_LN_NOT_RUN; }
+  t_rows = perf_get_mcycle64();
   for (int r = 0; r < R; ++r) {
     int8_t rs;
     if (!j.rs_of_sum(j.ctx, npu_ln_rd_sum(r), &rs)) return NPU_LN_NOT_RUN;
     npu_ln_set_rs(r, rs);
   }
+  st.cnt[NPU_CNT_LOAD_B] += perf_get_mcycle64() - t_rows;
 
   // pass 3 writes out behind the cache (section 14.4)
+  const uint64_t t_out = perf_get_mcycle64();
   out_prepare(j.out, n, st);
+  st.cnt[NPU_CNT_WRITE_C] += perf_get_mcycle64() - t_out;
   t0 = perf_get_mcycle64();
   status = ln_run(3);
   st.run_cycles += perf_get_mcycle64() - t0;
   st.runs++;
-  st.inval_lines += cache_inval(j.out, n);
+  t0 = perf_get_mcycle64();
+  // the CPU did not touch out during pass 3 (only an error needs every line)
+  st.inval_lines += out_finish(j.out, n, status != 0);
+  st.cnt[NPU_CNT_WRITE_C] += perf_get_mcycle64() - t0;
   if (status != 0) { st.run_errors++; return NPU_LN_OUT_BAD; }
   return NPU_LN_OK;
 }

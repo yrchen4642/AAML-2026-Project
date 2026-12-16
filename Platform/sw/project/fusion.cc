@@ -22,6 +22,7 @@
 // =============================================================================
 #include "fusion.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "fast_math.h"
@@ -990,6 +991,9 @@ bool run_sqd_mean(TfLiteContext* ctx, const Group& g) {
   for (int v = 0; v < 256; ++v) start[v + 1] = (int16_t)(start[v + 1] + start[v]);
   for (long r = 0; r < R; ++r) order[start[mean[r] + 128]++] = (int16_t)r;
   int32_t lut[256];
+  MeanQuant mq;
+  mean_quant_init(mq, (size_t)C, rm.mean_in_zp, rm.mean_in_scale, rm.mean_out_zp,
+                  rm.mean_out_scale);
   int cur = 1000;
   for (long k = 0; k < R; ++k) {
     const long r = order[k];
@@ -1006,8 +1010,7 @@ bool run_sqd_mean(TfLiteContext* ctx, const Group& g) {
     const int8_t* xr = x + r * C;
     int32_t sum = 0;
     for (int c = 0; c < C; ++c) sum += lut[xr[c] + 128];
-    res[r] = fast_mean_quantize(sum, (size_t)C, rm.mean_in_zp, rm.mean_in_scale, rm.mean_out_zp,
-                                rm.mean_out_scale);
+    res[r] = mean_quant(mq, sum);
   }
   memcpy(eo->data.raw, res, (size_t)R);
   return true;
@@ -1021,13 +1024,13 @@ struct LnRowCtx {
   const Reg* rr;    // RSQRT
   int C;
   int8_t eps, var_pos;
+  MeanQuant q1, q2;         // m1, m2 set up for C
   int16_t rs_of_var[256];   // memo, 1000 = not yet
 };
 
 int8_t ln_mean_of_sum(void* p, int32_t sum) {
   const LnRowCtx& c = *(const LnRowCtx*)p;
-  return fast_mean_quantize(sum, (size_t)c.C, c.m1->mean_in_zp, c.m1->mean_in_scale,
-                            c.m1->mean_out_zp, c.m1->mean_out_scale);
+  return mean_quant(c.q1, sum);
 }
 
 // elementwise.cc RsqrtEvalQuantized (int8), verbatim math.
@@ -1048,8 +1051,7 @@ int32_t ref_rsqrt(const Reg& r, int32_t i) {
 
 bool ln_rs_of_sum(void* p, int32_t sum, int8_t* rs) {
   LnRowCtx& c = *(LnRowCtx*)p;
-  const int8_t var = fast_mean_quantize(sum, (size_t)c.C, c.m2->mean_in_zp, c.m2->mean_in_scale,
-                                        c.m2->mean_out_zp, c.m2->mean_out_scale);
+  const int8_t var = mean_quant(c.q2, sum);
   int16_t& memo = c.rs_of_var[var + 128];
   if (memo == 1000) {
     const int32_t raw = c.var_pos == 1 ? scaled_in(*c.re, 1, var) + scaled_in(*c.re, 2, c.eps)
@@ -1063,12 +1065,13 @@ bool ln_rs_of_sum(void* p, int32_t sum, int8_t* rs) {
   return true;
 }
 
-// pass 3 writes out only after pass 1 has read in1 / in2, so the NPU may read
-// inputs that overlap out in place. Only for a failed pass 3 (out partly
-// written) the overlapping bytes are saved first, to put them back before the
-// ops run on the CPU.
-const int kLnStageBytes = NPU_LN_MAX_ROWS * NPU_LN_MAX_COLS;
-int8_t g_ln_save[2][kLnStageBytes];
+// pass 3 writes out only after pass 1 has read in1 / in2, so the NPU reads
+// inputs that overlap out in place (the memory planner puts out over an ADD
+// input; 6 of BERT's 17). A failed pass 3 (an AXI error, never seen on the
+// board) may have overwritten them: the inputs are not saved first (that
+// copy cost ~2M cycles per inference), so then the result is lost and an
+// error is printed. Without overlap the 11 ops still run on the CPU.
+const long kLnMaxBytes = (long)NPU_LN_MAX_ROWS * NPU_LN_MAX_COLS;
 
 bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
   TfLiteEvalTensor *e1 = T(ctx, g.in1), *e2 = T(ctx, g.in2), *eg = T(ctx, g.gamma),
@@ -1076,7 +1079,7 @@ bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
   if (!e1 || !e2 || !eg || !eb || !eo) return false;
   const int C = eval_last(eo);
   const long n = eval_flat(eo);
-  if (C < 4 || C > NPU_LN_MAX_COLS || n % C != 0 || n > kLnStageBytes) return false;
+  if (C < 4 || C > NPU_LN_MAX_COLS || n % C != 0 || n > kLnMaxBytes) return false;
   const long R = n / C;
   if (eval_flat(e1) != n || eval_flat(e2) != n || eval_flat(eg) != C || eval_flat(eb) != C)
     return false;
@@ -1091,23 +1094,20 @@ bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
   c.C = C;
   c.eps = g.eps_val;
   c.var_pos = g.eps_var_pos;
+  mean_quant_init(c.q1, (size_t)C, c.m1->mean_in_zp, c.m1->mean_in_scale, c.m1->mean_out_zp,
+                  c.m1->mean_out_scale);
+  mean_quant_init(c.q2, (size_t)C, c.m2->mean_in_zp, c.m2->mean_in_scale, c.m2->mean_out_zp,
+                  c.m2->mean_out_scale);
   for (int v = 0; v < 256; ++v) c.rs_of_var[v] = 1000;
 
   int8_t* out = (int8_t*)eo->data.raw;
   const int8_t* in[2] = {(const int8_t*)e1->data.raw, (const int8_t*)e2->data.raw};
-  // overlap of input k with out: [lo[k], lo[k] + len[k])
-  uintptr_t lo[2];
-  size_t len[2];
+  bool overlap = false;
   for (int k = 0; k < 2; ++k) {
     const uintptr_t a = (uintptr_t)in[k], o = (uintptr_t)out;
-    lo[k] = a > o ? a : o;
-    const uintptr_t hi = (a + n < o + n) ? a + n : o + n;
-    len[k] = hi > lo[k] ? hi - lo[k] : 0;
-    if (len[k]) {
-      memcpy(g_ln_save[k], (const void*)lo[k], len[k]);
-      aaml_fusion_stats.ln_staged++;
-    }
+    if (a < o + (uintptr_t)n && o < a + (uintptr_t)n) overlap = true;
   }
+  if (overlap) aaml_fusion_stats.ln_overlap++;
   j.in1 = in[0];
   j.in2 = in[1];
   j.out = out;
@@ -1121,9 +1121,13 @@ bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
   j.ctx = &c;
   const int r = npu_layernorm(j);
   if (r == NPU_LN_OK) return true;
-  if (r == NPU_LN_OUT_BAD)   // out may have overwritten the overlapping inputs
-    for (int k = 0; k < 2; ++k)
-      if (len[k]) memcpy((void*)lo[k], g_ln_save[k], len[k]);
+  if (r == NPU_LN_OUT_BAD && overlap) {
+    // out may have overwritten the inputs: running the ops cannot fix it
+    aaml_fusion_stats.ln_lost++;
+    printf("[NPU] ln ERROR: pass 3 AXI error, out overlaps an input: tensor %d "
+           "(LayerNorm output) is invalid\n", (int)g.out);
+    return true;
+  }
   return false;              // the 11 ops run one by one
 }
 

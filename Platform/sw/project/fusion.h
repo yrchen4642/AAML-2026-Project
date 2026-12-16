@@ -90,7 +90,8 @@ extern bool aaml_fusion_enabled;
 struct AamlFusionStats {
   uint32_t ln_tail, sqd_mean, attn, fc_heads, bmm_out;   // chains found in the model
   uint32_t ln_npu;                    // residual ADD + LayerNorm on the NPU (Opt 5)
-  uint32_t ln_staged;                 // LN_NPU inputs copied first (overlap out), since reset
+  uint32_t ln_overlap;                // LN_NPU calls whose out overlaps an input, since reset
+  uint32_t ln_lost;                   // of those, pass 3 failed: result invalid, since reset
   uint32_t fused_calls, skipped_ops;  // since the last reset
   uint32_t const_attn;   // 2c: ATTN chains with constant scores (Q, K, QK^T not run)
 };
