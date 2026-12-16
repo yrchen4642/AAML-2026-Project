@@ -187,7 +187,8 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
   npu_reset_stats();
 #endif
 #ifdef HOST_HAS_FUSION
-  aaml_fusion_stats.fused_calls = aaml_fusion_stats.skipped_ops = aaml_fusion_stats.ln_staged = 0;
+  aaml_fusion_stats.fused_calls = aaml_fusion_stats.skipped_ops = aaml_fusion_stats.ln_overlap =
+      aaml_fusion_stats.ln_lost = 0;
 #endif
   if (interp.Invoke() != kTfLiteOk) {
     printf("invoke %u: Invoke failed after %u ops\n", id, dumper.ops_seen());
@@ -206,7 +207,8 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
   fprintf(stderr, "invoke %u npu ln: %u calls %u fallbacks, %u passes, %u errors\n", id,
           npu_stats.ln.calls, npu_stats.ln.fallbacks, npu_stats.ln.runs, npu_stats.ln.run_errors);
 #ifdef HOST_HAS_FUSION
-  fprintf(stderr, "invoke %u ln inputs staged %u\n", id, aaml_fusion_stats.ln_staged);
+  fprintf(stderr, "invoke %u ln out overlaps input %u, lost %u\n", id,
+          aaml_fusion_stats.ln_overlap, aaml_fusion_stats.ln_lost);
   fprintf(stderr, "invoke %u mean float fallbacks (cumulative) %u\n", id, mean_quant_slow_count());
 #endif
 #endif

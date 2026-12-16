@@ -298,7 +298,7 @@ host 上 mcycle 讀到 0，`phase` 是 C model 的理想值。
 
 rv32im `-O3` 編出來，每個輸出從約 30 道指令（還有一個看正負號、猜不準的分支）降到約 22 道，每筆 inference 少大約 5,000 萬道指令。`host_test` 拿 210 萬組（acc 的各種邊界值、multiplier、shift −31~10、不同 clamp 範圍）和 TFLM 逐一比對。
 
-**常數 filter 只 clean 一次**：FC 的 filter 在 model 的 `.rodata` 裡，CPU 不會寫，第一次 `cbo.clean` 之後就一直是乾淨的。`clean_operand` 記住已經 clean 過的 `.rodata` 範圍（最多 64 個，BERT 有 50 個 filter），之後直接跳過。每筆 inference 少約 786k 個 `cbo.clean`（第一筆照樣 clean）。activation（arena 裡的 input、BMM 的兩個運算元）每次都 clean。只在板子上（`__riscv`）生效，host 上沒有 `_srodata`，cbo 本來就是空的。
+**常數 filter 不 clean**：FC 的 filter、bias 在 model 的 `.rodata` 裡。firmware 是用 JTAG-to-AXI 直接寫進 DDR（`sw/upload.py`，不經過 CPU cache），`.rodata` 就在載入的位置使用（crt0 不搬），CPU 也不會寫，所以 cache 裡不會有它的 dirty line，`clean_operand` 遇到 `.rodata` 的範圍直接跳過。最早的版本每筆 clean，後來改成只在第一筆 clean（13.11），14.11 起連第一筆也不 clean，約 786k 個 `cbo.clean`。activation（arena 裡的 input、BMM 的兩個運算元）每次都 clean。只在板子上（`__riscv`）生效，host 上沒有 `_srodata`，cbo 本來就是空的。
 
 **沒做的**：
 
@@ -514,8 +514,8 @@ RUN_Q8 直接寫 TFLM arena 裡的 output tensor，不再是 software 自己的 
 |---|---|---|
 | 一個 op 的第一次 RUN 之前 | `cbo.clean` | output 區域的第一條和最後一條 line（可能和別的 tensor 共用） |
 | 一個 op 的第一次 RUN 之前 | `cbo.inval` | output 區域裡完整的 line（arena 重複使用，這些 line 可能還是 dirty） |
-| 這個 op 最後一次 RUN 之後 | `cbo.inval` | output 區域的每一條 line |
-| 每次呼叫一開始 | `cbo.clean` | A、B，和第 6 節一樣；bias 在 `.rodata`，和 filter 一樣只要第一次 clean |
+| 這個 op 最後一次 RUN 之後 | `cbo.inval` | output 區域的第一條和最後一條 line（14.11 起；中間的 line 在 RUN 之前已經 inval，CPU 沒碰過，dcache 也沒有 prefetch，所以還是 invalid）。出錯，或 RUN 之間 CPU 複製 A、B 的來源和 output 重疊時，照舊 inval 每一條 line |
+| 每次呼叫一開始 | `cbo.clean` | A、B，和第 6 節一樣；`.rodata` 裡的 filter、bias 不用 clean（7.5 節） |
 
 - output 區域是 `[C_base, C_base + (N−1)·ldc + M)`，FC 就是整個 output tensor。
 - 第一條和最後一條 line 要先 clean 再 inval：inval 會丟掉整條 line，如果裡面有別的 tensor 還沒寫回的資料就會不見。
@@ -619,7 +619,7 @@ LN_TAIL 第一版每個元素做 5 次 requantize（一個大迴圈），上板�
 - **提早寫輸出**：memory planner 只可能讓最後輸出的 buffer 和「生命在這組裡結束」的 tensor 重疊，也就是這組自己的輸入和中間結果。中間結果不寫；每列一個值的輸入（rs、mean、mask）先複製到 stack；整個 tensor 的輸入一次讀一列到 local buffer 再寫輸出那一列，依兩者位址決定往前或往後走（和 memmove 一樣）。
 - **數值**：每一步的 int8 rounding 都照 reference kernel：每個輸入的 scaled 值用 TFLM 自己的函式建 256 格的表，`MultiplyByQuantizedMultiplier` 用 `fast_math.h`（bit-exact，見第 7.5 節），只在 `fast_mbqm_init` 接受的參數範圍用；MEAN 的浮點部分照抄 `QuantizedMeanOrSum`（`fast_mean_quantize`）。
 - 找組時任何條件不符（op 不連續、shape、型別、參數範圍、mask 超過 16 種值……）就不融合，照原本一個一個算。
-- 小的全域變數放在同一個 struct：單獨的 int、bool 會進 `.sbss`，板子開機不會清零（見第 11 節的 `g_clean_once`）。
+- 小的全域變數放在同一個 struct：單獨的 int、bool 會進 `.sbss`，板子開機不會清零（`linker.ld` 只清 `.bss`、`.bss.*`、COMMON）。
 
 ### 13.5 測試
 
@@ -660,7 +660,8 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + residual ADD 用 2D 表（13.12） | 469.4M | −40.0% |
 | + 自訂模型：最後一層只算 token 0（15） | 424.0M | −45.8% |
 | Opt 4 + Opt 5 bitstream，residual ADD + LayerNorm 在 NPU（14.9） | 167.5M | −78.6% |
-| + 每列 MEAN 改用整數算（14.10） | **158.0M** | **−79.8%** |
+| + 每列 MEAN 改用整數算（14.10） | 158.0M | −79.8% |
+| + 刪掉權重 clean、多餘的 inval、LN 重疊備份（14.11） | **153.1M** | **−80.4%** |
 
 BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一版見 13.11）：
 
@@ -674,7 +675,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 | MEAN | 34 | 12.9M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
 | TRANSPOSE / RESHAPE | 32 / 33 | 44k / 39k | 32 個 TRANSPOSE 和 32 個 RESHAPE 都跳過（原本合計 43.4M） |
 
-5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）→ 12.9 s（14.9，Opt 5 bitstream）→ 12.2 s（14.10）。
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）→ 12.9 s（14.9，Opt 5 bitstream）→ 12.2 s（14.10）→ 11.8 s（14.11）。
 
 ### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
 
@@ -821,9 +822,9 @@ pass 3：m12 = MUL_A(RS[r], γ[c])
 | 時機 | 動作 | 範圍 |
 |---|---|---|
 | pass 1 之前 | `cbo.clean` | in1、in2 的 R·C bytes（CPU 沒寫過的可以省） |
-| 第一次用之前 | `cbo.clean` | γ、β（`.rodata`，和 FC 的 filter 一樣只要一次） |
+| — | — | γ、β 在 `.rodata`，和 FC 的 filter 一樣不用 clean |
 | pass 3 之前 | `cbo.clean` + `cbo.inval` | out：頭尾不完整的 line 先 clean 再 inval，中間完整的 line inval（和第 12.5 節一樣） |
-| pass 3 之後 | `cbo.inval` | out 的每一條 line |
+| pass 3 之後 | `cbo.inval` | out 頭尾不完整的 line（14.11 起；中間的 line 在 pass 3 之前已經 inval）。pass 3 出錯時 inval 每一條 line |
 
 - pass 1 到 pass 3 之間 CPU 只讀寫 S、MEAN、RS（NPU 裡的 register），不碰 in1、in2、out。
 - 從 pass 3 開始到最後的 `cbo.inval` 之間，CPU 不能讀寫 out。
@@ -887,7 +888,7 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
 ### 14.9 driver 實作與上板結果
 
 **程式**
-- `npu_api.cc` 的 `npu_layernorm(const NpuLnJob&)`：照 14.5 的流程送 `LN_SET`、三個 `LN_RUN`，cache 照 14.4 處理（γ、β 和 `.rodata` 的輸入只 clean 一次）。每列的 CPU 步驟由 caller 給的兩個 callback 算：`mean_of_sum`、`rs_of_sum`。
+- `npu_api.cc` 的 `npu_layernorm(const NpuLnJob&)`：照 14.5 的流程送 `LN_SET`、三個 `LN_RUN`，cache 照 14.4 處理（`.rodata` 的 γ、β 不 clean）。每列的 CPU 步驟由 caller 給的兩個 callback 算：`mean_of_sum`、`rs_of_sum`。
   - 回傳值：`NPU_LN_OK`；`NPU_LN_NOT_RUN`（參數不合 14.2、pass 1 / 2 出錯，或 RSQRT 的輸入不合法，什麼都還沒寫）；`NPU_LN_OUT_BAD`（pass 3 出錯，out 可能寫了一部分）。
   - 統計在 `npu_stats.ln`：calls、fallbacks、runs（pass 數）、errors、cycles、run_cycles。
 - `fusion.cc` 的 LN_NPU group：從 residual ADD 開始的 11 個 op，也就是 ADD、MEAN、SQUARED_DIFFERENCE、MEAN、ADD(eps)、RSQRT，再接 LN_TAIL 的 5 個 op。
@@ -907,8 +908,12 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
 
 **出錯時**
 - `NPU_LN_NOT_RUN`：回 false，11 個 op 照原本的 kernel 一個一個跑。
-- `NPU_LN_OUT_BAD`：out 可能已經蓋掉和它重疊的 in1、in2（memory planner 會讓 out 和 ADD 的輸入共用記憶體，BERT 每次 inference 有 6 處）。所以 pass 1 之前先把「輸入和 out 重疊的那段」存起來（`g_ln_save`），出錯時放回去，再回 false 讓 op 照原本的 kernel 跑。NPU 本身直接讀原本的輸入：pass 1 就讀完，pass 3 才寫 out。
-- host 測試：`-DNPU_LN_TEST_FAULT=1`、`2`、`3` 讓該 pass 回報 AXI 錯誤（3 的時候 out 已經整個寫完），三種 golden 都 5/5，3 的版本 100 筆隨機輸入和正常版本完全一樣。
+- `NPU_LN_OUT_BAD`：out 可能已經蓋掉和它重疊的 in1、in2。memory planner 會讓 out 和 ADD 的輸入共用記憶體，BERT 每次 inference 有 6 處。NPU 直接讀原本的輸入：pass 1 就讀完，pass 3 才寫 out。
+  - out 和輸入不重疊：回 false，op 照原本的 kernel 跑。
+  - 重疊：14.11 起不再先備份輸入（原本的 `g_ln_save` 每次 inference 要 2.0M），輸入已經沒辦法還原。這時印出 `[NPU] ln ERROR: pass 3 AXI error, out overlaps an input: tensor N (LayerNorm output) is invalid`，`aaml_fusion_stats.ln_lost` 加一，回 true，不再跑 op。上板到現在沒有發生過 AXI 錯誤。
+- host 測試：`-DNPU_LN_TEST_FAULT=1`、`2`、`3` 讓該 pass 回報 AXI 錯誤（3 的時候 out 已經整個寫完）。
+  - 1、2：17 組都退回 op，golden 5/5。
+  - 3：重疊的 6 組印出錯誤（lost 6），其餘 11 組退回 op。C model 的 out 已經寫完，所以 golden 仍是 5/5。
 
 **驗證（host，C model）**
 - golden 5/5，logits 和之前每個 bit 都一樣。
@@ -979,6 +984,44 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
 - 5 筆全部 PASS：157.9M / 157.8M / 158.0M / 158.1M / 158.3M。
 - rows 剩 2.5M（約 4000 列，每列約 600 cycles）：每列兩個 CFU 指令（讀 sum、寫 mean / rs）、callback 和整數運算，還沒有再拆開量。
 - setup 0.7M、out 0.6M，是 cbo 約 12 萬條 line 的成本。
+
+### 14.11 刪掉拖累的部分
+
+都不改結果，只刪掉不需要的工作。
+
+| 項目 | 原本 | 改成 | 為什麼可以 |
+|---|---|---|---|
+| `.rodata`（FC filter、bias、γ、β）的 `cbo.clean` | 第一次 inference clean 約 786k 條 line（`NPU_CLEAN_ONCE_SLOTS`） | 不 clean，刪掉 `g_clean_once` | firmware 用 JTAG-to-AXI 直接寫進 DDR，`.rodata` 不搬、CPU 不寫，cache 裡不會有 dirty line（7.5） |
+| RUN_Q8 / LN pass 3 之後的 `cbo.inval` | out 的每一條 line | 只 inval 頭尾不完整的 line（`out_finish`） | 中間的 line 在 RUN 之前已經 inval；之後 CPU 沒碰、dcache 沒有 prefetch，所以還是 invalid（12.5、14.4） |
+| LN 重疊輸入的備份（`g_ln_save`） | 6 組 × 64KB memcpy | 刪掉，pass 3 出錯時印出錯誤（14.9） | 只有 AXI 錯誤時才用得到 |
+
+`out_finish` 在以下情況照舊 inval 每一條 line：
+- 出錯（fallback 會用 CPU 寫 out）；
+- RUN 之間 CPU 複製了 A、B，而且來源和 out 重疊，CPU 可能把 out 的 line 讀進 cache。
+
+**驗證**
+- host：
+  - golden 5/5；
+  - `compare_random.sh` 和 14.10 各比 400 筆，完全一樣；
+  - `run_host_test.sh` 全部通過；
+  - `NPU_LN_TEST_FAULT` 三種結果見 14.9。
+- cache 的部分 host 驗證不到（cbo 在 host 上沒有作用），所以以板子為準。
+
+**板子**（Opt 5 bitstream，65 MHz；這兩次都是開機後第一個就跑 `t`，sample 0 是冷的，和 grading 一樣）
+
+| 版本 | 每筆平均 | 5 筆合計 | sample 0 |
+|---|---|---|---|
+| 14.10 | 158.0M（2.43 s） | 790.1M（12.16 s） | — |
+| + 不 clean `.rodata`、只 inval 頭尾 | 155.3M（2.39 s） | 776.4M（11.94 s） | 156.2M（2.40 s） |
+| + 刪掉 LN 備份 | **153.1M（2.35 s）** | **765.3M（11.77 s）** | 153.9M（2.37 s） |
+
+- 5 筆全部 PASS：153.9M / 152.7M / 152.8M / 152.9M / 153.1M。
+- 14.10 的數字是先跑過 profile 才跑 `t` 的，第一次 inference 的 `.rodata` clean 沒有算在裡面。用第一次 inference 的 profile 比，FC 從 84.3M 降到 75.0M（−9.3M），所以照 grading 的跑法，14.10 的 sample 0 實際上還要再多約 9M。
+- 第一次 inference 的 cbo（sample 0 profile）：
+  - FC clean：93.0 萬 → 13.0 萬條 line；
+  - inval：FC 26.0 萬 → 13.0 萬，BMM 27.7 萬 → 13.9 萬，LN 6.0 萬 → 3.0 萬；
+  - LN 的 out 階段：0.58M → 0.28M。
+- LN 備份拿掉後，每筆再少約 2.2M，和 profile 估的一樣：有備份的 6 組每組約 0.84M，其他組約 0.50M。
 
 ## 15. 自訂模型：最後一層只算 token 0
 
