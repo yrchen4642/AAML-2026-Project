@@ -188,7 +188,9 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
 #endif
 #ifdef HOST_HAS_FUSION
   aaml_fusion_stats.fused_calls = aaml_fusion_stats.skipped_ops = aaml_fusion_stats.ln_overlap =
-      aaml_fusion_stats.ln_lost = 0;
+      aaml_fusion_stats.ln_lost = aaml_fusion_stats.attn_uniform =
+          aaml_fusion_stats.bmm_uniform = aaml_fusion_stats.dead_skipped =
+              aaml_fusion_stats.bmm_colsum = aaml_fusion_stats.fc_uniform = 0;
 #endif
   if (interp.Invoke() != kTfLiteOk) {
     printf("invoke %u: Invoke failed after %u ops\n", id, dumper.ops_seen());
@@ -210,6 +212,15 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
   fprintf(stderr, "invoke %u ln out overlaps input %u, lost %u\n", id,
           aaml_fusion_stats.ln_overlap, aaml_fusion_stats.ln_lost);
   fprintf(stderr, "invoke %u mean float fallbacks (cumulative) %u\n", id, mean_quant_slow_count());
+  unsigned mc_hits, mc_misses;
+  mean_cache_counts(&mc_hits, &mc_misses);
+  fprintf(stderr, "invoke %u mean cache (cumulative) hits %u misses %u\n", id, mc_hits, mc_misses);
+  fprintf(stderr,
+          "invoke %u attn uniform %u, bmm uniform %u (column sums %u), fc one row %u, "
+          "dead ops skipped %u\n",
+          id, aaml_fusion_stats.attn_uniform, aaml_fusion_stats.bmm_uniform,
+          aaml_fusion_stats.bmm_colsum, aaml_fusion_stats.fc_uniform,
+          aaml_fusion_stats.dead_skipped);
 #endif
 #endif
 #ifdef HOST_HAS_FUSION

@@ -62,6 +62,14 @@ bool fast_softmax_int8(const tflite::SoftmaxParams& params,
 // output must not overlap.
 bool fast_softmax_rows(const tflite::SoftmaxParams& params, const int8_t* input_data,
                        int8_t* output_data, int outer_size, int depth);
+// fast_softmax_rows on lut[x + 128] for every input x (one int8 -> int8
+// table in front of the softmax, e.g. ATTN's MUL / ADD / ADD), rows in_stride
+// / out_stride bytes apart; depth <= kSoftmaxMappedMaxDepth. Bit-identical to
+// mapping each row and calling fast_softmax_rows; output must not overlap input.
+const int kSoftmaxMappedMaxDepth = 1024;
+bool fast_softmax_rows_mapped(const tflite::SoftmaxParams& params, const int8_t* lut,
+                              const int8_t* input_data, int in_stride, int8_t* output_data,
+                              int out_stride, int outer_size, int depth);
 
 // reference_ops::Transpose for int8 when the last dimensions keep their
 // place (perm[i] == i at the end) and span at least 8 bytes: whole blocks
@@ -99,6 +107,22 @@ void mean_quant_init(MeanQuant& m, size_t num_elements_in_axis, int32_t input_ze
                      float input_scale, int32_t output_zero_point, float output_scale);
 int8_t mean_quant(const MeanQuant& m, int32_t sum);
 unsigned mean_quant_slow_count();   // outputs that took the float code
+
+// mean_quant is monotone in sum (every step of the float code is), so all
+// sums between two sums with the same output have that output too. MeanCache
+// keeps, per output value, the smallest and largest sum seen with it; a sum
+// inside one of those ranges needs no rounding work. An estimate (Q16 of the
+// Q32 constants) only picks which ranges to look at, so the result stays
+// mean_quant's whatever the estimate. Set it up again for another MeanQuant.
+struct MeanCache {
+  bool on;
+  int32_t k16, zp;
+  int64_t b16;
+  int32_t lo[256], hi[256];   // index out + 128; lo > hi: none seen yet
+};
+void mean_cache_init(MeanCache& c, const MeanQuant& m);
+int8_t mean_cached(const MeanQuant& m, MeanCache& c, int32_t sum);
+void mean_cache_counts(unsigned* hits, unsigned* misses);
 
 // reference_ops::QuantizedMeanOrSum<int8_t, int32_t> with compute_sum = false
 // (MEAN), when the only reduced axis is the last one.

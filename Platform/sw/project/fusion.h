@@ -75,15 +75,28 @@ bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
 bool aaml_fusion_bmm_target(TfLiteContext* context, const TfLiteNode* node, int8_t** out,
                             int* heads);
 void aaml_fusion_bmm_done(const TfLiteNode* node);
+// BMM_OUT with every output row equal: true = the only reader of the RESHAPE
+// output is an FC that takes row 0 alone, so the BMM writes only row 0 of the
+// `rows` rows of `row_bytes` (the FC, or its fallback, fills the rest).
+bool aaml_fusion_bmm_row0_only(TfLiteContext* context, const TfLiteNode* node, int rows,
+                               int row_bytes);
 
 // ATTN -> BATCH_MATMUL hand-off: when an ATTN chain's output is read only by
 // a BATCH_MATMUL (first input), ATTN writes it to an internal buffer with rows
 // padded to the NPU's K4 stride instead of to the tensor. The BMM kernel asks
 // for it (non-null: *rows rows, *row_stride bytes apart) and then must call
 // aaml_fusion_staged_release(used): used = false writes the tensor first.
+// *uniform_rows > 0: every one of the *rows rows is the same (ATTN's softmax
+// input was one constant), and only the first *uniform_rows rows of the
+// buffer hold it.
 const int8_t* aaml_fusion_staged_input(TfLiteContext* context, const TfLiteNode* node,
-                                       int* row_stride, int* rows);
+                                       int* row_stride, int* rows, int* uniform_rows);
 void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, bool used);
+
+// An op whose result is not needed this invocation (it only feeds an ATTN
+// chain whose softmax input is one constant): true = skip it. Used by
+// BATCH_MATMUL; aaml_fusion_eval and aaml_fusion_fc check it themselves.
+bool aaml_fusion_skip_dead(TfLiteContext* context, const TfLiteNode* node);
 
 // Run-time switch (default true) and counters for the report.
 extern bool aaml_fusion_enabled;
@@ -92,6 +105,11 @@ struct AamlFusionStats {
   uint32_t ln_npu;                    // residual ADD + LayerNorm on the NPU (Opt 5)
   uint32_t ln_overlap;                // LN_NPU calls whose out overlaps an input, since reset
   uint32_t ln_lost;                   // of those, pass 3 failed: result invalid, since reset
+  uint32_t attn_uniform;              // ATTN calls with a constant softmax input, since reset
+  uint32_t bmm_uniform;               // BMMs that ran one row of a uniform LHS, since reset
+  uint32_t dead_skipped;              // ops skipped as unused (aaml_fusion_skip_dead), since reset
+  uint32_t bmm_colsum;                // uniform BMMs done from column sums on the CPU, since reset
+  uint32_t fc_uniform;                // FCs that ran one row of a uniform input, since reset
   uint32_t fused_calls, skipped_ops;  // since the last reset
 };
 extern AamlFusionStats aaml_fusion_stats;

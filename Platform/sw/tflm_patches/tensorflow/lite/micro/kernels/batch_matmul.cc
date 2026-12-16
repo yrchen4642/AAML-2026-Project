@@ -20,6 +20,7 @@ limitations under the License.
 #include <limits>
 
 #include "tensorflow/lite/core/c/common.h"
+#include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/reference/transpose.h"
 #include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
@@ -455,6 +456,82 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
   return kTfLiteOk;
 }
 
+// AAML final project: LHS rows all equal to one row whose K values are all p
+// (ATTN with a constant softmax input). Then for every batch b and column c
+//   acc = sum_k (p + b_off) * (y_b[k][c] + a_off) = (p + b_off) * (S_bc + K * a_off),
+// S_bc the column sum of y_b, the same integers as the NPU / TFLM add up, and
+// the output is TFLM's requantize of acc, the same in every row. Computed on
+// the CPU from the column sums; row 0 only when the FC after BMM_OUT takes
+// row 0 alone (aaml_fusion_bmm_row0_only), else every row. false: nothing
+// written (the row is not all p, or too wide).
+bool AamlBmmUniform(TfLiteContext* context, TfLiteNode* node, const int8_t* staged,
+                    const int8_t* x, const int8_t* y, int8_t* dst, int batches, int R, int C,
+                    int K, const NpuQuant& q, size_t bstride, bool to_merged) {
+  (void)x;
+  static int8_t row0[4096];
+  if ((size_t)batches * C > sizeof(row0)) return false;
+  const int8_t p = staged[0];
+  for (int k = 1; k < K; ++k)
+    if (staged[k] != p) return false;
+  // Every column sum before any write: dst may share bytes with y (BMM_OUT).
+  const int32_t lhs = p + q.b_offset;
+  // SWAR: 32 columns at a time as 8 words; bytes + 128 (unsigned) added in
+  // 16-bit lanes, even and odd bytes apart (K <= 257: K * 255 < 2^16).
+  const bool swar = (C % 32) == 0 && ((uintptr_t)y & 3u) == 0 && K <= 257;
+  for (int b = 0; b < batches; ++b) {
+    const int8_t* yb = y + (size_t)b * K * C;
+    int32_t sum[256];
+    for (int c0 = 0; c0 < C; c0 += 256) {
+      const int cn = C - c0 < 256 ? C - c0 : 256;
+      if (swar) {
+        typedef uint32_t __attribute__((may_alias)) u32a;
+        for (int j0 = 0; j0 < cn; j0 += 32) {
+          uint32_t ev[8] = {0, 0, 0, 0, 0, 0, 0, 0}, od[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+          for (int k = 0; k < K; ++k) {
+            const u32a* w = (const u32a*)(yb + (size_t)k * C + c0 + j0);
+            for (int j = 0; j < 8; ++j) {
+              const uint32_t u = w[j] ^ 0x80808080u;
+              ev[j] += u & 0x00ff00ffu;
+              od[j] += (u >> 8) & 0x00ff00ffu;
+            }
+          }
+          for (int j = 0; j < 8; ++j) {   // little endian: byte i of word j = column 4j + i
+            sum[j0 + 4 * j + 0] = (int32_t)(ev[j] & 0xffffu) - 128 * K;
+            sum[j0 + 4 * j + 1] = (int32_t)(od[j] & 0xffffu) - 128 * K;
+            sum[j0 + 4 * j + 2] = (int32_t)(ev[j] >> 16) - 128 * K;
+            sum[j0 + 4 * j + 3] = (int32_t)(od[j] >> 16) - 128 * K;
+          }
+        }
+      } else {
+        for (int c = 0; c < cn; ++c) sum[c] = 0;
+        for (int k = 0; k < K; ++k) {
+          const int8_t* yr = yb + (size_t)k * C + c0;
+          for (int c = 0; c < cn; ++c) sum[c] += yr[c];
+        }
+      }
+      for (int c = 0; c < cn; ++c) {
+        const int32_t acc = lhs * (sum[c] + K * q.a_offset);
+        int32_t v = tflite::MultiplyByQuantizedMultiplier(acc, q.output_multiplier,
+                                                          q.output_shift) + q.output_offset;
+        v = v < q.act_min ? q.act_min : v;
+        v = v > q.act_max ? q.act_max : v;
+        row0[(size_t)b * C + c0 + c] = (int8_t)v;
+      }
+    }
+  }
+  aaml_fusion_stats.bmm_colsum++;
+  if (to_merged) {   // [R][batches * C]: one row of batches * C bytes
+    const size_t w = (size_t)batches * C;
+    memcpy(dst, row0, w);
+    if (aaml_fusion_bmm_row0_only(context, node, R, (int)w)) return true;
+    for (int r = 1; r < R; ++r) memcpy(dst + (size_t)r * w, row0, w);
+    return true;
+  }
+  for (int b = 0; b < batches; ++b)
+    for (int r = 0; r < R; ++r) memcpy(dst + (size_t)b * bstride + (size_t)r * C, row0 + (size_t)b * C, (size_t)C);
+  return true;
+}
+
 // AAML final project: int8, adj_x = adj_y = false, no broadcasting. Each
 // slice goes to the NPU with RHS as it is ([K][C]); npu_bmm_int8_kn builds
 // the transposed operand itself, so TransposeRowsColumns (a full generic
@@ -464,7 +541,8 @@ bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
                    const RuntimeShape& lhs_shape,
                    const TfLiteEvalTensor& lhs, const RuntimeShape& rhs_shape,
                    const TfLiteEvalTensor& rhs, TfLiteEvalTensor* output,
-                   const int8_t* staged, int staged_stride, int staged_rows) {
+                   const int8_t* staged, int staged_stride, int staged_rows,
+                   int staged_uniform) {
   if (data.quantization == nullptr) return false;
   const int n = lhs_shape.DimensionsCount();
   if (n < 2 || rhs_shape.DimensionsCount() != n) return false;
@@ -497,10 +575,33 @@ bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
                          heads == batches;
   // ATTN hand-off (fusion.cc): LHS already padded to the NPU's stride.
   if (staged && (staged_stride != ((K + 3) & ~3) || staged_rows != batches * R)) return false;
-  if (!npu_bmm_int8_kn_batch(x, y, to_merged ? merged : out, batches, R, C, K, q,
-                             to_merged ? (size_t)C : (size_t)R * C,
-                             to_merged ? batches * C : 0, to_merged, staged))
+  int8_t* dst = to_merged ? merged : out;
+  const size_t bstride = to_merged ? (size_t)C : (size_t)R * C;
+  const int ldo = to_merged ? batches * C : 0;
+  if (staged && staged_uniform >= 1 && AamlBmmUniform(context, node, staged, x, y, dst, batches,
+                                                        R, C, K, q, bstride, to_merged)) {
+    aaml_fusion_stats.bmm_uniform++;
+  } else if (staged && staged_uniform >= batches) {
+    // Every LHS row is the same row (staged rows 0..batches-1 hold it, K4
+    // apart = one row per batch): each batch's output is one row repeated R
+    // times, so the NPU computes row 0 of every batch and the CPU copies it.
+    if (!npu_bmm_int8_kn_batch(x, y, dst, batches, 1, C, K, q, bstride, ldo, to_merged,
+                               staged))
+      return false;
+    const size_t row_stride = to_merged ? (size_t)batches * C : (size_t)C;
+    const size_t row_bytes = to_merged ? (size_t)batches * C : (size_t)C;
+    const int groups = to_merged ? 1 : batches;   // merged: row 0 spans all batches
+    for (int b = 0; b < groups; ++b) {
+      int8_t* base = dst + (size_t)b * bstride;
+      for (int r = 1; r < R; ++r) memcpy(base + (size_t)r * row_stride, base, row_bytes);
+    }
+    aaml_fusion_stats.bmm_uniform++;
+  } else if (staged && staged_uniform > 0) {
+    return false;   // too few staged rows: the original path (release writes LHS)
+  } else if (!npu_bmm_int8_kn_batch(x, y, dst, batches, R, C, K, q, bstride, ldo, to_merged,
+                                    staged)) {
     return false;
+  }
   if (to_merged) aaml_fusion_bmm_done(node);
   return true;
 }
@@ -517,6 +618,9 @@ bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
 // where output is a C X A column-oriented, which is equivalent to
 // A X C row-oriented.
 TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
+  // AAML final project: Q*K^T of an attention whose softmax input is one
+  // constant: the scores are never read (fusion.cc, dead_skip).
+  if (aaml_fusion_skip_dead(context, node)) return kTfLiteOk;
   EvalOpContext op_context(context, node);
   OpData* op_data = op_context.op_data;
   const TfLiteEvalTensor* lhs = op_context.lhs;
@@ -555,15 +659,16 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 
   // AAML final project: an ATTN chain may have left LHS in its own padded
   // buffer instead of the tensor (fusion.cc hand-off); release it either way.
-  int staged_stride = 0, staged_rows = 0;
+  int staged_stride = 0, staged_rows = 0, staged_uniform = 0;
   const int8_t* staged =
       lhs->type == kTfLiteInt8
-          ? aaml_fusion_staged_input(context, node, &staged_stride, &staged_rows)
+          ? aaml_fusion_staged_input(context, node, &staged_stride, &staged_rows,
+                                     &staged_uniform)
           : nullptr;
   if (lhs->type == kTfLiteInt8 && rhs->type == kTfLiteInt8 &&
       output->type == kTfLiteInt8 && !adj_x && !adj_y &&
       AamlBmmInt8KN(context, node, *op_data, orig_lhs_shape, *lhs, orig_rhs_shape, *rhs,
-                    output, staged, staged_stride, staged_rows)) {
+                    output, staged, staged_stride, staged_rows, staged_uniform)) {
     if (staged) aaml_fusion_staged_release(context, node, true);
     return kTfLiteOk;
   }

@@ -27,6 +27,7 @@
 #include "fast_ops.h"
 
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "fast_math.h"
@@ -441,6 +442,37 @@ bool fast_softmax_int8(const tflite::SoftmaxParams& params, const RuntimeShape& 
   return fast_softmax_rows(params, input_data, output_data, outer_size, depth);
 }
 
+// One softmax row's reciprocal of the exp sum, and the output for one diff
+// d = max - in (reference_ops::Softmax's per-element steps).
+struct SoftmaxRow {   // (file scope: used by the two row functions below)
+  int32_t shifted_scale, mask, half;
+  int e;
+  bool fast_e;
+};
+static inline SoftmaxRow softmax_row(int32_t sum) {
+  SoftmaxRow r;
+  int num_bits_over_unit;
+  r.shifted_scale = tflite::GetReciprocal(sum, kAccumulationIntegerBits, &num_bits_over_unit);
+  r.e = num_bits_over_unit + 31 - 8;
+  r.fast_e = r.e >= 0 && r.e <= 31;
+  r.mask = r.fast_e ? (int32_t)((1ll << r.e) - 1) : 0;
+  r.half = r.mask >> 1;
+  return r;
+}
+static inline int8_t softmax_out(const SoftmaxTable& t, const SoftmaxRow& r, int d) {
+  const int32_t ex = t.exp0[d];
+  if (ex < 0) return -128;
+  const int32_t unsat =
+      r.fast_e ? fast_rdbpot(fast_srdhm(r.shifted_scale, ex), r.e, r.mask, r.half)
+               : gemmlowp::RoundingDivideByPOT(
+                     (FixedPoint0::FromRaw(r.shifted_scale) * FixedPoint0::FromRaw(ex)).raw(),
+                     r.e);
+  int32_t v = unsat - 128;
+  v = v > 127 ? 127 : v;
+  v = v < -128 ? -128 : v;
+  return (int8_t)v;
+}
+
 bool fast_softmax_rows(const tflite::SoftmaxParams& params, const int8_t* input_data,
                        int8_t* output_data, int outer_size, int depth) {
   if (!kFastOpsEnabled) return false;
@@ -459,36 +491,87 @@ bool fast_softmax_rows(const tflite::SoftmaxParams& params, const int8_t* input_
 
     int32_t sum = 0;  // FixedPointAccum raw: gemmlowp's + is a plain add
     for (int c = 0; c < depth; ++c) sum += t.acc[max_in_row - in[c]];
-
-    int num_bits_over_unit;
-    const int32_t shifted_scale =
-        tflite::GetReciprocal(sum, kAccumulationIntegerBits, &num_bits_over_unit);
-    const int e = num_bits_over_unit + 31 - 8;
-    const bool fast_e = e >= 0 && e <= 31;
-    const int32_t mask = fast_e ? (int32_t)((1ll << e) - 1) : 0, half = mask >> 1;
+    const SoftmaxRow rr = softmax_row(sum);
     // Output for diff d = max - in: one value per d, so with fewer distinct d
     // than columns compute each d once.
-    auto out_of = [&](int d) -> int8_t {
-      const int32_t ex = t.exp0[d];
-      if (ex < 0) return -128;
-      const int32_t unsat =
-          fast_e ? fast_rdbpot(fast_srdhm(shifted_scale, ex), e, mask, half)
-                 : gemmlowp::RoundingDivideByPOT(
-                       (FixedPoint0::FromRaw(shifted_scale) * FixedPoint0::FromRaw(ex)).raw(), e);
-      int32_t v = unsat - 128;
-      v = v > 127 ? 127 : v;
-      v = v < -128 ? -128 : v;
-      return (int8_t)v;
-    };
     const int range = max_in_row - min_in_row;
     const int nd = range < t.ncut ? range + 1 : t.ncut;   // d values needing a multiply
     if (nd < depth) {
       int8_t olut[256];
-      for (int d = 0; d < nd; ++d) olut[d] = out_of(d);
+      for (int d = 0; d < nd; ++d) olut[d] = softmax_out(t, rr, d);
       for (int d = nd; d <= range; ++d) olut[d] = -128;
       for (int c = 0; c < depth; ++c) out[c] = olut[max_in_row - in[c]];
     } else {
-      for (int c = 0; c < depth; ++c) out[c] = out_of(max_in_row - in[c]);
+      for (int c = 0; c < depth; ++c) out[c] = softmax_out(t, rr, max_in_row - in[c]);
+    }
+  }
+  return true;
+}
+
+bool fast_softmax_rows_mapped(const tflite::SoftmaxParams& params, const int8_t* lut,
+                              const int8_t* input_data, int in_stride, int8_t* output_data,
+                              int out_stride, int outer_size, int depth) {
+  if (!kFastOpsEnabled || depth < 1 || depth > kSoftmaxMappedMaxDepth) return false;
+  const SoftmaxTable& t =
+      softmax_table(params.input_multiplier, params.input_left_shift, params.diff_min);
+  uint8_t v[kSoftmaxMappedMaxDepth];   // 127 - lut[x]: the row max is the smallest
+  int8_t olut[256];
+  uint16_t stamp[256];                 // olut[d] valid when stamp[d] == row id
+  for (int d = 0; d < 256; ++d) stamp[d] = 0;
+  uint16_t id = 0;
+  // Plateaus of the table: every x in [plo[x], phi[x]] maps to lut[x]. A row
+  // whose values all lie in in[0]'s plateau maps to one value everywhere:
+  // every d is 0, the sum depth * acc[0], and every output the same whatever
+  // that value is (TFLM's steps on such a row give exactly this).
+  int8_t plo[256], phi[256];
+  for (int i = 0; i < 256; ++i)
+    plo[i] = (int8_t)(i > 0 && lut[i - 1] == lut[i] ? plo[i - 1] : i - 128);
+  for (int i = 255; i >= 0; --i)
+    phi[i] = (int8_t)(i < 255 && lut[i + 1] == lut[i] ? phi[i + 1] : i - 128);
+  int8_t flat_out = 0;
+  bool flat_ready = false;
+  int32_t flat_sum = 0;
+  for (int i = 0; i < outer_size; ++i) {
+    const int8_t* in = input_data + (size_t)i * in_stride;
+    int8_t* out = output_data + (size_t)i * out_stride;
+    {
+      const int lo = plo[in[0] + 128], hi = phi[in[0] + 128];
+      int c = 1;
+      while (c < depth && in[c] >= lo && in[c] <= hi) ++c;
+      if (c == depth) {
+        if (!flat_ready) {
+          flat_sum = 0;
+          for (int k = 0; k < depth; ++k) flat_sum += t.acc[0];   // the same adds as below
+          flat_out = softmax_out(t, softmax_row(flat_sum), 0);
+          flat_ready = true;
+        }
+        memset(out, flat_out, (size_t)depth);
+        continue;
+      }
+    }
+    // pass 1: map, keep the max (as the smallest 127 - value)
+    int lo = 255;
+    for (int c = 0; c < depth; ++c) {
+      const int u = 127 - lut[in[c] + 128];
+      v[c] = (uint8_t)u;
+      lo = u < lo ? u : lo;
+    }
+    // pass 2: d = max - value = v[c] - lo
+    int32_t sum = 0;
+    for (int c = 0; c < depth; ++c) sum += t.acc[v[c] - lo];
+    const SoftmaxRow rr = softmax_row(sum);
+    // pass 3: each distinct d computed once, on first use
+    if (++id == 0) {
+      for (int d = 0; d < 256; ++d) stamp[d] = 0;
+      id = 1;
+    }
+    for (int c = 0; c < depth; ++c) {
+      const int d = v[c] - lo;
+      if (stamp[d] != id) {
+        stamp[d] = id;
+        olut[d] = softmax_out(t, rr, d);
+      }
+      out[c] = olut[d];
     }
   }
   return true;
@@ -689,6 +772,53 @@ int8_t mean_quant(const MeanQuant& m, int32_t sum) {
   }
   ++g_mean_quant_slow;
   return fast_mean_quantize(sum, m.n, m.in_zp, m.in_scale, m.out_zp, m.out_scale);
+}
+
+static unsigned g_mean_cache_hits, g_mean_cache_misses;
+
+void mean_cache_counts(unsigned* hits, unsigned* misses) {
+  *hits = g_mean_cache_hits;
+  *misses = g_mean_cache_misses;
+}
+
+void mean_cache_init(MeanCache& c, const MeanQuant& m) {
+  // the estimate needs the Q32 constants, small enough for 32-bit k16
+  c.on = m.fast && m.k < ((int64_t)1 << 46) && m.k > -((int64_t)1 << 46);
+  c.k16 = c.on ? (int32_t)(m.k >> 16) : 0;
+  c.b16 = c.on ? (m.b + ((int64_t)1 << 31)) >> 16 : 0;   // + 1/2: rounds
+  c.zp = m.out_zp;
+  for (int v = 0; v < 256; ++v) {
+    c.lo[v] = INT32_MAX;
+    c.hi[v] = INT32_MIN;
+  }
+}
+
+int8_t mean_cached(const MeanQuant& m, MeanCache& c, int32_t sum) {
+  if (c.on) {
+    int64_t e = (((int64_t)sum * c.k16 + c.b16) >> 16) + c.zp;
+    e = e < -128 ? -128 : e > 127 ? 127 : e;
+    const int i = (int)e + 128;
+    if (c.lo[i] <= sum && sum <= c.hi[i]) {
+      ++g_mean_cache_hits;
+      return (int8_t)e;
+    }
+    if (i > 0 && c.lo[i - 1] <= sum && sum <= c.hi[i - 1]) {
+      ++g_mean_cache_hits;
+      return (int8_t)(e - 1);
+    }
+    if (i < 255 && c.lo[i + 1] <= sum && sum <= c.hi[i + 1]) {
+      ++g_mean_cache_hits;
+      return (int8_t)(e + 1);
+    }
+  }
+  ++g_mean_cache_misses;
+  const int8_t r = mean_quant(m, sum);
+  if (c.on) {
+    const int i = r + 128;
+    if (sum < c.lo[i]) c.lo[i] = sum;
+    if (sum > c.hi[i]) c.hi[i] = sum;
+  }
+  return r;
 }
 
 // ---------------------------------------------------------------------------

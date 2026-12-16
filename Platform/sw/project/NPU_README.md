@@ -661,7 +661,10 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + 自訂模型：最後一層只算 token 0（15） | 424.0M | −45.8% |
 | Opt 4 + Opt 5 bitstream，residual ADD + LayerNorm 在 NPU（14.9） | 167.5M | −78.6% |
 | + 每列 MEAN 改用整數算（14.10） | 158.0M | −79.8% |
-| + 刪掉權重 clean、多餘的 inval、LN 重疊備份（14.11） | **153.1M** | **−80.4%** |
+| + 刪掉權重 clean、多餘的 inval、LN 重疊備份（14.11） | 153.1M | −80.4% |
+| + uniform 層：ATTN 只算一列、BMM 用 column sum、out-proj FC 只算一列、跳過死掉的 Q / K / Q·Kᵀ（14.12） | 98.8M | −87.4% |
+| + 非 uniform 層的 ATTN 融合 softmax、整列落在同一個平台就直接填（14.13） | 85.25M | −89.1% |
+| + LN 每列 MEAN 的區間快取、RSQRT 表跨 inference 保留（14.14） | **84.1M** | **−89.3%** |
 
 BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一版見 13.11）：
 
@@ -675,7 +678,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 | MEAN | 34 | 12.9M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
 | TRANSPOSE / RESHAPE | 32 / 33 | 44k / 39k | 32 個 TRANSPOSE 和 32 個 RESHAPE 都跳過（原本合計 43.4M） |
 
-5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）→ 12.9 s（14.9，Opt 5 bitstream）→ 12.2 s（14.10）→ 11.8 s（14.11）。
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）→ 12.9 s（14.9，Opt 5 bitstream）→ 12.2 s（14.10）→ 11.8 s（14.11）→ 7.6 s（14.12）→ 6.56 s（14.13）→ 6.47 s（14.14）。
 
 ### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
 
@@ -1022,6 +1025,111 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
   - inval：FC 26.0 萬 → 13.0 萬，BMM 27.7 萬 → 13.9 萬，LN 6.0 萬 → 3.0 萬；
   - LN 的 out 階段：0.58M → 0.28M。
 - LN 備份拿掉後，每筆再少約 2.2M，和 profile 估的一樣：有備份的 6 組每組約 0.84M，其他組約 0.50M。
+
+### 14.12 uniform 的 attention 層（`fusion.cc`、`batch_matmul.cc` patch）
+
+**觀察**
+- ATTN 的 MUL k1 → ADD mask → ADD k2 三步合起來的表（`attn_tables`），在 8 層裡有 6 層是常數 127：k1 的量化讓 Q·Kᵀ 不管多少都飽和。
+- mask 也一直是 127：SUB 的 scale 是 39.2，attention mask 的 0 / 1 量化後都一樣，所以 padding 的位置也照算。
+- 所以這 6 層 softmax 的每一列輸入都相同，輸出每一列都是同一個值 p，和 x（Q·Kᵀ）無關。
+- 表是每次 inference 依 mask 重算的（mask 由輸入算出），不是寫死的；不是常數的層照原本的路走（14.13）。
+
+**做法**（都和原本的結果逐位元相同）
+
+| 部分 | 原本 | 改成 |
+|---|---|---|
+| ATTN（`run_attn`） | 125 列各算一次 softmax | 算第 0 列，其他列複製；交給 BMM 時只放最多 64 列（`staged_uniform`） |
+| BMM 機率 × V（`AamlBmmUniform`） | NPU 算 125 × 64 | 輸出第 m 欄 = (p + b_off)·(Σ_k V[k][m] + K·a_off) 再 requant：每個 head 對 V 做 column sum，K ≤ 257、C % 32 == 0 時用 SWAR（一次加 4 個 byte）；只寫第 0 列，交給下一個 FC |
+| out-proj FC（`fc_uniform_rows`） | 125 列 | NPU 只算 1 列再複製到 125 列（各列輸入相同） |
+| Q FC、K FC、Q·Kᵀ BMM（`plan_attn_dead`、`dead_skip`） | 照算 | 輸出只給這個 ATTN 用（uses == 1），又已知不會被讀，就整個跳過 |
+
+- 跳過的判斷在死掉那串 op 的第一個（`dead_first`）做：那時 mask 已經算好（producer 在前面），算出表是 uniform 才跳。
+- 任何一步不成立（不是 uniform、shape 不合、NPU 出錯）就回到原本的路：
+  - BMM 拒絕 uniform → NPU 算 1 列再複製，或整個照算；
+  - FC 失敗 → 還原第 0 列輸入、填滿其他列（`uni_rows_fill`），再照算。
+- host_model 會印 `attn uniform / bmm uniform (column sums) / fc one row / dead ops skipped`；BERT 每次 inference：6 / 6 / 6 / 42。
+
+**驗證**
+- host：
+  - golden 5/5；
+  - `compare_random.sh` 和 14.11 比 400 筆（5 個 seed）完全一樣；
+  - 五種退回的版本（BMM 拒絕 uniform、ATTN 不交接、不只寫第 0 列、FC 拒絕、不用 column sum）各比 100 筆，也完全一樣；
+  - `run_host_test.sh` 全部通過。
+
+**板子**（Opt 5 bitstream，65 MHz，sample 0 是冷的）
+
+| 版本 | 每筆平均 | 5 筆合計 |
+|---|---|---|
+| 14.11 | 153.1M（2.35 s） | 765.3M（11.77 s） |
+| + ATTN 只算一列、BMM 只算一列 | 111.3M（1.71 s） | 556.7M（8.56 s） |
+| + 跳過死掉的 Q / K / Q·Kᵀ | 100.0M（1.54 s） | 499.8M（7.69 s） |
+| + BMM column sum、FC 只算一列、14.13 的第一版 | 98.8M（1.52 s） | 493.8M（7.60 s） |
+
+- column sum 第一版是逐 byte 加，比 NPU 還慢（1.01M 對 0.875M）；改成 SWAR 後每個 0.48M。
+
+### 14.13 非 uniform 層的 ATTN（`fast_ops.cc` 的 `fast_softmax_rows_mapped`）
+
+剩下 2 層（layer 1 的 op 66、layer 4 的 op 192）的表不是常數。
+
+- 原本：先用表把 x 換成 softmax 的輸入、寫到暫存，再對每列跑 softmax。
+- 改成一次做完：`fast_softmax_rows_mapped(params, lut, ...)` 讀 x、查表、softmax 一起做，depth ≤ 1024。
+- 加速的主要來源是「整列平的」：
+  - 預先算每個 x 所在的平台 [plo[x], phi[x]]（表值都一樣的最大區間）；
+  - 一列的每個值都落在第 0 個值的平台裡，整列的 softmax 輸入就一樣，每個 d = 0、sum = depth·acc[0]，輸出是同一個值（cache 起來），直接 memset；
+  - 其他列走三個 pass：查表（記最小值）、sum、每個不同的 d 才算一次輸出（每列用 uint16 stamp 判斷）。
+- layer 1 的表中間有一段平台（例如 x 在 [2, 36] 都對到 126），1000 列裡 887 列落在裡面。只看表兩端的平台抓不到，所以改成任何平台。
+
+**驗證**
+- `fast_ops_test`：
+  - 表的種類 0–6：一般、常數、兩端飽和、單調飽和、階梯（中間有寬平台），輸入集中在平台邊界；
+  - 另有 row id 繞回（70000 列）、最大 depth、depth 1、隨機、整列平的、depth 超過上限要回 false；
+  - 共 5761 項通過；
+  - 故意改錯（平台上界 +1、下界 −1、平台用「差 1 也算相同」）都會被抓到。
+- host：golden 5/5，`compare_random.sh` 400 筆完全一樣，`run_host_test.sh` 全部通過。
+
+**板子**
+
+| 版本 | op 66 | op 192 | 每筆平均 | 5 筆合計 |
+|---|---|---|---|---|
+| 14.12 | 8.0M | 8.0M | 98.8M（1.52 s） | 493.8M（7.60 s） |
+| + SWAR、整列平（只看表的上端） | 8.0M | 2.97M | 90.5M（1.39 s） | 452.7M（6.96 s） |
+| + 兩端 | 8.0M | 2.96M | 90.35M（1.39 s） | 451.8M（6.95 s） |
+| + 任何平台（這一版） | 2.73M（0.042 s） | 3.09M | **85.25M（1.31 s）** | **426.3M（6.56 s）** |
+
+- 5 筆全部 PASS：86.2M / 84.7M / 84.7M / 85.0M / 85.6M。
+
+### 14.14 LN 每列的 CPU：區間快取（`fast_ops.cc` 的 `MeanCache`）
+
+14.10 之後 LN 的 rows 還有 2.42M（約 4000 次，每次約 600 cycles），大多是 `mean_quant` 精確算法裡的 64 位元 rounding 和 clz。
+
+- `mean_quant` 對 sum 單調：float 的每一步（轉 float、除 n、乘 scale、加 bias、round、clamp）都單調。所以兩個 sum 的結果相同時，中間的每個 sum 結果也相同。
+- `MeanCache` 對每個輸出值記看過的最小和最大 sum（lo、hi）：
+  - 查詢時用 Q16 的估計值（`k >> 16`、`b + 1/2`）找候選 e，檢查 e、e − 1、e + 1 的 [lo, hi]；
+  - 落在裡面就直接回傳，否則跑 `mean_quant` 並擴大該值的區間；
+  - 估計只決定先看哪個區間，結果一定是 `mean_quant` 的，估錯只是慢。
+- 快取只取決於量化參數，所以每個 LN group 一份（`LnMemo`，最多 24 份，BERT 用 17），跨 inference 保留；`rs_of_var`（RSQRT(var + eps) 的表）也一起保留。
+  - 參數不同（`same_mean_quant`）就重設；`build_plan` 全部清掉；
+  - 用完 24 份時用一份臨時的，每次重設。
+- 命中率（host）：第一次 inference 77%，之後 90% 以上；host_model 印出 `mean cache hits / misses`。
+- callback 沒有拿掉：每列只省約十幾個 cycles。
+
+**驗證**
+- `fast_ops_test`：
+  - 對 `mean_quant` 比：BERT 的 mean、var 參數、n = 2、n = 768、負 scale、關掉（n = 2^24）、12 組隨機參數；
+  - 先隨機順序查 3000 個，再兩次掃過整個範圍和極端值；
+  - 共 5780 項通過，故意改錯（區間上界 +1、候選 e − 1 回傳 e、下界 −1、記錄的上界 +1）都會被抓到。
+- host：golden 5/5，`compare_random.sh` 400 筆完全一樣，`run_host_test.sh` 全部通過（C model 1137、host 785、fast ops 5780、q8 371、mutant 15/15，ASan/UBSan 乾淨）。
+
+**板子**
+
+| 版本 | LN 17 組（sample 0 profile） | 每筆平均 | 5 筆合計 |
+|---|---|---|---|
+| 14.13 | 6.95M；rows 2.42M（37 ms） | 85.25M（1.31 s） | 426.3M（6.56 s） |
+| 區間快取（這一版） | 5.22M；rows 0.69M（11 ms） | **84.1M（1.29 s）** | **420.5M（6.47 s）** |
+
+- 5 筆全部 PASS：85.7M / 83.3M / 83.4M / 83.8M / 84.3M。sample 0 是冷的，比其他筆多約 2M。
+- 這一版 sample 0 的 profile：FC 63.9M（76.5%，NPU run 約 59.7M：compute 36.5M、load_b 14.0M、load_a 6.8M、write 2.4M）、MUL 6.7M、BMM 5.9M、ADD（LN）5.7M。
+- 剩下最大的是 FC 的 load_b 和 write：要和 compute 重疊得改 `gemm_engine.v`（B、C 雙 buffer），這次沒有做。
 
 ## 15. 自訂模型：最後一層只算 token 0
 
