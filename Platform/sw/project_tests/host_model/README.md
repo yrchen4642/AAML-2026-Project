@@ -28,6 +28,7 @@ make -C project_tests/host_model -j12
 | `host_model --golden` | 5 public samples against the golden logits (exit 1 on FAIL) |
 | `host_model --golden --sample 2 --dump s2.bin` | also writes every op's output tensors |
 | `python3 project_tests/host_model/dump_diff.py ref.bin new.bin` | first op whose output differs, then the rest |
+| `... dump_diff.py ref.bin new.bin --row0 328-352` | same, but for ops 328–352 only row 0 is compared (for kernels that compute only the [CLS] row) |
 | `project_tests/host_model/compare_random.sh REF_BIN NEW_BIN 200` | 200 random inputs; logits must match bit for bit |
 
 Timings on a 12-thread laptop under WSL:

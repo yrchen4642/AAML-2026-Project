@@ -151,8 +151,8 @@ wire fencei_flush = EX_pc_valid_out && EX_done && EX_fetch_invalid_out;
 
 wire redirect_flush = control_mispredict | fencei_flush;
 
-// RAS speculative redirect -- see RAS.v's header comment for why this is
-// guaranteed mutually exclusive with redirect_flush firing the same cycle.
+// RAS speculative redirect -- see RAS.v's header comment.
+// 可能和 redirect_flush 同時是 1，下面的 redirect_valid_o、redirect_pc_o 都讓 redirect_flush 優先。
 wire ras_predict_valid;
 wire [31:0] ras_predict_pc;
 
@@ -165,7 +165,7 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 // All flow control lives in PipelineCtrl; these are the raw conditions it
 // works from, and the enables/clears it hands back.
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
-wire ras_clear;
+wire ras_clear, ras_hold;
 
 assign redirect_valid_o = redirect_flush | ras_predict_valid;
 assign redirect_pc_o    = redirect_flush
@@ -212,7 +212,7 @@ PipelineCtrl m_PipelineCtrl(
     .EX_en      (EX_en),  .EX_clear  (EX_clear),
     .MEM_en     (MEM_en), .MEM_clear (MEM_clear),
     .WB_en      (WB_en),  .WB_clear  (WB_clear),
-    .ras_clear_o (ras_clear)
+    .ras_clear_o (ras_clear), .ras_hold_o (ras_hold)
 );
 
 wire        ID_pc_valid_out;
@@ -248,7 +248,7 @@ Decode m_ID(
 // execution result, since EX_jalr_mispredicted's fallback still applies).
 RAS m_RAS(
     .clk        (clk), .rst_n      (rst_n),
-    .en         (EX_en), .clear      (ras_clear),
+    .en         (EX_en), .clear      (ras_clear), .hold       (ras_hold),
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),

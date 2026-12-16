@@ -1,0 +1,500 @@
+# Optimization 紀錄
+
+每一項 optimization 一個 commit，commit 之後打 tag（`opt1`、`opt2`…）。這份文件記錄每一項改了什麼、怎麼量、量到的數字。
+除非另外寫，cycle 數都是 65 MHz、sample 0 的 `Invoke` cycles。
+
+## 總表
+
+| 版本 | 改了什麼 | 每筆 inference | FC + BMM | 其他 op | 狀態 |
+|---|---|---|---|---|---|
+| Baseline（v1） | interface v1：一次 RUN 一個 token 的 GEMV tile，一個 cycle 4 個 MAC | 6.37G | 2.96G | 3.42G | 上板 5/5 PASS |
+| 參考：Lab 2 mode 1 | Lab 2 的 NPU，`LOAD_A` + `MAC` | 5.71G | 2.29G | 3.42G | 上板 5/5 PASS |
+| Opt 1 | interface v2，P = 4，phase counter | 尚待上板 | 尚待上板 | – | simulation 通過，完整 SoC post-route WNS +0.163 ns |
+| Opt 2 + `sw-v2` | P = 32：一個 cycle 32 個 MAC；software 換成 v2 driver 和 `fast_ops.cc` | 1.05G | 0.426G | 0.619G | 上板 5/5 PASS（`integration-v2`），完整 SoC post-route WNS +0.173 ns |
+| Opt 3 | requantize 搬進 NPU：bias、requantize、int8 寫回；driver 改用 `RUN_Q8` | 0.783G | – | – | 上板 5/5 PASS（`integration-v2` `ce3525d`），完整 SoC post-route WNS +0.142 ns |
+| Opt 3 + fusion | software：連續的 int8 op 合成一次算（`fusion.cc`），FC、BMM 直接寫出 TRANSPOSE、RESHAPE 之後的排列 | 0.469G | 0.149G | 0.319G | 上板 5/5 PASS（`integration-v2` `71f7494`） |
+| Opt 4 | P = 64：一個 cycle 64 個 MAC | 0.421G | 0.098G | 0.319G | 上板 5/5 PASS（`hw-v2` `7cb9b74`），完整 SoC post-route WNS +0.062 ns |
+| Opt 5 | residual ADD + LayerNorm 搬進 NPU（funct7 = 2，三個 pass）；driver 是張睿承寫的 | 0.168G | – | – | 上板 5/5 PASS（`integration-v2` `715299a`，含自訂模型），完整 SoC post-route WNS +0.151 ns |
+| Opt 5 + 2c | software（陳彥儒）：6 層 attention 的分數是常數，Q、K、QKᵀ 不算，分數鏈只算一列 | 0.121G | 0.084G | 0.044G | 上板 5/5 PASS（`integration-v2` `ad3119f`），bitstream 和 Opt 5 同一份 RTL |
+
+Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
+
+Opt 3 的兩列是張睿承用 Opt 3 的 bitstream 上板量的，total 是選單 `t` 五筆的平均（`Platform/sw/project/NPU_README.md` 第 13.8 節）。Opt 3 + fusion 的 FC + BMM 和其他 op 是 2026-12-12 在劉冠璘的板子上跑 sample 0 profile 量的（467.85M），同一塊板子 `t` 五筆平均 471.66M，比張睿承量的多 0.5%。Driver 和 fusion 都是張睿承的 software，見下面 Opt 3 一節。
+
+Opt 2 那一列是 `integration-v2` 修正 `g_clean_once` 之後（`d0d8773`）上板量的（Opt 2 的 hardware 加上張睿承的 `sw-v2`）：total 是選單 `t` 五筆的平均，FC + BMM 和其他 op 是 `t` 之後再跑一次 sample 0 的 per-op profile。其他 op 從 3.42G 降到 0.62G 是 `sw-v2` 的 `fast_ops.cc`，不是 hardware；FC + BMM 也包含 CPU 做的 requantize。Opt 1 沒有和 `sw-v2` 一起上板。
+
+---
+
+## Baseline：v1
+
+- 一次 RUN 只算一個 token 的一塊 GEMV：M ≤ 252 列、K ≤ 254。
+- A 要 software 打包（一個 word 放 4 列），K > 254 要切段再由 software 加總，zero-point offset 用 row sum 摺疊。
+- 每筆 inference 941,081 次 RUN。FC 42.2%、BMM 4.3%、其他 op 53.5%（2026-12-05 上板）。
+
+---
+
+## Opt 1：interface v2，P = 4
+
+**改了什麼：**
+
+- 一次 RUN 做一塊 A（M ≤ 256 列、K ≤ 2048）對 N 個 token。A 讀進 NPU 之後給 N 個 token 重複用，每筆 inference 的 RUN 從 941,081 次降到 517 次（照 `Platform/sw/project/NPU_README.md` 第 7 節的 tiling 算）。
+- K 一次做完，software 不用切段再加總。
+- A、B 直接用 TFLM 原本的 row-major，不用打包。
+- Zero-point offset 在 hardware 乘之前加上去。
+- 一個 cycle 還是 4 個 MAC（P = 4），和 v1 一樣。加 lane 的效果留到 Opt 2 再算。
+- 加上 4 個 phase cycle counter（`READ_CNT`），之後每一項都用它看時間花在哪個 phase。規格見 `Platform/sw/project/NPU_README.md` 第 2.1 節。
+
+**沒辦法再拆的部分：** 前四點都綁在新的 interface 上，hardware 沒辦法一項一項關掉。Software 改成 v2 之後，可以用兩個 ablation 拆開：每次 RUN 只給 N = 1，看 A 重複用的效果；offset 傳 0、改回 software 摺疊，看 offset 放 hardware 的效果。
+
+**RTL（`Platform/hw/srcs/`）：**
+
+| File | 內容 |
+|---|---|
+| `NPU.v` | interface v2 的指令和參數檢查、4 個 phase counter、`NPU_P = 4` |
+| `gemm_engine.v` | LOAD_A，接著每個 token 做 LOAD_B → COMPUTE → WRITE_C 的 controller；`phase_o` 給 counter 用 |
+| `dot_array.v` | P lanes：加 offset、乘、adder tree、累加，最後一個 entry 遮掉 k ≥ K |
+| `tile_buffer.v` | A、B buffer，P/4 塊 32-bit RAM 並排，P = 4 時只有一塊 |
+| `axi_read_engine.v` | 長度改成 17 bits，LOAD_A 一次最多讀 64 KB |
+| `axi_write_engine.v` | 只改註解 |
+
+v1 的 `gemv_engine`、`gemv_mac_unit`、`lhs_buffer`、`c_buffer`、`vector_aligner`、`dot_product_*` 和它們的 testbench 都刪掉了，v1 在 `main` 還找得到。
+
+**Simulation（2026-12-08，在 `Platform/hw` 執行 `bash tb/run_v2_sim.sh`）：**
+
+- `NPU_tb.v`：196 次 RUN、2,936 條 CUSTOM-0（其中 1,570 條 `READ_CNT`），全部 PASS。59 個 C model case 的 C bit-exact，31 個不合法的 case 回 status 2。
+- Counter 的檢查：每次 RUN 前後各讀一次 4 個 counter，要等於 tb 從 `gemm_engine` 的 state 自己數的值；4 個加起來 + 4 = RUN 的 latency；COMPUTE 每個 token 剛好 M·⌈K/P⌉ + 7 cycles（`dot_array` latency 5，加 2）；`PARAM_ERR` 的 RUN 不改 counter；編號 4 以上讀到 0；counter 繞過 2³² 之後差值還是對。
+- `dot_array_tb`（P = 4、32、64）、`axi_read_engine_tb`、`axi_write_engine_tb` 都 PASS，Verilator `--lint-only -Wall` 沒有 warning。
+- Mutation：43 個 mutants，P = 4 抓到 40 個，P = 32（把 `NPU_P` 改成 32）抓到 41 個。兩種 P 都沒抓到的只有 1 個，是之前就知道的等價 mutant（拿掉「B 要寫滿 1 列」這個條件，結果剛好一樣）。P = 4 漏掉的 2 個只改到 P > 4 才會用的 slot 邏輯，P = 32 漏掉的 1 個只改到 P = 4 才會用的路徑。
+
+BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
+
+| Tile | M × K | 理想值 | Simulation | LOAD_A | LOAD_B | COMPUTE | WRITE_C |
+|---|---|---|---|---|---|---|---|
+| Q/K/V/O、FFN up | 128 × 512 | 2,096,384 | 2,099,461 | 16,707 | 17,000 | 2,048,875 | 16,875 |
+| FFN down | 32 × 2048 | 2,132,384 | 2,136,086 | 16,707 | 65,625 | 2,048,875 | 4,875 |
+| BMM QKᵀ | 125 × 64 | 269,625 | 272,497 | 2,043 | 3,000 | 250,875 | 16,575 |
+| BMM AV | 64 × 125 | 270,048 | 272,845 | 2,091 | 5,000 | 256,875 | 8,875 |
+
+- 理想值是每個 beat、每個 entry 都只算 1 cycle。Simulation 的 RUN cycles = 4 個 phase 加上 4 cycles。
+- Simulation 比理想值多 0.1–1.1%。
+- COMPUTE 佔 92–98%。一個 cycle 只做 4 個 MAC，計算比搬資料慢很多，Opt 2 就是要處理這個。
+
+**C model 估的每筆 inference：** FC 809,752,194 + BMM 34,539,072，約 0.84G cycles（在 `Platform/sw` 執行 `NPU_EMU_P=4 bash project_tests/run_host_test.sh`）。這只有 NPU 執行 RUN 的時間，不含 software 的 `cbo`、padded 複製和 requantize。對照 v1 上板的 FC + BMM 是 2.96G（含 software）。
+
+**Synthesis（2026-12-08）：** 用 `Platform/hw/tb/synth_standalone.tcl` 只合成 `NPU`，clock 15.385 ns（65 MHz），part xc7a100tcsg324-1。WNS = +4.776 ns，報表在 `Platform/build/unit_synth/npu_v2_opt1/`。
+
+| 資源 | Opt 1（P = 4） | 參考：P = 32、還沒加 counter | 參考：v1（完整 SoC post-route） |
+|---|---|---|---|
+| LUT | 1,074（LUTRAM 176） | 1,541（LUTRAM 176） | 628（LUTRAM 172） |
+| FF | 1,042 | 917 | 815 |
+| BRAM | 16 RAMB36 + 1 RAMB18 | 32 RAMB36 + 8 RAMB18 | 1 RAMB18 |
+| DSP | 6 | 39 | 8 |
+
+- 最慢的 path 和 P = 32 時一樣，是 `NPU.v` 的參數檢查：`k_r` → M·K4 的乘法（DSP）→ 和 65536 比較 → `NPU_done`，10.5 ns、8 層 logic。
+- 4 個 counter 讓 `NPU.v` 這一層多了約 160 個 FF、50 個 LUT。
+- A buffer 剛好 16 個 RAMB36。P = 4 時深度是 16,384，是 2 的次方，沒有 P = 32 時 2,304 深的浪費。
+- DRC 和 P = 32 時是同樣幾類 warning，沒有 error。
+
+**完整 SoC 的 post-route（2026-12-08，`make prog`）：**
+
+- WNS = +0.163 ns、WHS = +0.009 ns，timing 有過。v1 是 +0.331 / +0.014 ns。
+- 最慢的 10 條 setup path 都在 CPU 裡面（`m_EX_MEM` 的 `r_mem_addr` → instruction buffer 的 PC queue，20 層 logic），hold 最小的在 smartconnect，都不是 NPU 的 path。
+- NPU 用 1,075 LUT、1,056 FF、16 RAMB36 + 1 RAMB18、6 DSP，和 standalone 差不多。整個 SoC 是 29,802 LUT（47%）、35.5 個 BRAM tile（26%）、10 個 DSP；v1 是 29,325 LUT、19.5 個 BRAM tile、12 個 DSP。
+- WNS 比 v1 少 0.17 ns，但 worst path 是 CPU 的。目前推測是 NPU 變大之後 placement 跟著改變，拉長了 CPU 的 path。
+
+**上板：** 要等 software 的 v2 driver。要量每筆 inference 的 total cycles、FC/BMM 的 per-op cycles，以及每次 FC/BMM 呼叫前後 4 個 counter 的差。
+
+---
+
+## Opt 2：P = 32
+
+**改了什麼：** `NPU.v` 的 `NPU_P` 從 4 改成 32，一個 cycle 做 32 個 MAC，其他 RTL 都沒動。A buffer 變成 8 塊 32-bit RAM 並排、深度 2,304，B buffer 8 塊、深度 64。
+
+**為什麼：** Opt 1 的 phase counter 顯示 COMPUTE 佔 RUN 的 92–98%。A 已經在 BRAM 裡，一個 cycle 可以讀 8 塊 RAM 並排的 256 bits，lane 數不再被 32-bit AXI 限制。
+
+**Simulation（2026-12-08，`bash tb/run_v2_sim.sh`）：**
+
+- `NPU_tb.v`：196 次 RUN、2,936 條 CUSTOM-0（其中 1,570 條 `READ_CNT`），全部 PASS，counter 的檢查和 Opt 1 一樣。COMPUTE 每個 token 剛好 M·⌈K/32⌉ + 8 cycles（`dot_array` latency 6，加 2）。
+- `dot_array_tb`（P = 4、32、64）、`axi_read_engine_tb`、`axi_write_engine_tb` 都 PASS，Verilator `--lint-only -Wall` 沒有 warning。
+- Mutation：43 個 mutants 抓到 41 個，和 Opt 1 記的 P = 32 結果一樣。沒抓到的 2 個是等價的那個（拿掉「B 要寫滿 1 列」），和只改到 P = 4 路徑的那個。
+
+BERT 的 tile，N = 125，memory model 和 Opt 1 一樣：
+
+| Tile | M × K | Opt 1（P = 4） | Opt 2（P = 32） | 少了 | COMPUTE：P = 4 → 32 | P = 32 理想值 |
+|---|---|---|---|---|---|---|
+| Q/K/V/O、FFN up | 128 × 512 | 2,099,461 | 307,586 | 85.3% | 2,048,875 → 257,000 | 304,384 |
+| FFN down | 32 × 2048 | 2,136,086 | 344,211 | 83.9% | 2,048,875 → 257,000 | 340,384 |
+| BMM QKᵀ | 125 × 64 | 272,497 | 53,872 | 80.2% | 250,875 → 32,250 | 50,875 |
+| BMM AV | 64 × 125 | 272,845 | 48,970 | 82.1% | 256,875 → 33,000 | 46,048 |
+
+- LOAD_A、LOAD_B、WRITE_C 和 Opt 1 完全一樣，少掉的 cycles 全部來自 COMPUTE。
+- P = 32 之後搬資料的比例變大：BMM QKᵀ 的 WRITE_C 佔 31%（16,575 / 53,872），FFN down 的 LOAD_B 佔 19%（65,625 / 344,211）。之後要不要做 B 的 double buffer、C 寫回和計算重疊，等上板看 counter 再決定。
+
+**C model 估的每筆 inference：** FC 121,566,626 + BMM 6,203,072，約 0.13G cycles（在 `Platform/sw` 執行 `bash project_tests/run_host_test.sh`，預設 P = 32）。Opt 1 是 0.84G。
+
+**Synthesis（2026-12-08）：** 和 Opt 1 同一個 script，報表在 `Platform/build/unit_synth/npu_v2_opt2/`。WNS = +4.525 ns。
+
+| 資源 | Opt 1（P = 4） | Opt 2（P = 32） | 參考：P = 32、還沒加 counter |
+|---|---|---|---|
+| LUT | 1,074（LUTRAM 176） | 1,601（LUTRAM 176） | 1,541（LUTRAM 176） |
+| FF | 1,042 | 1,075 | 917 |
+| BRAM | 16 RAMB36 + 1 RAMB18 | 32 RAMB36 + 8 RAMB18 | 32 RAMB36 + 8 RAMB18 |
+| DSP | 6 | 39 | 39 |
+
+- 最慢的 path 和 Opt 1 一樣是 `NPU.v` 的參數檢查（`k_r` → DSP → `NPU_done`），10.7 ns、8 層 logic。`dot_array` 的 32 個乘法不在最慢的 path 上。
+- 比 Opt 1 多出來的 LUT 主要在 `dot_array`（100 → 240）和兩個 buffer（A 45 → 266、B 33 → 266）。`dot_array` 的 DSP 從 4 個變 37 個。
+- BRAM：Opt 1 的完整 SoC 用了 35.5 個 BRAM tile，其中 NPU 佔 16.5 個。Opt 2 的 NPU 要 36 個，整個 SoC 估計約 55 / 135。
+- DRC 和 Opt 1 是同樣幾類 warning，沒有 error。`DPIP`、`DPOP` 變多是因為 DSP 變多。
+
+**完整 SoC 的 post-route（2026-12-08，`make prog`）：timing 沒過。**
+
+- WNS = -0.085 ns（TNS = -1.290 ns，21 個 endpoint 沒過），WHS = +0.013 ns。
+- 沒過的 path 全部在 CPU 裡面，都是同一種：`m_WB` 的 `r_rd` → forwarding → branch 比較 → RAS → redirect → icache 的 `cpu_inst_o` 的 CE，17 層 logic，15.03 ns 裡 80% 是 routing。這條 path 沒有經過 NPU。
+- Opt 1 時最慢的是另一條 CPU path，還有 +0.163 ns。目前推測是 NPU 的 BRAM 從 16.5 個 tile 變成 36 個、DSP 從 6 個變成 39 個之後，placement 跟著改變，拉長了 CPU 的 routing。
+- NPU 用 1,579 LUT、1,074 FF、32 RAMB36 + 8 RAMB18、39 DSP，和 standalone 差不多。整個 SoC 是 30,310 LUT（48%）、55 個 BRAM tile（41%）、43 個 DSP。
+
+**修 timing：改 CPU 的 RAS（2026-12-08）：** TA 說可以改 CPU 的微架構（2026-12-03 Discord）。
+
+- 沒過的 path 在 `redirect_flush` 之後，會先繞進 RAS（`ras_clear` → `fire` → `predict_valid_o`），才到 `redirect_valid_o` 和 icache。
+- 可是 `redirect_flush = 1` 的時候，`ras_predict_valid` 是多少都沒差：`redirect_valid_o`、`ID_clear` 都是和 `redirect_flush` OR 起來，`redirect_pc_o` 讓 `redirect_flush` 優先，EX 的 `ras_predicted` 會被 `EX_clear` 清掉。
+- 所以 RAS 的 `predict_valid_o` 改用 `hold`（`ras_clear` 去掉 `redirect_flush`），RAS 自己 push、pop 還是用原本的 `clear`。改了 `RAS.v`、`PipelineCtrl.v`、`Backend_top.v`，大約 20 行。
+- 沒有加 register，每個 cycle 的行為和原本一樣，cycle 數不會變。
+- 照 timing 報表，`redirect_flush` 到 `ras_predict_valid` 這段約 2.5 ns，改完剩一個 OR。目前推測這條 path 會多出約 2 ns，但 CPU 還有別的 path 很緊，要重跑才知道。
+- 驗證（`bash tb/run_ras_eq.sh`）：改之前和改之後的 `Backend_top` 一起跑，吃同樣的隨機指令（branch、jal、call、ret、load、store、`cbo`、`fence.i`、CUSTOM-0、M extension）和隨機的 bus 回應，每個 cycle 比對所有輸出和 RAS 的 sp，每 1,000 cycles 比對 register file。8 個 seed、每個 300,000 cycles，全部一樣。CPU 一共吃了 304,923 條指令，`redirect_flush` 59,281 次，RAS 預測 14,279 次，其中 1,518 次和 `redirect_flush` 在同一個 cycle，也就是唯一行為有改的情況。隨機指令偶爾會讓 CPU 一直等，例如打到沒有 slave 的位址，tb 遇到 3,000 cycles 沒吃新指令就兩邊一起 reset，8 個 seed 共 reset 12 次。
+- 3 個故意改錯的版本都抓到：RAS 在 flush 的 cycle 也 push/pop、`predict_valid_o` 不看 `hold`、`redirect_pc_o` 讓 RAS 優先（這個只在兩個同時發生時才會錯，抓到 28 個 cycle）。
+- Verilator lint：`Backend_top` 改之前、改之後都是同樣 96 個 warning，都是 CPU 原本就有的。
+
+**改完 RAS 之後的完整 SoC post-route（2026-12-08，`make prog`，commit `d047faa`）：timing 過了。**
+
+- WNS = +0.173 ns、WHS = +0.013 ns，沒有 endpoint 不過。Synthesis log 確認用的是改過的 `RAS.v`。
+- 原本沒過的 RAS path 不在最慢的 path 裡了。
+- 現在最慢的是 reset：`cpu_psr`（processor system reset）→ NPU `gemm_engine` 的 `c_idx_r` 的 async clear，+0.173 ns，0 層 logic，14.3 ns 都是 routing。第二慢是 CPU 的 `m_EX_MEM` → PC queue 的 CE，+0.199 ns，和 Opt 1 時最慢的是同一類。
+- NPU 用 1,581 LUT、1,074 FF、32 RAMB36 + 8 RAMB18、39 DSP。整個 SoC 是 30,280 LUT（48%）、55 個 BRAM tile（41%）、43 個 DSP。
+- Slack 還是很小。之後 NPU 再變大，reset 到 NPU 的 routing 和 CPU 的 path 都可能先不過。
+
+**上板（2026-12-10，`integration-v2` 的 `95ad0f0`：Opt 2 的 hardware 加上 `sw-v2` 的 `8ac6110`）：**
+
+- `make prog`：WNS = +0.173 ns、WHS = +0.013 ns，和 `hw-v2` 一樣，報表確認是 `u_gemm_engine`。
+- 選單 `t`：五筆 Golden Test 全部 PASS。每筆 1,051,586,332–1,051,978,633 cycles（約 16.18 s），五筆合計 5,258,654,171 cycles（80,902 ms）。
+- 比 v1（6.37G）快 6.06 倍，比 Lab 2 mode 1（5.71G）快 5.43 倍。
+- 選單 `l` → `p`（sample 0，1,051,827,590 cycles）：FC 50 次呼叫、389 次 RUN，BMM 128 次呼叫、128 次 RUN，`fallbacks`、`errors` 都是 0。BMM 有 64 次要複製 A 和 B（AV 的 K = 125 不是 4 的倍數）。
+
+FC 和 BMM 的時間（sample 0，`npu_print_stats()` 和 per-op profile）：
+
+| | FC | BMM | 合計 | 佔 Invoke |
+|---|---|---|---|---|
+| op 的 cycles（per-op profile） | 342,672,341 | 91,278,295 | 433,950,636 | 41.3% |
+| NPU RUN（`run`） | 129,154,480 | 7,912,201 | 137,066,681 | 13.0% |
+| CPU requantize（`requant`） | 197,684,368 | 54,780,698 | 252,465,066 | 24.0% |
+| driver 其他：`cbo`、BMM 的複製、CUSTOM-0（`cycles − run − requant`） | 15,624,479 | 20,866,025 | 36,490,504 | 3.5% |
+| kernel 在 driver 外面 | 209,014 | 7,719,371 | 7,928,385 | 0.8% |
+| `clean_lines` / `inval_lines` | 938,762 / 576,065 | 80,512 / 189,056 | | |
+
+RUN 的 4 個 phase，和 C model 的理想值比：
+
+| Phase | FC 上板 | FC 理想 | BMM 上板 | BMM 理想 |
+|---|---|---|---|---|
+| LOAD_A | 7,638,358 | 6,357,248 | 316,788 | 259,072 |
+| LOAD_B | 16,227,411 | 12,288,640 | 1,247,170 | 384,000 |
+| COMPUTE | 98,696,264 | 98,312,224 | 4,176,000 | 4,048,000 |
+| WRITE_C | 6,587,456 | 4,608,514 | 2,170,963 | 1,512,000 |
+| 合計 | 129,149,489 | 121,566,626 | 7,910,921 | 6,203,072 |
+
+- 4 個 phase 加起來和 `run` 只差 1–5k cycles（每次 RUN 約 10–13 cycles），counter 量到的就是 RUN 的全部時間。
+- COMPUTE 只比理想值多 0.4%（FC）和 3.2%（BMM），多出來的主要在搬資料。用 burst 數換算，每個 read burst 約多 52–62 cycles，每個 token 的 C 寫回約多 41 cycles，目前推測就是 DDR 的 read latency 和等 BRESP 的時間。RUN 一共比理想值多 9.3M cycles（7.3%）。
+- **CPU requantize 是 NPU RUN 的 1.84 倍：** FC 每個 output 約 42.9 cycles（4,608,514 個），BMM 約 36.2 cycles（1,512,000 個）。
+- `clean_lines` 的 938,762 條裡，約 795k 條是 50 個 FC filter。五筆 sample 的 cycles 幾乎一樣，表示 filter 每筆都重新 clean 了，`clean_operand` 只 clean 一次的設計沒有生效。原因是 `g_clean_once_n` 被編進 `.sbss`，位址在 `__bss_end` 後面，crt0 開機時不會清零（`linker.ld` 的 `.bss` 只收 `.bss`、`.bss.*`、`COMMON`）。開機時它是 DDR 裡剩下的值。2026-12-10 修正：把 count 和 64 個 slot 放進同一個 struct（516 bytes），compiler 改放 `.bss`，開機會清零；重編之後 `g_clean_once` 在 `0x62cb3d10`，`__bss_end` 後面已經沒有 `npu_api.cc` 的變數。修正後的上板結果在下面「修正 `g_clean_once` 之後」。
+
+其他 op（sample 0 的 per-op profile，照 model 裡的位置分）：
+
+| 部分 | cycles | 佔 Invoke |
+|---|---|---|
+| LayerNorm 17 組（MEAN ×2、SQUARED_DIFFERENCE、ADD ×2、RSQRT、MUL ×3、SUB） | 345,385,829 | 32.8% |
+| attention score 的 MUL、ADD mask、ADD | 95,664,911 | 9.1% |
+| Softmax | 66,481,121 | 6.3% |
+| residual ADD、embedding 的 ADD | 66,426,516 | 6.3% |
+| Transpose、Reshape | 42,881,266 | 4.1% |
+| 其他（GATHER、TANH、QUANTIZE 等） | 808,230 | 0.1% |
+| 合計 | 617,647,873 | 58.7% |
+
+和 v1 比，LayerNorm 從 1.58G 降到 0.35G，Softmax 從 0.95G 降到 0.066G（`fast_ops.cc`）。現在最大的兩塊是 LayerNorm（32.8%）和 CPU requantize（24.0%），NPU RUN 只佔 13.0%。
+
+**修正 `g_clean_once` 之後上板（2026-12-11，`integration-v2` 的 `d0d8773`，hardware 沒變，只重跑 `make run`）：**
+
+- 選單 `l` → `a`：CPU load/store 16 筆、NPU self-test（4 組 RUN、PARAM_ERR、READ_CNT）全部 PASS。
+- 選單 `t`：五筆全部 PASS。sample 0 是 1,053,280,296 cycles，sample 1–4 是 1,045,112,981–1,045,513,944。五筆合計 5,234,244,455 cycles（80,526 ms），比修正前少 24,409,716（0.46%）。
+- 五筆平均 1,046,848,891 cycles，比 v1（6.37G）快 6.08 倍，比 Lab 2 mode 1（5.71G）快 5.45 倍。
+- Sample 1–4 每筆比修正前少約 6.47M cycles（0.62%）。Sample 0 是開機後第一筆，filter 還是要 clean 一次，比 sample 1–4 多約 8.0M。
+
+選單 `l` → `p` 的 sample 0（在 `t` 之後跑，filter 已經 clean 過）：
+
+| | 修正前（`95ad0f0`） | 修正後（`d0d8773`） | 差 |
+|---|---|---|---|
+| Invoke | 1,051,827,590 | 1,045,347,613 | −6,479,977 |
+| FC 的 `clean_lines` | 938,762 | 144,056 | −794,706 |
+| FC 的 driver 其他（`cycles − run − requant`） | 15,624,479 | 7,700,192 | −7,924,287 |
+| NPU RUN（FC + BMM） | 137,066,681 | 137,120,201 | +53,520 |
+| CPU requantize（FC + BMM） | 252,465,066 | 252,825,353 | +360,287 |
+| FC + BMM（per-op profile） | 433,950,636 | 426,487,601 | −7,463,035 |
+| 其他 op | 617,647,873 | 618,634,408 | +986,535 |
+
+- 少掉的 794,706 條就是 50 個 FC filter：filter 共 25,428,992 bytes，是 794,656 條，多的 50 條目前推測是每個 filter 的起點沒有對齊 32 bytes，各多碰到 1 條。剩下的 144,056 條是 FC 的 A（M = 125 算出來是 144,032 條）。
+- FC 的 driver 其他少了 7.92M cycles，平均每條 `cbo.clean` 約 10 cycles。
+- 除了 filter 的 clean，其他部分多了約 1.44M（0.14%）：COMPUTE 一個 cycle 都沒變；requantize 多 0.14%，NPU 搬資料的 3 個 phase 各多 0.1–0.5%，其他 op 合計多 0.16%。Sample 0 在兩版都要 clean filter，也一樣多了 0.14%，所以這不是修正造成的。`fast_ops.cc` 在 link 順序裡排在 `npu_api.cc` 前面，code 位址不會動，`g_model` 兩版都在 `0x60053920`；NPU 搬資料的時間也變了，這和 CPU 的 code 無關，目前推測是兩次上板之間 DDR 的時間不同，尚待確認。之後比較兩個版本時，0.2% 以內的差異先不要當成改進或退步。
+
+---
+
+## Opt 3：requantize 搬進 NPU
+
+**改了什麼：** 新增 funct7 = 1 的 4 條指令（`SET_BIAS`、`SET_QM`、`SET_QO`、`RUN_Q8`），規格見 `Platform/sw/project/NPU_README.md` 第 12 節（在 `hw-v2` 上時是 `npu_v2_draft/NPU_README_v2.md` 第 11 節）。`RUN_Q8` 在 NPU 裡把 `acc` 加上 bias、照 TFLM 的 `MultiplyByQuantizedMultiplier` requantize、加 output offset、clamp，直接把 int8 寫進 output tensor。funct7 = 0 的指令完全不變。
+
+**為什麼：** `integration-v2` 上板（2026-12-11，sample 0）CPU requantize 一共 252.8M cycles，佔一筆 inference 的 24.2%，是 NPU RUN（137.1M）的 1.84 倍。
+
+**規格（2026-12-11 定案）：**
+
+- requantize 放在 `dot_array` 和 C buffer 中間，一個 cycle 收一個，和 COMPUTE 重疊。
+- C 可以是任何 byte address，ldc 單位是 byte。第一個和最後一個 W beat 用 `WSTRB` 遮掉不屬於這列的 bytes。
+- 有 bias 時，RUN 一開始先讀 M 個 int32 進 bias buffer（256 × 32 LUTRAM），算在 LOAD_A。
+- 只做右移：shift −31 ~ 0。shift > 0 時 software 改用 RUN 加 CPU requantize，BERT 沒有這種 op。
+- `act_min`、`act_max` 包在 `SET_QO` 的 rs2，各 16 bits。NPU 只看 funct7 的 bit 0。
+
+**RTL（`Platform/hw/srcs/`）：**
+
+| File | 內容 |
+|---|---|
+| `requant_unit.v`（新） | 6 個 cycle 的 pipeline：加 bias、32 × 32 乘法（乘積存兩次給 DSP 用）、加 2³⁰ 取高 32 bits、右移和 rounding bit、加 rounding 和 output offset；clamp 是組合邏輯，在寫進 C buffer 的同一個 edge |
+| `gemm_engine.v` | `BIAS_START`、`BIAS_RUN` 兩個 state；C buffer 拆成 4 個 byte lane；int8 模式的 byte 位置、寫回長度、`WSTRB`；int8 模式等 M 個 requantize 結果寫完才離開 COMPUTE |
+| `NPU.v` | funct7 bit 0 的 decode、5 個新的 register、`RUN_Q8` 的參數檢查；`M_AXI_WSTRB` 改成 `gemm_engine` 給 |
+| `axi_write_engine.v` | 只改註解 |
+
+**C model 和 host test（`hw-v2` 上在 `Platform/sw` 執行 `bash npu_v2_draft/run_host_test_v2.sh`；合進 `integration-v2` 之後是 `bash project_tests/run_host_test.sh`）：** `npu_emu_run_q8()` 和 TFLM 自己的 `MultiplyByQuantizedMultiplier` 比，840 / 840 PASS，ASan/UBSan 沒有錯；故意放進 C model 的 12 種錯誤全部抓到，其中 5 種是 `RUN_Q8` 的。理想 cycle 數（只算 RUN）：FC 121,566,626 → 118,147,617，BMM 6,203,072 → 5,075,072，主要是 WRITE_C 少了 4 倍。CPU requantize 省下的時間不在這裡面。
+
+**Simulation（2026-12-11，在 `Platform/hw` 執行 `bash tb/run_v2_sim.sh`）：**
+
+- `NPU_tb.v`：507 次 RUN、8,594 條 CUSTOM-0（其中 4,042 條 `READ_CNT`），全部 PASS。C model 的 case：RUN 59 個 + 不合法 31 個，RUN_Q8 111 個 + 不合法 25 個，int8 的 C 每個 byte 都一樣。
+- RUN_Q8 另外由 tb 自己照 gemmlowp 的寫法算 reference（64-bit、除法向 0 截斷，和 RTL 的 pipeline 寫法不同），測 C 的 4 種 byte 位置、ldc = M（列和列共用 word）、M = 256 從 byte 3 開始（65 words）、一列跨 4 KiB、每一種 shift、mult = 0 和 2³¹ − 1、`act_min = act_max`、bias 用到 int32 全範圍、bias 讀取和 write response 的 AXI 錯誤、RUN_Q8 和 RUN 交錯、只換資料或只換 `SET_QO` 再 RUN_Q8。AXI slave 照 `WSTRB` 寫 byte，C 前後和列之間的 bytes 不能被動到，RUN 的 `WSTRB` 一定要是 1111。
+- Counter：bias 算在 LOAD_A；RUN_Q8 的 COMPUTE 每個 token 剛好 M·⌈K/32⌉ + 14 cycles（比 RUN 多 requantize 的 6 cycles）。
+- `requant_unit_tb.v`（新）：590,400 筆，包含每一種 shift、INT32 的極端值、`acc + bias` overflow、13,525 筆剛好在 rounding 一半的值，全部一樣；latency 固定 6 cycles、每個 cycle 都能收一筆。故意改錯的 6 種版本全部抓到。
+- `dot_array_tb`（P = 4、32、64）、`axi_read_engine_tb`、`axi_write_engine_tb` 都 PASS，Verilator `--lint-only -Wall` 沒有 warning。
+- Mutation：RUN_Q8 相關的 25 個 mutants（`WSTRB`、byte 位置、寫回長度、bias 的讀取和 index、COMPUTE 提早結束、ldc 單位、funct7 decode、每一項參數檢查）抓到 24 個。沒抓到的是拿掉「bias 要寫滿 M 個 words」：`axi_read_engine` 進 DONE 的同一個 edge 已經存下最後一個 beat，所以結果一樣，是等價 mutant，和 Opt 1 記的 B 那個同一類。
+
+BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
+
+| Tile | RUN（Opt 2） | RUN_Q8 | 少了 | RUN_Q8 理想值 | LOAD_A | COMPUTE | WRITE_C：RUN → RUN_Q8 |
+|---|---|---|---|---|---|---|---|
+| Q/K/V/O、FFN up（有 bias） | 307,586 | 296,472 | 3.6% | 292,512 | 16,707 → 16,843 | 257,000 → 257,750 | 16,875 → 4,875 |
+| FFN down（有 bias） | 344,211 | 342,001 | 0.6% | 337,416 | 16,707 → 16,747 | 257,000 → 257,750 | 4,875 → 1,875 |
+| BMM QKᵀ（一列 125 bytes） | 53,872 | 42,937 | 20.3% | 39,250 | 2,043 → 2,043 | 32,250 → 33,000 | 16,575 → 4,890 |
+| BMM AV | 48,970 | 43,720 | 10.7% | 40,048 | 2,091 → 2,091 | 33,000 → 33,750 | 8,875 → 2,875 |
+
+- NPU 這邊省的主要是 WRITE_C。COMPUTE 每個 tile 多 750 cycles（125 個 token × 6），LOAD_A 多了讀 bias。
+- 真正大的是 CPU 不用再做 requantize（上板 252.8M），這要等 driver 改好上板才量得到。
+
+**完整 SoC 的 post-route（2026-12-11，`make prog`，commit `eac954b`）：timing 過了。**
+
+- WNS = +0.142 ns、WHS = +0.011 ns，沒有 endpoint 不過。`post_route_utilization_npu.rpt` 裡有 `u_requant_unit`，確認是 Opt 3 的 RTL。
+- 最慢的是 reset：`cpu_psr` → CPU register file 的 async clear，+0.142 ns，0 層 logic，7.2 ns 裡 94% 是 routing。不是 reset 的 path 最慢是 CPU 的 `m_EX_MEM` → PC queue 的 CE，+0.330 ns，和 Opt 2 第二慢的是同一類。
+- 報表列出的最慢 10 條 setup path 和最慢 10 條 recovery path 都在 CPU，沒有 NPU 的。所以 NPU 的 setup slack 至少 +0.416 ns，reset 至少 +0.159 ns。Opt 2 時最慢的 reset 到 NPU `c_idx_r` 那條，這次不在前 10 條裡。
+- `requant_unit` 用 277 LUT、151 FF、4 DSP。報表裡 `prod1_r` 是 DSP48E1 裡的 register，32 × 32 乘法用 4 個 DSP 串起來。
+
+| 資源 | Opt 2 | Opt 3 | 多了 |
+|---|---|---|---|
+| NPU LUT | 1,581（LUTRAM 176） | 2,341（LUTRAM 368） | +760 |
+| NPU FF | 1,074 | 1,541 | +467 |
+| NPU BRAM | 32 RAMB36 + 8 RAMB18 | 32 RAMB36 + 8 RAMB18 | 0 |
+| NPU DSP | 39 | 43 | +4 |
+| 整個 SoC | 30,280 LUT（48%）、43 DSP | 31,066 LUT（49%）、47 DSP | +786 LUT、+4 DSP |
+
+- LUTRAM 多了 192 個，目前推測是 bias buffer（256 × 32），因為 C buffer 拆成 4 個 lane 前後的 bit 數一樣。`gemm_engine` 自己的 LUT 從 405 變成 676，`NPU.v` 從 195 變成 290，是 byte lane、`WSTRB`、新的 register 和參數檢查。
+- Slack 比 Opt 2 少 0.031 ns，最慢的還是 reset 和 CPU 的 routing，目前推測是 placement 每次不一樣造成的，不是 NPU 變慢。
+
+**合進 `integration-v2`（2026-12-11）：** `hw-v2` 的 C model 和測試原本在 `sw/npu_v2_draft/`，`sw-v2` 已經把這個資料夾拆到 `project/` 和 `project_tests/`，所以 RUN_Q8 的部分照新的位置搬過去：
+
+- `npu_cmd.h` 加上 funct7 = 1 的指令和 wrapper，`npu_emu.cc` 加上 `npu_emu_run_q8()`，`NPU_README.md` 加上第 12 節（12.6 節是 `npu_api.cc` 要改的地方）。
+- `npu_model_test.cc` 加上 RUN_Q8 對照 TFLM 的測試；FC/BMM 用 RUN_Q8 的範例流程放在新的 `q8_example_test.cc`；`run_host_test.sh` 多跑這個範例和 5 個 RUN_Q8 的 mutant。
+- RTL 和 `hw-v2` 只差註解（README 的路徑）。
+- 結果：`run_host_test.sh` 的 model test 469 / 469、host test 737 / 737、fast ops 4,664 / 4,664、q8 example 371 / 371，ASan/UBSan 沒有錯，12 個 mutant 全部抓到；`run_v2_sim.sh` 全部 PASS，數字和 `hw-v2` 一樣；rv32 `make sw_build` 沒有 warning。`npu_api.cc` 沒動，所以現在的 driver 還是用 RUN。
+
+**Driver（張睿承，`ce3525d`，2026-12-11）：** `npu_api.cc` 照 `NPU_README.md` 第 12.5、12.6 節改用 `RUN_Q8`：
+
+- C 直接是 output tensor 裡的位置 `out + n0·M + m0`，ldc = M bytes；bias 每塊 tile 送 `bias + m0`，BMM 送 0；`SET_QM`、`SET_QO` 每次呼叫送一次。
+- 第一次 RUN 前 clean output 頭尾不完整的 line、inval 中間的 line；最後一次 RUN 之後 inval 整段，出錯時也一樣。
+- 量化參數不在第 12.3 節的範圍內就走原本的 RUN 加 CPU requantize。BERT 的 op 都在範圍內。
+- bias 在 `.rodata`，和 filter 一樣只 clean 第一次。`NPU_CLEAN_ONCE_SLOTS` 後來從 64 改成 160（`4ceedb6`），50 個 FC 的 filter 加 bias 共 100 段才放得下。
+
+**Fusion（張睿承，`e15d3e0`～`71f7494`，2026-12-12）：** 連續的 int8 op 由第一個 op 一次算完，後面的 op 偵測到已經算完就跳過，符合助教 2026-12-07 的說明。每次 inference 74 組、跳過 173 個 op，細節在 `NPU_README.md` 第 13 節。和 NPU 有關的兩種：
+
+- FC_HEADS：Q、K、V 的 FC 用 `RUN_Q8` 把每個 head 的 64 欄寫到 TRANSPOSE 輸出裡的位置（C = 該 head 區塊裡的位置，ldc = 64），RESHAPE 和 TRANSPOSE 跳過。一次 RUN 不能跨 head，所以 A tile 從 128 列變 64 列。
+- BMM_OUT：attention 輸出的 BMM 不呼叫 TFLM 的 `TransposeRowsColumns`，V 直接轉置進 `g_Apad`；每個 head 以列間距 512 寫進 RESHAPE 的輸出，TRANSPOSE 和 RESHAPE 跳過。memory planner 把這個輸出放在機率的同一段記憶體，所以第一次 RUN 前先把 8 個 head 的輸入全部複製走（`stage_all`）。
+- 兩種的 output 範圍都只有 NPU 在寫，輸入在第一次 RUN 前已經讀完，第 12.5 節的 clean / inval 規則照樣成立。BMM_OUT 每個 head 的範圍裡夾著其他 head 的欄位，那些欄位同樣是 NPU 寫的，inval 不會丟掉有用的資料。
+
+**上板（張睿承量，Opt 3 bitstream，選單 `t` 五筆平均，五筆都 PASS）：**
+
+| 版本 | cycles / inference | 和 Opt 2 比 |
+|---|---|---|
+| Opt 2 + `sw-v2`（`d0d8773` 之後） | 1,046.8M | – |
+| Opt 3 `RUN_Q8`，不融合 | 782.55M | −25.2% |
+| + LayerNorm、attention 的 op 融合，Softmax 每列查表，TRANSPOSE 整塊複製 | 542.5M | −48.2% |
+| + FC_HEADS，SQD_MEAN 依 mean 共用表 | 513.7M | −50.9% |
+| + BMM_OUT | 503.9M | −51.9% |
+| + FC 權重只 clean 一次，ATTN 機率直接交給 BMM，V 4 × 4 區塊轉置 | 487.4M | −53.4% |
+| + residual ADD 用 2D 表 | **469.4M** | **−55.2%** |
+
+- `RUN_Q8` 比 Opt 2 少了約 264M。CPU requantize 在 Opt 2 是 252.8M（sample 0），目前推測省下的大多是這部分，`RUN_Q8` 不融合那一版沒有 FC、BMM 的 profile 可以對。
+- 最後一版 469.4M 比 v1（6.37G）快 13.6 倍，比 Lab 2 mode 1（5.71G）快 12.2 倍。五筆合計 36.10 s。
+
+**Host 上重跑（2026-12-12，`71f7494`，沒有重新上板）：**
+
+- `run_host_test.sh`：model test 469 / 469、host test 785 / 785、fast ops 5,280 / 5,280、q8 example 371 / 371，ASan/UBSan 沒有錯，12 個 mutant 全部抓到。
+- rv32 `make sw_build` 沒有 warning。
+- host model（`HOST_DEFINES=-DNPU_SW_EMU=1`）：golden 5 / 5 PASS，logits 和合進 Opt 3 之前的 `db9e958` 每個 bit 都一樣；`compare_random.sh` 200 筆隨機輸入和 `db9e958` 全部一樣。
+- 每次 inference 613 次 RUN 都是 `RUN_Q8`（FC_HEADS 把 tile 切小，所以比 517 次多），沒有 fallback、沒有 error。
+
+---
+
+## Opt 4：P = 64
+
+**改了什麼：** `NPU.v` 的 `NPU_P` 從 32 改成 64，一個 cycle 算 64 個 MAC。`gemm_engine`、`dot_array` 在 Opt 2 就寫成 P = 4–64 都能用，`dot_array` 的 latency 從 6 變 7 cycles。Driver、C model 和指令都不用改。
+
+**為什麼：** Opt 3 + fusion 上板 profile（2026-12-12，`71f7494`，sample 0，467.85M）：
+
+- FC 的 COMPUTE 是 99.15M，P = 32 的理想值是 98.31M（3.146G MAC ÷ 32），只多 1%。四個 phase 加起來只比 CPU 等 RUN 的時間少 0.04M，NPU 這邊卡在 MAC 數。
+- FC + BMM 一共 149.0M（31.9%），其他 318.8M 是 CPU 上的 element-wise op：LayerNorm 202.4M（43.3%）、attention 的 scale、mask、Softmax 66.4M（14.2%）、residual ADD 49.1M（10.5%）。
+- MAC 加倍最多省 51.7M（11%），改動最小，所以先做。
+
+**驗證（2026-12-12）：**
+
+- `run_v2_sim.sh`：`dot_array_tb` 在 P = 32、64、4 都 PASS（P = 64 時 latency 7），`NPU_tb` 在 P = 64 下 507 次 RUN 全部 PASS，Verilator lint 沒有 warning。
+- `NPU_EMU_P=64 bash project_tests/run_host_test.sh`：model test 469 / 469、host test 783 / 783（少的 2 項只在 P = 32 時檢查理想值）、fast ops 5,280 / 5,280、q8 example 371 / 371，ASan/UBSan 沒有錯，12 個 mutant 全部抓到。
+- C model 的理想值（`RUN_Q8`，只算 RUN）：FC 的 COMPUTE 98.31M → 49.16M，BMM 4.05M → 2.02M。
+
+**完整 SoC 的 post-route（2026-12-12，`make prog`）：timing 過了。** 跑 `make prog` 時的 commit 是 `4aa5ea3`，之後接到 `2e53e4a` 後面變成 `7cb9b74`，RTL 一樣。
+
+- WNS = +0.062 ns、WHS = +0.016 ns，沒有 endpoint 不過。`u_dot_array` 用 74 個 DSP，確認是 P = 64 的 RTL。
+- 最慢的是 CPU 的 `m_EX_MEM` → PC queue 的 CE，20 層 logic，14.9 ns 裡 73% 是 routing，和 Opt 3 裡不是 reset 的最慢 path 同一類（Opt 3 是 +0.330 ns）。最慢的 reset path 是 `cpu_psr` → CPU divider 的 async clear，+0.909 ns。
+- 報表列出的最慢 10 條 setup path 都在 CPU，所以 NPU 的 setup slack 至少 +0.150 ns。
+
+| 資源 | Opt 3 | Opt 4 | 多了 |
+|---|---|---|---|
+| NPU LUT | 2,341（LUTRAM 368） | 2,991（LUTRAM 368） | +650 |
+| NPU FF | 1,541 | 1,544 | +3 |
+| NPU BRAM | 32 RAMB36 + 8 RAMB18 | 32 RAMB36 + 16 RAMB18 | +8 RAMB18 |
+| NPU DSP | 43 | 80 | +37 |
+| 整個 SoC | 31,066 LUT（49%）、55 BRAM tile、47 DSP | 31,702 LUT（50%）、59 BRAM tile（43.7%）、84 DSP（35%） | +636 LUT、+4 BRAM tile、+37 DSP |
+
+- `dot_array` 的 DSP 從 37 變 74，LUT 從 282 變 415。
+- A buffer 和 B buffer 的 LUT 各從約 262 變約 528，B buffer 的 RAMB18 從 8 變 16。目前推測是 entry 從 256 bits 變 512 bits，寫入時選 slot 的 mux 跟著加倍。A buffer 的 RAMB36 還是 32 個。
+- Slack 比 Opt 3 少，最慢的還是 CPU，目前推測是 NPU 變大之後 placement 不一樣造成的。
+
+**上板（2026-12-12，劉冠璘的板子，`integration-v2` `2e53e4a` 的 firmware，5 筆都 PASS）：**
+
+| | Opt 3 + fusion | Opt 4 | 差 |
+|---|---|---|---|
+| 選單 `t` 五筆平均 | 471.66M | 420.75M | −50.91M（−10.8%） |
+| 五筆合計 | 36.28 s | 32.37 s | −3.91 s |
+| sample 0 profile 的 `Invoke` | 467.85M | 416.95M | −50.90M |
+| FC | 133.51M | 84.49M | −49.02M |
+| FC 的 COMPUTE | 99.15M | 50.06M（理想值 49.16M） | −49.09M |
+| BMM | 15.53M | 13.55M | −1.98M |
+| 其他 op | 318.81M | 318.91M | 0 |
+
+- 和事先估的一樣：sample 0 約 416M，五筆平均約 420M。省下的全部是 COMPUTE，LOAD、WRITE_C 和 CPU 上的 op 都沒變。
+- 比 v1（6.37G）快 15.1 倍，比 Lab 2 mode 1（5.71G）快 13.6 倍。
+- 現在 FC + BMM 只占 23.5%，其他 76.5% 是 CPU 上的 element-wise op。NPU 這邊剩下最大的是 LOAD_A + LOAD_B 27.8M（6.7%），比再把 MAC 加倍（P = 128，RTL 不支援）會省的 26.2M 還多。
+- 拆 profile 用的 script 還沒放進 repo，log 和 CSV 在 `Platform/build/board_logs/`、`Platform/build/profiles/`（不在 git 裡）。
+
+---
+
+## Opt 5：residual ADD + LayerNorm 搬進 NPU
+
+**改了什麼：** 新增 funct7 = 2 的 5 個指令（`LN_SET`、`LN_RUN`、`LN_RD_SUM`、`LN_SET_MEAN`、`LN_SET_RS`）和 `ln_engine.v`。一個 LayerNorm 分三個 pass：pass 1 讀 in1、in2 做 residual ADD 存進 NPU 裡的 X buffer（64 KB），算每列的和；pass 2 算每列 `SQUARED_DIFFERENCE(x, mean)` 的和；pass 3 讀 γ、β，做 MUL、MUL、MUL、SUB、ADD 寫出 out。每個 op 都和 TFLM 的 int8 kernel bit-exact。MEAN 最後一步用 float、RSQRT 一列只算一次，留在 CPU，在 pass 之間用 `LN_RD_SUM` 讀和、用 `LN_SET_MEAN`、`LN_SET_RS` 寫回。規格在 `Platform/sw/project/NPU_README.md` 第 14 節。funct7 = 0、1 的指令不變。
+
+**為什麼：** Opt 4 上板 profile（sample 0，416.95M）裡 LayerNorm 相關的 op 合計 251.5M（60%）：LN_TAIL 155.56M、residual ADD 49.14M、SQD_MEAN 31.78M、第一個 MEAN 12.78M、eps + RSQRT 2.28M。17 個 LayerNorm 前面都是一個 ADD，輸出只給 LayerNorm 用（從 model 檔確認過），所以一起做。陳彥儒建議 residual ADD 一起做、softmax 先不放（他的 software 優化會讓 8 層裡 6 層的 softmax 只算一列）。
+
+**驗證（2026-12-13）：**
+
+- `run_host_test.sh`：`npu_model_test` 拿 C model 和 TFLM 的 `AddFunc`、`MulElementwise`、`SubElementwise`、`SquaredDifference` 比：BERT 的參數和大小、120 組隨機參數和形狀、每個限制的兩側，1,137 / 1,137。新增 3 個 C model mutant，都抓到。
+- `run_v2_sim.sh` 的 `ln_tb`：C model 產生的 52 個合法、87 個不合法的 case，S 和 out 每個 byte 都一樣；另外測 AXI stall、SLVERR、pass 之間插 gemm 的 `RUN`、row ≥ 128、不認得的 idx。手動跑 15 個 RTL mutant 全部抓到。
+- 陳彥儒用 host model 匯出的真實資料（2026-12-14）：sample 0、3 和 3 筆隨機輸入，每筆取 op 6、35、329 的 LayerNorm，一共 15 組 125 × 512。C model、RTL（`LN_GOLDEN` 加進 `ln_tb`）的 S1、S2、out，和 CPU 用每列的和算出的 mean、var（1,875 列），都和 TFLM 每個 byte 一樣。
+- `NPU_tb` 改成 funct3 = 0–6 時 funct7[1] 送 0（原本亂數，現在 funct7[1] = 1 是 LN 指令）。
+- RTL simulation 的 cycles（memory model latency 3 cycles，R = 125、C = 512）：pass 1 80,498、pass 2 64,048、pass 3 80,748，合計 225,294。
+
+**完整 SoC 的 post-route（2026-12-14，`make prog`，`a5bdd04`）：timing 過了。**
+
+- WNS = +0.151 ns、WHS = +0.011 ns，沒有 endpoint 不過。報表裡有 `u_ln_engine`，確認是 Opt 5 的 RTL。
+- 最慢的是 reset：`cpu_psr` → CPU register file 的 async clear（recovery），0 層 logic，7.18 ns 裡 93% 是 routing。不是 reset 的最慢是 CPU 的 `m_EX_MEM` → instruction queue 的 CE，+0.190 ns，20 層 logic，和 Opt 4 最慢的 path 同一類（Opt 4 是 +0.062 ns）。
+- 報表列出的最慢 20 條 setup path 都在 CPU（+0.190 ~ +0.228 ns），所以 NPU 的 setup slack 至少 +0.228 ns。
+
+| 資源 | Opt 4 | Opt 5 | 多了 |
+|---|---|---|---|
+| NPU LUT | 2,991（LUTRAM 368） | 7,116（LUTRAM 656） | +4,125 |
+| NPU FF | 1,544 | 4,770 | +3,226 |
+| NPU BRAM | 32 RAMB36 + 16 RAMB18 | 48 RAMB36 + 16 RAMB18 | +16 RAMB36 |
+| NPU DSP | 80 | 120 | +40 |
+| 整個 SoC | 31,702 LUT（50%）、59 BRAM tile、84 DSP | 35,856 LUT（56.6%）、75 BRAM tile（55.6%）、124 DSP（51.7%） | +4,154 LUT、+16 BRAM tile、+40 DSP |
+
+- `ln_engine` 自己是 4,134 LUT（LUTRAM 288）、3,221 FF、16 RAMB36、40 DSP。16 個 RAMB36 是 64 KB 的 X buffer；LUTRAM 是 γ、β 和每列的 MEAN、RS、S。
+- 40 個 DSP 裡 38 個在 15 個 MBQM：ADD、SQD、SUB、ADD_E 各 3 個 MBQM，兩個輸入各 2 個 DSP、輸出 4 個；三個 MUL 各 1 個 MBQM、2 個 DSP。剩下 SQD 的平方 1 個、`ln_engine` 本身 1 個。
+- FF：`ln_engine` 本身 1,343（control、參數 register、AXI read/write engine 和 delay line），`ln_tail` 1,053，ADD 363，SQD 269。
+- FF 只用了 28%，DSP 和 BRAM 都在 56% 以下，之後要再放東西還有空間。
+
+**上板回歸（2026-12-14，劉冠璘的板子）：** Opt 5 的 bitstream 加上 `integration-v2` `38e50ff` 的 firmware，firmware 還沒呼叫 LN 指令，只確認多了 `ln_engine` 之後原本的 FC、BMM 沒有被影響。選單 `t` 五筆都 PASS。
+
+| | Opt 4 | Opt 5 bitstream | 差 |
+|---|---|---|---|
+| 五筆平均 | 420.75M | 420.54M | −0.21M（−0.05%） |
+| 五筆合計 | 32.37 s | 32.35 s | −0.02 s |
+
+- 每一筆都少 0.20–0.21M（−0.048% ~ −0.050%）。Firmware 的 source 和 Opt 4 那次一樣，原因尚待確認。
+- Log 在 integration 資料夾的 `Platform/build/board_logs/`（不在 git 裡）。
+
+**預估（上板前）：** 目前推測 17 組加上 CPU 的每列計算和 cbo，每筆 inference 從 251.5M 降到 10M 以下，總共約 175M。加上陳彥儒的 softmax 優化約 123M。
+
+**上板（2026-12-14，`integration-v2` `715299a`）：** driver 是張睿承寫的（`npu_layernorm` 和 `fusion.cc` 的 LN_NPU group）。bitstream 是 Opt 4 P = 64 加 Opt 5（WNS +0.151 ns），firmware 也包含 `NPU_README.md` 第 15 節的自訂模型。選單 `t` 五筆都 PASS。host model 上每次 invoke 的 17 組都交給 NPU，沒有 fallback。
+
+| | Opt 4（原本的模型） | Opt 5 + driver（自訂模型） | 差 |
+|---|---|---|---|
+| 五筆平均 | 420.75M | 167.5M | −253.3M（−60.2%） |
+| 五筆合計 | 32.37 s | 12.88 s | −19.49 s |
+
+- 每一筆：167.3M、167.2M、167.4M、167.7M、168.0M。
+- 這個差也包含自訂模型省下的部分。自訂模型在 Opt 4 的 bitstream 上沒有單獨量過，所以分不出兩邊各省多少。
+- profile（sample 0，176.9M）：LN 17 組合計 17.0M，其中 NPU 的三個 pass 3.5M，其他是 cbo、每列 MEAN 的 float 步驟和輸入重疊段的備份。剩下最大的是 FC 84.5M（48%）、MUL 58.3M（幾乎都在 8 組 ATTN 裡）、BMM 12.5M。
+- 細節見 `Platform/sw/project/NPU_README.md` 的 14.9。
+
+---
+
+## 2c：分數是常數的 attention 只算一列（software，陳彥儒）
+
+**改了什麼：** `fusion.cc` 的 `plan_const_attn()`。8 層 attention 裡有 6 層（layer 0、2、3、5、6、7）的 scale MUL 對 256 種 int8 輸入都輸出同一個值，所以分數只剩 mask，每個 head、每一列都一樣。這 6 層的 Q FC、K FC（連同它們的 RESHAPE、TRANSPOSE）和 QKᵀ 都不跑，MUL → ADD → ADD → SOFTMAX 只算第 0 列，其他列複製。P·V、FC(O) 照常在 NPU 上跑。判斷只用量化參數和模型常數，對任何輸入都成立。細節見 `Platform/sw/project/NPU_README.md` 第 16 節。
+
+**為什麼：** Opt 5 的 profile（sample 0，176.9M）裡 MUL 58.3M 幾乎都在 8 組 ATTN，是 FC 之後最大的一塊。
+
+**驗證：** host model golden 5/5；和原模型、原版 TFLM kernel 比 400 筆隨機輸入，logits 每個 bit 都一樣；逐 op dump 不一樣的 80 個都是沒有被執行中的 op 讀到的中間結果。每次 inference FC 50 → 38 次、BMM 128 → 80 次，板上 `npu_stats` 沒有 fallback、error。
+
+**上板（2026-12-15，`integration-v2` `ad3119f`）：** bitstream 從同一份 RTL 重新 build（WNS +0.151 ns、WHS +0.011 ns）。選單 `t` 五筆都 PASS。
+
+| | Opt 5（自訂模型） | Opt 5 + 2c | 差 |
+|---|---|---|---|
+| 五筆平均 | 167.5M | 121.35M | −46.15M（−27.6%） |
+| 五筆合計 | 12.88 s | 9.33 s | −3.55 s |
+
+- 每一筆：127.90M、119.45M、119.60M、119.80M、120.01M。sample 0 多的約 8M 是開機後第一次 inference 的一次性成本（FC 權重第一次 clean 7.0M、建融合計畫 1.3M）；同一次開機先跑 `t` 再 profile sample 0 是 119.82M。
+- 總表的 FC + BMM、其他 op 是第一次 inference 的 profile（128.15M），和前面幾列一樣。暖機後（119.82M）：FC 66.4M（55%）、ADD 21.6M（18%，大部分是 LN_NPU）、MUL 20.5M（17%，layer 1、4 的 ATTN 各 8.33M）、BMM 10.3M（9%）。
+
+---
+
+## 怎麼重現
+
+```bash
+cd Platform/hw && bash tb/run_v2_sim.sh                              # 所有 v2 testbench 和 lint
+cd Platform/hw && bash tb/run_ras_eq.sh                              # CPU 的 RAS 修改，和改之前的等價檢查
+cd Platform/sw && bash project_tests/run_host_test.sh                # C model、driver、fast ops 測試和理想 cycle 估計（P = 32）
+cd Platform/sw && NPU_EMU_P=4 bash project_tests/run_host_test.sh    # 同上，P = 4（Opt 1）
+cd Platform/sw && NPU_EMU_P=64 bash project_tests/run_host_test.sh   # 同上，P = 64（Opt 4）
+# Opt 3：run_v2_sim.sh 已經包含 requant_unit_tb 和 RUN_Q8 的測資；host test 的 npu_model_test 和 q8_example_test 包含 RUN_Q8
+# Opt 5：run_v2_sim.sh 已經包含 ln_tb 和 gen_ln_vectors 的測資；host test 的 npu_model_test 包含 LayerNorm
+cd Platform && make sw_build -j12                                    # 先產生 host model 要用的 TFLM tree（套好 tflm_patches）
+cd Platform/sw && make -C project_tests/host_model -j12 HOST_DEFINES=-DNPU_SW_EMU=1 && ../build/sw/host/host_model --golden
+cd Platform/sw && bash project_tests/host_model/compare_random.sh REF_BIN NEW_BIN 200   # 兩個 build 的 logits 每個 bit 都要一樣
+```

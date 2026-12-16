@@ -1,0 +1,505 @@
+// =============================================================================
+// fast_ops_test.cc  —  project/fast_ops.cc against the UNMODIFIED TFLM kernels
+// =============================================================================
+// Golden = the reference functions the micro kernels call (from the pristine
+// tflite-micro tree, not tflm_patches), with parameters computed the way the
+// kernels' Prepare does. Shapes and quantization of every BERT-Medium op type
+// that fast_ops replaces, plus random shapes / broadcasts / scales.
+// Every output byte must match. Build/run: project_tests/run_host_test.sh
+// =============================================================================
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "fast_ops.h"
+#include "tensorflow/lite/kernels/internal/common.h"
+#include "tensorflow/lite/kernels/internal/quantization_util.h"
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/mul.h"
+#include "tensorflow/lite/kernels/internal/reference/process_broadcast_shapes.h"
+#include "tensorflow/lite/kernels/internal/reference/reduce.h"
+#include "tensorflow/lite/kernels/internal/reference/softmax.h"
+#include "tensorflow/lite/kernels/internal/reference/transpose.h"
+#include "tensorflow/lite/kernels/internal/reference/sub.h"
+
+using namespace tflite;
+
+static std::mt19937 rng(2026);
+static int rnd(int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); }
+static float rndlog(float lo, float hi) {  // log-uniform scale
+  return std::exp(std::uniform_real_distribution<float>(std::log(lo), std::log(hi))(rng));
+}
+
+static int tests = 0, fails = 0;
+static bool g_verbose = false;
+static void report(bool ok, const char* msg) {
+  ++tests;
+  fails += !ok;
+  if (!ok || g_verbose) printf("  %s: %s\n", ok ? "pass" : "FAIL", msg);
+}
+
+struct Q {
+  float scale;
+  int zp;
+};
+
+static std::vector<int8_t> rand_tensor(const RuntimeShape& s) {
+  std::vector<int8_t> v(std::max(s.FlatSize(), 1));
+  // mostly full range, sometimes a narrow band (like real activations)
+  const int mode = rnd(0, 2);
+  const int c = rnd(-100, 100);
+  for (auto& x : v)
+    x = (int8_t)(mode == 0 ? rnd(-128, 127) : std::max(-128, std::min(127, c + rnd(-20, 20))));
+  return v;
+}
+
+static RuntimeShape shape(std::vector<int> d) {
+  static const int32_t kNone = 0;  // rank 0: never null (RuntimeShape memcpy's it)
+  return RuntimeShape((int)d.size(), d.empty() ? &kNone : d.data());
+}
+
+static std::string shape_str(const RuntimeShape& s) {
+  std::string r = "[";
+  for (int i = 0; i < s.DimensionsCount(); ++i) r += (i ? "," : "") + std::to_string(s.Dims(i));
+  return r + "]";
+}
+
+// Output shape of a broadcast (numpy rules, ranks right-aligned).
+static RuntimeShape bcast_shape(const RuntimeShape& a, const RuntimeShape& b) {
+  const int n = std::max(a.DimensionsCount(), b.DimensionsCount());
+  std::vector<int> d(n);
+  for (int i = 0; i < n; ++i) {
+    const int ia = i - (n - a.DimensionsCount()), ib = i - (n - b.DimensionsCount());
+    const int da = ia >= 0 ? a.Dims(ia) : 1, db = ib >= 0 ? b.Dims(ib) : 1;
+    d[i] = std::max(da, db);
+  }
+  return shape(d);
+}
+
+// ---------------------------------------------------------------------------
+// Parameters as the micro kernels' Prepare computes them
+// ---------------------------------------------------------------------------
+static ArithmeticParams add_params(Q i1, Q i2, Q o, bool relu) {  // add_common.cc
+  ArithmeticParams p = {};
+  p.input1_offset = -i1.zp;
+  p.input2_offset = -i2.zp;
+  p.output_offset = o.zp;
+  p.left_shift = 20;
+  const double twice = 2 * static_cast<double>(std::max(i1.scale, i2.scale));
+  QuantizeMultiplierSmallerThanOneExp(i1.scale / twice, &p.input1_multiplier, &p.input1_shift);
+  QuantizeMultiplierSmallerThanOneExp(i2.scale / twice, &p.input2_multiplier, &p.input2_shift);
+  QuantizeMultiplierSmallerThanOneExp(twice / ((1 << p.left_shift) * (double)o.scale),
+                                      &p.output_multiplier, &p.output_shift);
+  p.quantized_activation_min = relu ? std::max(-128, o.zp) : -128;
+  p.quantized_activation_max = 127;
+  return p;
+}
+
+static ArithmeticParams sub_params(Q i1, Q i2, Q o) {  // sub_common.cc (float twice)
+  ArithmeticParams p = {};
+  p.input1_offset = -i1.zp;
+  p.input2_offset = -i2.zp;
+  p.output_offset = o.zp;
+  p.left_shift = 20;
+  const float twice = 2 * std::max(i1.scale, i2.scale);
+  QuantizeMultiplierSmallerThanOneExp(i1.scale / (double)twice, &p.input1_multiplier,
+                                      &p.input1_shift);
+  QuantizeMultiplierSmallerThanOneExp(i2.scale / (double)twice, &p.input2_multiplier,
+                                      &p.input2_shift);
+  QuantizeMultiplierSmallerThanOneExp((double)twice / ((1 << p.left_shift) * (double)o.scale),
+                                      &p.output_multiplier, &p.output_shift);
+  p.quantized_activation_min = -128;
+  p.quantized_activation_max = 127;
+  return p;
+}
+
+static ArithmeticParams sqd_params(Q i1, Q i2, Q o) {  // squared_difference.cc
+  ArithmeticParams p = {};
+  p.input1_offset = -i1.zp;
+  p.input2_offset = -i2.zp;
+  p.output_offset = o.zp;
+  p.left_shift = 7;
+  const double twice = 2.0 * static_cast<double>(std::max(i1.scale, i2.scale));
+  QuantizeMultiplierSmallerThanOneExp(i1.scale / twice, &p.input1_multiplier, &p.input1_shift);
+  QuantizeMultiplierSmallerThanOneExp(i2.scale / twice, &p.input2_multiplier, &p.input2_shift);
+  QuantizeMultiplierSmallerThanOneExp(
+      (twice * twice) / static_cast<double>((1 << p.left_shift * 2) * o.scale),
+      &p.output_multiplier, &p.output_shift);
+  p.quantized_activation_min = -128;
+  p.quantized_activation_max = 127;
+  return p;
+}
+
+static ArithmeticParams mul_params(Q i1, Q i2, Q o, bool relu) {  // mul_common.cc
+  ArithmeticParams p = {};
+  QuantizeMultiplier((double)i1.scale * (double)i2.scale / (double)o.scale,
+                     &p.output_multiplier, &p.output_shift);
+  p.input1_offset = -i1.zp;
+  p.input2_offset = -i2.zp;
+  p.output_offset = o.zp;
+  p.quantized_activation_min = relu ? std::max(-128, o.zp) : -128;
+  p.quantized_activation_max = 127;
+  return p;
+}
+
+static SoftmaxParams softmax_params(float in_scale, float beta) {  // softmax_common.cc
+  SoftmaxParams p = {};
+  int left_shift;
+  PreprocessSoftmaxScaling((double)beta, (double)in_scale, 5, &p.input_multiplier, &left_shift);
+  p.input_left_shift = left_shift;
+  p.diff_min = -1.0 * CalculateInputRadius(5, p.input_left_shift);
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// Binary ops
+// ---------------------------------------------------------------------------
+enum Op { kAdd, kSub, kMul, kSqd };
+static const char* kOpName[] = {"ADD", "SUB", "MUL", "SQD"};
+
+// verbatim from micro squared_difference.cc
+inline int8_t SquaredDifferenceRef(int8_t x, int8_t y, const ArithmeticParams& params) {
+  const int32_t input1_val = params.input1_offset + x;
+  const int32_t input2_val = params.input2_offset + y;
+  const int32_t shifted_input1_val = input1_val * (1 << params.left_shift);
+  const int32_t shifted_input2_val = input2_val * (1 << params.left_shift);
+  const int32_t scaled_input1_val = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+      shifted_input1_val, params.input1_multiplier, params.input1_shift);
+  const int32_t scaled_input2_val = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+      shifted_input2_val, params.input2_multiplier, params.input2_shift);
+  const int32_t raw_diff = scaled_input1_val - scaled_input2_val;
+  const int32_t squared_raw_diff = raw_diff * raw_diff;
+  const int32_t raw_output = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+                                 squared_raw_diff, params.output_multiplier,
+                                 params.output_shift) +
+                             params.output_offset;
+  const int32_t clamped_output = std::min(params.quantized_activation_max,
+                                          std::max(params.quantized_activation_min, raw_output));
+  return static_cast<int8_t>(clamped_output);
+}
+
+// Golden: the exact calls of the micro kernel (need_broadcast decides).
+static void ref_binary(Op op, ArithmeticParams p, const RuntimeShape& s1, const int8_t* d1,
+                       const RuntimeShape& s2, const int8_t* d2, const RuntimeShape& so,
+                       int8_t* o) {
+  const bool need_broadcast = reference_ops::ProcessBroadcastShapes(s1, s2, &p);
+  switch (op) {
+    case kAdd:
+      if (need_broadcast) reference_integer_ops::BroadcastAdd4DSlow(p, s1, d1, s2, d2, so, o);
+      else                reference_integer_ops::Add(p, s1, d1, s2, d2, so, o);
+      break;
+    case kSub:
+      if (need_broadcast) reference_ops::BroadcastQuantSubSlow(p, s1, d1, s2, d2, so, o);
+      else                reference_ops::Sub(p, s1, d1, s2, d2, so, o);
+      break;
+    case kMul:
+      if (need_broadcast) reference_integer_ops::BroadcastMul4DSlow(p, s1, d1, s2, d2, so, o);
+      else                reference_integer_ops::Mul(p, s1, d1, s2, d2, so, o);
+      break;
+    case kSqd:
+      if (!(s1 == s2))  // squared_difference.cc: requires_broadcast = !HaveSameShapes
+        reference_integer_ops::BroadcastBinaryFunction4DSlow(
+            p, s1, d1, s2, d2, so, o, reference_integer_ops::CheckArithmeticParams,
+            SquaredDifferenceRef);
+      else
+        reference_integer_ops::ElementWise(so.FlatSize(), p, d1, d2, o,
+                                           reference_integer_ops::CheckArithmeticParams,
+                                           SquaredDifferenceRef);
+      break;
+  }
+}
+
+static bool fast_binary(Op op, const ArithmeticParams& p, const RuntimeShape& s1,
+                        const int8_t* d1, const RuntimeShape& s2, const int8_t* d2,
+                        const RuntimeShape& so, int8_t* o) {
+  switch (op) {
+    case kAdd: return fast_add_int8(p, s1, d1, s2, d2, so, o);
+    case kSub: return fast_sub_int8(p, s1, d1, s2, d2, so, o);
+    case kMul: return fast_mul_int8(p, s1, d1, s2, d2, so, o);
+    case kSqd: return fast_squared_difference_int8(p, s1, d1, s2, d2, so, o);
+  }
+  return false;
+}
+
+static ArithmeticParams params_for(Op op, Q a, Q b, Q o, bool relu) {
+  switch (op) {
+    case kAdd: return add_params(a, b, o, relu);
+    case kSub: return sub_params(a, b, o);
+    case kMul: return mul_params(a, b, o, relu);
+    case kSqd: return sqd_params(a, b, o);
+  }
+  return ArithmeticParams();
+}
+
+static void test_binary(Op op, std::vector<int> d1, std::vector<int> d2, Q a, Q b, Q o,
+                        bool relu = false, const char* tag = "") {
+  const RuntimeShape s1 = shape(d1), s2 = shape(d2), so = bcast_shape(s1, s2);
+  const ArithmeticParams p = params_for(op, a, b, o, relu);
+  const std::vector<int8_t> x1 = rand_tensor(s1), x2 = rand_tensor(s2);
+  std::vector<int8_t> r(so.FlatSize()), f(so.FlatSize(), 0x55);
+  ref_binary(op, p, s1, x1.data(), s2, x2.data(), so, r.data());
+  const bool used = fast_binary(op, p, s1, x1.data(), s2, x2.data(), so, f.data());
+  int bad = 0;
+  for (size_t i = 0; i < r.size(); ++i) bad += r[i] != f[i];
+  char msg[200];
+  snprintf(msg, sizeof msg, "%s %s %s x %s -> %s (%d mismatches)", kOpName[op], tag,
+           shape_str(s1).c_str(), shape_str(s2).c_str(), shape_str(so).c_str(), bad);
+  report(used && bad == 0, msg);
+}
+
+// Equal-size inputs with chosen value ranges: [lo1, hi1] and [lo2, hi2].
+// expect_lut: 1 the 2-D table path must be used, 0 must not, -1 either.
+// late_wide: the second half of input 1 spans all 256 values (the table runs
+// out of rows part way and the rest goes the per-element way).
+static void test_pair(Op op, std::vector<int> d1, std::vector<int> d2, Q a, Q b, Q o, bool relu,
+                      int lo1, int hi1, int lo2, int hi2, int expect_lut, const char* tag,
+                      bool late_wide = false) {
+  const RuntimeShape s1 = shape(d1), s2 = shape(d2), so = bcast_shape(s1, s2);
+  const ArithmeticParams p = params_for(op, a, b, o, relu);
+  std::vector<int8_t> x1(s1.FlatSize()), x2(s2.FlatSize());
+  for (auto& v : x1) v = (int8_t)rnd(lo1, hi1);
+  for (auto& v : x2) v = (int8_t)rnd(lo2, hi2);
+  x1[rnd(0, (int)x1.size() - 1)] = (int8_t)lo1;   // make sure both ends occur
+  x1[rnd(0, (int)x1.size() - 1)] = (int8_t)hi1;
+  x2[rnd(0, (int)x2.size() - 1)] = (int8_t)lo2;
+  x2[rnd(0, (int)x2.size() - 1)] = (int8_t)hi2;
+  if (late_wide)
+    for (size_t i = x1.size() / 2; i < x1.size(); ++i) x1[i] = (int8_t)rnd(-128, 127);
+  std::vector<int8_t> r(so.FlatSize()), f(so.FlatSize(), 0x55);
+  ref_binary(op, p, s1, x1.data(), s2, x2.data(), so, r.data());
+  const unsigned u0 = fast_pair_lut_uses();
+  const bool used = fast_binary(op, p, s1, x1.data(), s2, x2.data(), so, f.data());
+  const int lut = (int)(fast_pair_lut_uses() - u0);
+  int bad = 0;
+  for (size_t i = 0; i < r.size(); ++i) bad += r[i] != f[i];
+  char msg[220];
+  snprintf(msg, sizeof msg, "%s %s %s x %s a[%d,%d] b[%d,%d] lut=%d (%d mismatches)",
+           kOpName[op], tag, shape_str(s1).c_str(), shape_str(s2).c_str(), lo1, hi1, lo2, hi2,
+           lut, bad);
+  report(used && bad == 0 && (expect_lut < 0 || expect_lut == lut), msg);
+}
+
+// ---------------------------------------------------------------------------
+// Softmax and Mean
+// ---------------------------------------------------------------------------
+static void test_softmax(std::vector<int> d, float in_scale, const char* tag = "") {
+  const RuntimeShape s = shape(d);
+  const SoftmaxParams p = softmax_params(in_scale, 1.0f);
+  const std::vector<int8_t> x = rand_tensor(s);
+  std::vector<int8_t> r(s.FlatSize()), f(s.FlatSize(), 0x55);
+  reference_ops::Softmax(p, s, x.data(), s, r.data());
+  const bool used = fast_softmax_int8(p, s, x.data(), s, f.data());
+  int bad = 0;
+  for (size_t i = 0; i < r.size(); ++i) bad += r[i] != f[i];
+  char msg[200];
+  snprintf(msg, sizeof msg, "SOFTMAX %s %s scale=%g diff_min=%d (%d mismatches)", tag,
+           shape_str(s).c_str(), in_scale, p.diff_min, bad);
+  report(used && bad == 0, msg);
+}
+
+static void test_mean(std::vector<int> d, Q in, Q out, const char* tag = "") {
+  const RuntimeShape s = shape(d);
+  const int nd = (int)d.size();
+  std::vector<int> od = d;
+  od[nd - 1] = 1;  // keep_dims
+  const std::vector<int8_t> x = rand_tensor(s);
+  const int rows = s.FlatSize() / d[nd - 1];
+  std::vector<int8_t> r(rows), f(rows, 0x55);
+  std::vector<int> temp_index(nd), resolved(nd);
+  std::vector<int32_t> temp_sum(rows);
+  const int axis = rnd(0, 1) ? -1 : nd - 1;
+  reference_ops::QuantizedMeanOrSum<int8_t, int32_t>(
+      x.data(), in.zp, in.scale, d.data(), nd, r.data(), out.zp, out.scale, od.data(), nd, &axis,
+      1, true, temp_index.data(), resolved.data(), temp_sum.data(), false);
+  const bool used = fast_mean_int8(x.data(), in.zp, in.scale, d.data(), nd, f.data(), out.zp,
+                                   out.scale, od.data(), nd, &axis, 1);
+  int bad = 0;
+  for (int i = 0; i < rows; ++i) bad += r[i] != f[i];
+  char msg[200];
+  snprintf(msg, sizeof msg, "MEAN %s %s axis=%d (%d mismatches)", tag, shape_str(s).c_str(),
+           axis, bad);
+  report(used && bad == 0, msg);
+}
+
+// expect_used: 1 must be handled, 0 must not, -1 either (then exact if handled).
+static void test_transpose(std::vector<int> d, std::vector<int> perm, int expect_used,
+                           const char* tag = "") {
+  const int n = (int)d.size();
+  const RuntimeShape s = shape(d);
+  std::vector<int> od(n);
+  for (int i = 0; i < n; ++i) od[i] = d[perm[i]];
+  const RuntimeShape os = shape(od);
+  TransposeParams p;
+  p.perm_count = (int8_t)n;
+  for (int i = 0; i < n; ++i) p.perm[i] = perm[i];
+  const std::vector<int8_t> x = rand_tensor(s);
+  std::vector<int8_t> r(s.FlatSize()), f(s.FlatSize(), 0x55);
+  reference_ops::Transpose(p, s, x.data(), os, r.data());
+  const bool used = fast_transpose_int8(p, s, x.data(), os, f.data());
+  int bad = 0;
+  bool untouched = true;
+  for (size_t i = 0; i < r.size(); ++i) {
+    bad += r[i] != f[i];
+    untouched = untouched && f[i] == 0x55;
+  }
+  char msg[200], ps[40] = "";
+  for (int i = 0; i < n; ++i) snprintf(ps + strlen(ps), sizeof ps - strlen(ps), "%d", perm[i]);
+  snprintf(msg, sizeof msg, "TRANSPOSE %s %s perm=%s used=%d (%d mismatches)", tag,
+           shape_str(s).c_str(), ps, used, bad);
+  const bool ok = used ? bad == 0 && expect_used != 0 : untouched && expect_used != 1;
+  report(ok, msg);
+}
+
+// ---------------------------------------------------------------------------
+int main(int argc, char** argv) {
+  g_verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
+
+  // ---- every BERT-Medium op instance type fast_ops replaces (shapes and
+  //      quantization from bert_medium_int8.tflite; #n = operator index) ----
+  printf("== BERT-Medium ops\n");
+  for (int rep = 0; rep < 3; ++rep) {
+    test_binary(kSub, {}, {1, 1, 1, 125}, {0.00392f, -128}, {0.00392f, -128}, {39.2f, 127}, false, "#3");
+    test_binary(kMul, {1, 1, 1, 125}, {}, {39.2f, 127}, {39.2f, 127}, {39.2f, 127}, false, "#4");
+    test_binary(kAdd, {1, 125, 512}, {1, 125, 512}, {0.00666f, -35}, {0.00337f, -24}, {0.00666f, -35}, false, "#6");
+    test_binary(kSqd, {1, 125, 512}, {1, 125, 1}, {0.00666f, -35}, {5.53e-05f, 95}, {0.00455f, -128}, false, "#8");
+    test_binary(kAdd, {1, 125, 1}, {}, {2.23e-05f, -128}, {3.92e-09f, 0}, {2.23e-05f, -128}, false, "#10");
+    test_binary(kMul, {1, 125, 1}, {512}, {0.0921f, -128}, {0.00416f, -128}, {0.0976f, -128}, false, "#12");
+    test_binary(kMul, {1, 125, 512}, {1, 125, 512}, {0.00666f, -35}, {0.0976f, -128}, {0.072f, -58}, false, "#13");
+    test_binary(kMul, {1, 125, 1}, {1, 125, 512}, {5.53e-05f, 95}, {0.0976f, -128}, {0.00357f, 3}, false, "#14");
+    test_binary(kSub, {512}, {1, 125, 512}, {0.00309f, 11}, {0.00357f, 3}, {0.00357f, 3}, false, "#15");
+    test_binary(kAdd, {1, 125, 512}, {1, 125, 512}, {0.072f, -58}, {0.00357f, 3}, {0.0704f, -56}, false, "#16");
+    test_binary(kMul, {1, 8, 125, 125}, {}, {0.661f, -37}, {0.00049f, -128}, {39.3f, 127}, false, "#24");
+    test_binary(kAdd, {1, 8, 125, 125}, {1, 1, 1, 125}, {39.3f, 127}, {39.2f, 127}, {39.3f, 127}, false, "#25");
+    test_binary(kAdd, {1, 8, 125, 125}, {}, {39.3f, 127}, {3.92e-09f, 0}, {39.3f, 127}, false, "#26");
+    test_binary(kAdd, {125, 512}, {1, 125, 512}, {0.0842f, -54}, {0.0704f, -56}, {0.0842f, -54}, false, "#35");
+    test_binary(kSqd, {1, 125, 512}, {1, 125, 1}, {0.0842f, -54}, {0.00031f, 11}, {0.915f, -128}, false, "#37");
+    test_binary(kSqd, {1, 125, 512}, {1, 125, 1}, {0.23f, -65}, {0.00024f, -123}, {7.61f, -128}, false, "#50");
+    test_softmax({1, 8, 125, 125}, 39.3f, "#27");
+    test_mean({1, 125, 512}, {0.00666f, -35}, {5.53e-05f, 95}, "#7");
+    test_mean({1, 125, 512}, {0.00455f, -128}, {2.23e-05f, -128}, "#9");
+    test_mean({1, 125, 512}, {0.0842f, -54}, {0.00031f, 11}, "#36");
+    test_mean({1, 125, 512}, {7.61f, -128}, {0.0258f, -128}, "#51");
+  }
+  printf("   %d / %d\n", tests - fails, tests);
+
+  // ---- random shapes, broadcasts and quantization -----------------------------
+  printf("== random binary ops (rank 0..4, broadcasts, scales 1e-5..50)\n");
+  const int t0 = tests;
+  for (int it = 0; it < 4000; ++it) {
+    const Op op = (Op)rnd(0, 3);
+    const int rank = rnd(0, 4);
+    std::vector<int> dout(rank), d1, d2;
+    for (int i = 0; i < rank; ++i) dout[i] = rnd(1, i == rank - 1 ? 40 : 5);
+    // each input: a suffix of the output rank, each dim kept or set to 1
+    const int r1 = rnd(0, rank), r2 = rnd(0, rank);
+    for (int i = rank - r1; i < rank; ++i) d1.push_back(rnd(0, 2) ? dout[i] : 1);
+    for (int i = rank - r2; i < rank; ++i) d2.push_back(rnd(0, 2) ? dout[i] : 1);
+    // keep the broadcast well formed: a dim > 1 must match the output on both sides
+    const Q a = {rndlog(1e-5f, 50.f), rnd(-128, 127)}, b = {rndlog(1e-5f, 50.f), rnd(-128, 127)};
+    Q o = {rndlog(1e-5f, 50.f), rnd(-128, 127)};
+    if (op == kSqd || op == kAdd || op == kSub) {
+      // TFLM's Prepare needs the output multiplier < 1 (QuantizeMultiplier-
+      // SmallerThanOneExp DCHECKs it): add/sub 2*max/(2^20*out) < 1,
+      // squared difference (2*max)^2/(2^14*out) < 1.
+      const double twice = 2.0 * std::max(a.scale, b.scale);
+      const double lim = op == kSqd ? twice * twice / (1 << 14) : twice / (1 << 20);
+      o.scale = std::max(o.scale, (float)(lim * 1.01));
+    }
+    test_binary(op, d1, d2, a, b, o, op != kSqd && rnd(0, 4) == 0, "rnd");
+  }
+  printf("   %d cases\n", tests - t0);
+
+  // ---- 2-D table over the inputs' value ranges (residual ADDs) ----
+  printf("== ADD / SUB / SQD 2-D value-range table\n");
+  {
+    const int t2 = tests;
+    // BERT residual ADDs: FC side narrow, LN side full (sample 1: 3..43 x 170..256)
+    test_pair(kAdd, {125, 512}, {1, 125, 512}, {0.0842f, -54}, {0.0704f, -56}, {0.0842f, -54},
+              false, -75, -33, -125, 127, 1, "#35");
+    test_pair(kAdd, {1, 125, 512}, {1, 125, 512}, {0.23f, -65}, {0.0842f, -54}, {0.2f, -60},
+              false, -128, 127, -110, -108, 1, "#216-like");
+    test_pair(kAdd, {1, 125, 512}, {1, 125, 512}, {0.00666f, -35}, {0.00337f, -24},
+              {0.00666f, -35}, false, -128, 127, -128, 127, 0, "full x full");
+    // n = 4096: at most n / 1024 = 4 rows; 5 row values run out part way
+    test_pair(kAdd, {64, 64}, {64, 64}, {0.05f, 3}, {0.07f, -9}, {0.1f, 1}, false, 0, 3, -128,
+              127, 1, "4 rows");
+    test_pair(kAdd, {64, 64}, {64, 64}, {0.05f, 3}, {0.07f, -9}, {0.1f, 1}, false, -128, 127, 7,
+              10, 1, "4 rows, side 2");
+    test_pair(kAdd, {64, 64}, {64, 64}, {0.05f, 3}, {0.07f, -9}, {0.1f, 1}, false, 0, 4, -128,
+              127, 0, "5 rows");
+    test_pair(kAdd, {125, 512}, {125, 512}, {0.0842f, -54}, {0.0704f, -56}, {0.0842f, -54}, false,
+              -75, -33, -128, 127, 0, "late wide", true);
+    test_pair(kSub, {125, 512}, {125, 512}, {0.0842f, -54}, {0.0704f, -56}, {0.0842f, -54}, false,
+              -128, 127, -20, 20, 1, "SUB side 2");
+    test_pair(kAdd, {1000}, {1000}, {0.05f, 3}, {0.07f, -9}, {0.1f, 1}, false, 0, 0, 0, 0, 0,
+              "n < 2048");
+    test_pair(kAdd, {8, 512}, {8, 512}, {0.05f, 3}, {0.07f, -9}, {0.1f, 1}, false, 5, 5, -128, 127,
+              1, "one value");
+    for (int it = 0; it < 300; ++it) {
+      const Op op = (Op)(rnd(0, 2) == 0 ? kAdd : rnd(0, 1) ? kSub : kSqd);
+      const int rows = rnd(1, 140), cols = rnd(1, 600);
+      const Q a = {rndlog(1e-4f, 5.f), rnd(-128, 127)}, b = {rndlog(1e-4f, 5.f), rnd(-128, 127)};
+      Q o = {rndlog(1e-4f, 5.f), rnd(-128, 127)};
+      const double twice = 2.0 * std::max(a.scale, b.scale);
+      const double lim = op == kSqd ? twice * twice / (1 << 14) : twice / (1 << 20);
+      o.scale = std::max(o.scale, (float)(lim * 1.01));
+      const int w1 = rnd(0, 60), w2 = rnd(0, 255);
+      const int lo1 = rnd(-128, 127 - w1), lo2 = rnd(-128, 127 - w2);
+      const bool swap = rnd(0, 1);
+      test_pair(op, {rows, cols}, {rows, cols}, a, b, o, op != kSqd && rnd(0, 4) == 0,
+                swap ? lo2 : lo1, swap ? lo2 + w2 : lo1 + w1, swap ? lo1 : lo2,
+                swap ? lo1 + w1 : lo2 + w2, -1, "rnd");
+    }
+    printf("   %d cases\n", tests - t2);
+  }
+
+  printf("== random softmax and mean\n");
+  const int t1 = tests;
+  for (int it = 0; it < 300; ++it) {
+    std::vector<int> d;
+    const int rank = rnd(1, 4);
+    for (int i = 0; i < rank; ++i) d.push_back(rnd(1, i == rank - 1 ? 300 : 4));
+    test_softmax(d, rndlog(1e-3f, 100.f), "rnd");
+    test_mean(d, {rndlog(1e-4f, 10.f), rnd(-128, 127)}, {rndlog(1e-5f, 10.f), rnd(-128, 127)},
+              "rnd");
+  }
+  printf("   %d cases\n", tests - t1);
+
+  // ---- rank > 4: not handled, must return false and leave the output alone ----
+  printf("== rank 5 -> not handled\n");
+  {
+    const RuntimeShape s = shape({1, 2, 2, 2, 3});
+    std::vector<int8_t> x(24, 1), y(24, 2), out(24, 0x55);
+    const ArithmeticParams p = add_params({0.1f, 0}, {0.1f, 0}, {0.2f, 0}, false);
+    const bool used = fast_add_int8(p, s, x.data(), shape({1, 1, 2, 1, 3}), y.data(), s, out.data());
+    bool untouched = true;
+    for (int8_t v : out) untouched = untouched && v == 0x55;
+    report(!used && untouched, "ADD rank 5 returns false, output untouched");
+  }
+
+  // ---- TRANSPOSE ----
+  printf("== TRANSPOSE\n");
+  test_transpose({1, 125, 8, 64}, {0, 2, 1, 3}, 1, "#19");
+  test_transpose({1, 8, 125, 64}, {0, 2, 1, 3}, 1, "#32");
+  test_transpose({4, 5, 6}, {0, 1, 2}, 1, "identity");
+  test_transpose({4, 5, 6}, {2, 1, 0}, 0, "last moves");
+  test_transpose({3, 4, 2}, {1, 0, 2}, 0, "block < 8");
+  test_transpose({2, 3, 4, 5, 8}, {3, 1, 0, 2, 4}, 1, "rank 5");
+  for (int t = 0; t < 300; ++t) {
+    const int n = rnd(1, 5);   // RuntimeShape holds at most 5 dims
+    std::vector<int> d(n), perm(n);
+    for (int i = 0; i < n; ++i) {
+      d[i] = rnd(1, n > 4 ? 4 : 9);
+      perm[i] = i;
+    }
+    std::shuffle(perm.begin(), perm.end(), rng);
+    if (rnd(0, 1)) std::sort(perm.begin() + rnd(0, n), perm.end());   // keep a tail in place
+    test_transpose(d, perm, -1, "rnd");
+  }
+
+  printf("\nfast ops test: %d / %d passed\n", tests - fails, tests);
+  return fails ? 1 : 0;
+}

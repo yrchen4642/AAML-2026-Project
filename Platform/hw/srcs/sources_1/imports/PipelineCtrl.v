@@ -87,9 +87,8 @@ module PipelineCtrl(
     // RAS.v/Backend_top.v): the front end is being speculatively redirected
     // this cycle, so whatever ID currently holds from the OLD (pre-redirect)
     // fetch stream is wrong-path and must be squashed/not-consumed exactly
-    // like a real redirect_flush -- this is never 1 on the same cycle as
-    // redirect_flush (RAS.v's predict_valid_o is gated by the same EX_clear
-    // that redirect_flush drives, so a real flush this cycle forces it low).
+    // like a real redirect_flush.
+    // 可能和 redirect_flush 同時是 1（見 RAS.v），ID_clear 是兩個 OR 起來，所以沒差。
     input  wire ras_redirect_valid_i,
 
     // ---- frontend handshake ----
@@ -107,7 +106,8 @@ module PipelineCtrl(
     output wire WB_clear,
 
     // RAS-only clear -- see the ras_clear assign below.
-    output wire ras_clear_o
+    output wire ras_clear_o,
+    output wire ras_hold_o        // ras_clear_o 去掉 redirect_flush
 );
 
 // EX's own stall: purely "has EX finished the instruction it is holding",
@@ -167,8 +167,8 @@ assign EX_clear = redirect_flush |
 // bit. Dropping it removes that entire dcache-tag-compare depth from RAS's
 // clear/predict_valid_o/redirect_valid_o cone, which otherwise lands
 // directly on the frontend instruction buffer's wide CE fanout.
-assign ras_clear_o = redirect_flush |
-    (mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i));
+assign ras_hold_o  = mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i);
+assign ras_clear_o = redirect_flush | ras_hold_o;
 
 // ID_en must also assert on a flush for the usual reason: PipelineRegister's
 // clear is subordinate to en, so without this a wrong-path instruction

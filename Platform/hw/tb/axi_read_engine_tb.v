@@ -6,7 +6,7 @@ module axi_read_engine_tb;
     reg         rst_n;
     reg         start_i;
     reg  [31:0] addr_i;
-    reg  [12:0] k_i;
+    reg  [16:0] k_i;
     wire        busy_o;
     wire        done_o;
     wire        err_o;
@@ -315,12 +315,12 @@ module axi_read_engine_tb;
             start_i = 1'b0;
 
             timeout = 0;
-            while (done_cnt == 0 && timeout < 20000) begin
+            while (done_cnt == 0 && timeout < 200000) begin
                 // 讀取中途再送一次 start，busy 時必須被忽略。
                 if (timeout == 3 && busy_o) begin
                     start_i = 1'b1;
                     addr_i  = 32'hBAD0_0000;
-                    k_i     = 13'd17;
+                    k_i     = 17'd17;
                 end else begin
                     start_i = 1'b0;
                 end
@@ -332,7 +332,7 @@ module axi_read_engine_tb;
             // done 之後再看幾個 cycle，不能有新的 AR 或第二次 done。
             repeat (6) @(negedge clk);
 
-            if (timeout >= 20000)
+            if (timeout >= 200000)
                 fail("timeout waiting for done_o");
 
             if (ftype == FAULT_NONE) begin
@@ -372,7 +372,10 @@ module axi_read_engine_tb;
                 8:  k_list = 1021;
                 9:  k_list = 1024;
                 10: k_list = 2048;
-                default: k_list = 4096;   // v1 GEMV 的 A 最多 1024 words
+                11: k_list = 4096;        // v1 GEMV 的 A 最多 1024 words
+                12: k_list = 16384;
+                13: k_list = 65532;
+                default: k_list = 65536;  // v2 的 A tile 最多 64 KB
             endcase
         end
     endfunction
@@ -400,7 +403,7 @@ module axi_read_engine_tb;
         rst_n        = 1'b0;
         start_i      = 1'b0;
         addr_i       = 32'd0;
-        k_i          = 13'd0;
+        k_i          = 17'd0;
         beat_ready_i = 1'b1;
         ARREADY      = 1'b0;
         RVALID       = 1'b0;
@@ -415,10 +418,10 @@ module axi_read_engine_tb;
         repeat (2) @(negedge clk);
         rst_n = 1'b1;
 
-        // 1. 正常讀取：4 種 4 KiB 位置 × 4 種 offset × 11 種 K × 全速 / 全隨機
+        // 1. 正常讀取：4 種 4 KiB 位置 × 4 種 offset × 15 種 K × 全速 / 全隨機
         for (m = 0; m < 2; m = m + 1)
             for (b_idx = 0; b_idx < 4; b_idx = b_idx + 1)
-                for (k_idx = 0; k_idx < 12; k_idx = k_idx + 1)
+                for (k_idx = 0; k_idx < 15; k_idx = k_idx + 1)
                     for (off = 0; off < 4; off = off + 1)
                         run_case(base_list(b_idx) + off, k_list(k_idx), (m == 0) ? 0 : 7,
                                  FAULT_NONE, 0);
@@ -449,6 +452,13 @@ module axi_read_engine_tb;
             run_case(32'h8000_2FF3, 2048, m * 7, FAULT_MISSING, 2);     // 最後一個 burst 缺 RLAST
             // 錯誤之後馬上一筆正常讀取，確認沒有殘留狀態
             run_case(32'h8000_2101, 125, m * 7, FAULT_NONE, 0);
+        end
+
+        // 4. 64 KB 的長 stream：中間的 burst 出錯，以及最後一個 burst 缺 RLAST
+        for (m = 0; m < 2; m = m + 1) begin
+            run_case(32'h8000_0000, 65536, m * 7, FAULT_SLVERR, 9000);
+            run_case(32'h8000_0000, 65536, m * 7, FAULT_MISSING, 63);
+            run_case(32'h8000_0000, 65536, m * 7, FAULT_NONE, 0);
         end
 
         if (failures == 0)

@@ -1,7 +1,7 @@
 // =============================================================================
-// npu_api.h  —  AAML 2026 Final Project: SW side of the NPU (basic version)
+// npu_api.h  —  AAML 2026 Final Project: SW side of the NPU (interface v2 + Opt 3)
 // =============================================================================
-// Both ops are written as "matrix A x many vectors B" on the NPU:
+// Both ops are written as "matrix A x N vectors B" on the NPU:
 //
 //   npu_fc_int8  : fully_connected int8 (reference_integer_ops::FullyConnected)
 //                  A = filter [M][K], one vector per batch row of the input
@@ -13,14 +13,20 @@
 // with a_offset = params.weights_offset and b_offset = params.input_offset.
 // (Note: micro batch_matmul.cc passes RHS first, so inside the reference the
 //  "lhs" gets weights_offset — we follow the reference exactly.)
+// With RUN_Q8 (Opt 3, NPU_README.md section 12) the NPU also adds the bias,
+// requantizes and writes the int8 output tensor itself. When the quantization
+// is outside RUN_Q8's limits (section 12.3) the driver uses RUN instead: the
+// NPU writes int32 acc and the CPU adds the bias and requantizes (section 5).
 //
-// Both return false when the shape does not fit the static buffers or the NPU
+// Both return false when the shape or the offsets do not fit, or the NPU
 // reported an error; the caller then runs the original reference loops.
 // =============================================================================
 #ifndef NPU_API_H
 #define NPU_API_H
 
 #include <stdint.h>
+#include <stddef.h>
+
 #include "npu_cmd.h"
 
 struct NpuQuant {
@@ -38,25 +44,95 @@ struct NpuQuant {
 bool npu_fc_int8(const int8_t* input, const int8_t* filter, const int32_t* bias,
                  int8_t* output, int batches, int K, int M, const NpuQuant& q);
 
+// The same with the output split into blocks of H columns (M % H == 0):
+// output[(m / H) * batches * H + b * H + m % H], i.e. [M / H][batches][H], the
+// layout of RESHAPE [batches, M / H, H] + TRANSPOSE [1, 0, 2]. RUN_Q8 only:
+// false (output possibly partly written) when it cannot be used; there is no
+// CPU fallback here, the caller runs the ops unfused.
+bool npu_fc_int8_heads(const int8_t* input, const int8_t* filter, const int32_t* bias,
+                       int8_t* output, int batches, int K, int M, int H, const NpuQuant& q);
+
 // batch_matmul slice: lhs [lhs_rows][K], rhs [rhs_cols][K],
 //                     out[j * lhs_rows + i]
 bool npu_bmm_int8(const int8_t* lhs, const int8_t* rhs, int8_t* out,
                   int lhs_rows, int rhs_cols, int K, const NpuQuant& q);
 
-// Low level (exposed for unit tests / other ops).
-void     npu_pack_A(uint32_t* dst, const int8_t* A, int M, int K, int lda);
-void     npu_pack_B(uint32_t* dst, const int8_t* B, int K);
-uint32_t npu_gemv(const uint32_t* A_packed, const uint32_t* B_packed,
-                  int32_t* C, int M, int K);
+// batch_matmul slice whose second operand is [K][C] (not transposed, TFLM's
+// adj_y = false): x [R][K], y [K][C], out [R][C]; a_offset goes with y and
+// b_offset with x (as npu_bmm_int8 after TFLM's TransposeRowsColumns).
+// ldo > C (RUN_Q8 only): output rows ldo bytes apart, out[r*ldo + c]; used to
+// write one head's slice straight into [R][heads * C].
+bool npu_bmm_int8_kn(const int8_t* x, const int8_t* y, int8_t* out, int R, int C, int K,
+                     const NpuQuant& q, int ldo = 0);
+// All batches of such a BMM: x [batches][R][K], y [batches][K][C]; batch b's
+// output starts at out + b * out_bstride, rows ldo bytes apart (0: C).
+// stage_all: copy every operand into the driver's buffers before the first
+// RUN, so the output may overlap x and y; false without writing anything when
+// they do not fit (x: 256 KB padded, y: 64 KB padded).
+// x_staged (nullable): x already padded, batch b's row r at
+// x_staged + (b*R + r) * K4, word aligned, written by the CPU (it is cleaned
+// here, not copied); x is then not read.
+bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int batches, int R,
+                           int C, int K, const NpuQuant& q, size_t out_bstride, int ldo,
+                           bool stage_all, const int8_t* x_staged = nullptr);
 
-// Statistics for the report / debugging. npu_print_stats() prints them.
+// out[n*M + m] = clamp(MultiplyByQuantizedMultiplier(C[n*M + m] + bias[m])
+//                      + output_offset), n < rows; bias may be nullptr.
+// Bit-exact with TFLM; used by both ops above, exposed for the host test.
+void npu_requantize(const int32_t* C, const int32_t* bias, int rows, int M, int8_t* out,
+                    const NpuQuant& q);
+
+// Opt 5 (NPU_README.md section 14): residual ADD + LayerNorm in three LN_RUN
+// passes. q[op][field] are the NPU_LN_Q parameters (section 14.2); MUL ops use
+// fields 0, 1, 2, 7, 8 only. Between the passes the CPU turns each row's sum
+// into the int8 MEAN (mean_of_sum, pass 1) and into the int8 RS
+// (rs_of_sum, pass 2: second MEAN, eps ADD and RSQRT; false stops the job
+// before anything is written). out may overlap in1 / in2.
+struct NpuLnJob {
+  const int8_t* in1;
+  const int8_t* in2;            // used when add
+  int8_t* out;
+  const int8_t* gamma;
+  const int8_t* beta;
+  int rows, cols;
+  bool add;
+  int32_t q[NPU_LN_NUM_OPS][NPU_LN_NUM_FIELDS];
+  int8_t (*mean_of_sum)(void* ctx, int32_t sum);
+  bool (*rs_of_sum)(void* ctx, int32_t sum, int8_t* rs);
+  void* ctx;
+};
+// NPU_LN_OK: out written. NPU_LN_NOT_RUN: nothing written (parameters outside
+// section 14.2, a pass 1 / 2 error, or rs_of_sum said stop): run the ops on
+// the CPU. NPU_LN_OUT_BAD: pass 3 failed, out may be partly written (and so
+// may in1 / in2 where they overlap out).
+enum { NPU_LN_OK = 0, NPU_LN_NOT_RUN = 1, NPU_LN_OUT_BAD = 2 };
+int npu_layernorm(const NpuLnJob& job);
+
+// Statistics for the report / debugging, one set per op type.
+// runs counts every RUN and RUN_Q8; q8_runs only the RUN_Q8 ones.
+// cycles is mcycle over the whole call; run_cycles and requant_cycles are the
+// parts spent blocked in RUN and in bias + requantize (the rest is checks,
+// padded copies and cbo). clean_lines / inval_lines count cbo.clean /
+// cbo.inval (constant filters are cleaned only on first use). cnt[] sums the
+// NPU phase counters (READ_CNT deltas, NPU_CNT_* order) over all calls. On the host the C model fills cnt[] with
+// ideal cycles and mcycle reads 0.
+struct NpuOpStats {
+  uint32_t calls, fallbacks;
+  uint32_t runs, run_errors;
+  uint32_t q8_runs;                // RUNs done as RUN_Q8 (also counted in runs)
+  uint32_t a_copies, b_copies;     // calls that copied A / B to a K4-stride buffer
+  uint64_t cycles, run_cycles, requant_cycles;
+  uint64_t clean_lines, inval_lines;
+  uint64_t cnt[NPU_NUM_CNT];
+};
 struct NpuStats {
-  uint32_t fc_calls, fc_fallbacks;
-  uint32_t bmm_calls, bmm_fallbacks;
-  uint32_t gemv_runs, gemv_errors;
-  uint64_t fc_cycles, bmm_cycles;   // mcycle spent inside the NPU paths
+  NpuOpStats fc, bmm, ln;   // ln: runs = LN_RUN passes, calls = LayerNorms
 };
 extern NpuStats npu_stats;
+
+// true (default): use RUN_Q8 whenever section 12.3 allows it. false: always
+// RUN + CPU requantize (the v2 flow), for A/B measurements and the host test.
+extern bool npu_use_q8;
 void npu_reset_stats(void);
 void npu_print_stats(void);
 

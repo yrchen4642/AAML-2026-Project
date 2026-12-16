@@ -27,6 +27,14 @@
 #include "npu_api.h"
 #define HOST_HAS_NPU_API 1
 #endif
+#if __has_include("fusion.h")
+#include "fusion.h"
+#define HOST_HAS_FUSION 1
+#endif
+#if __has_include("fast_ops.h")
+#include "fast_ops.h"
+#define HOST_HAS_PAIR_LUT 1
+#endif
 
 extern "C" {
 extern const uint8_t g_model[];
@@ -178,6 +186,9 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
 #ifdef HOST_HAS_NPU_API
   npu_reset_stats();
 #endif
+#ifdef HOST_HAS_FUSION
+  aaml_fusion_stats.fused_calls = aaml_fusion_stats.skipped_ops = aaml_fusion_stats.ln_staged = 0;
+#endif
   if (interp.Invoke() != kTfLiteOk) {
     printf("invoke %u: Invoke failed after %u ops\n", id, dumper.ops_seen());
     return false;
@@ -186,9 +197,34 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
   // stderr, so --random output stays comparable with builds without the NPU.
   fprintf(stderr,
           "invoke %u npu: fc %u calls %u fallbacks, bmm %u calls %u fallbacks, "
-          "gemv %u runs %u errors\n",
-          id, npu_stats.fc_calls, npu_stats.fc_fallbacks, npu_stats.bmm_calls,
-          npu_stats.bmm_fallbacks, npu_stats.gemv_runs, npu_stats.gemv_errors);
+          "runs %u (RUN_Q8 %u) errors %u, copies fc %u/%u bmm %u/%u\n",
+          id, npu_stats.fc.calls, npu_stats.fc.fallbacks, npu_stats.bmm.calls,
+          npu_stats.bmm.fallbacks, npu_stats.fc.runs + npu_stats.bmm.runs,
+          npu_stats.fc.q8_runs + npu_stats.bmm.q8_runs,
+          npu_stats.fc.run_errors + npu_stats.bmm.run_errors, npu_stats.fc.a_copies,
+          npu_stats.fc.b_copies, npu_stats.bmm.a_copies, npu_stats.bmm.b_copies);
+  fprintf(stderr, "invoke %u npu ln: %u calls %u fallbacks, %u passes, %u errors\n", id,
+          npu_stats.ln.calls, npu_stats.ln.fallbacks, npu_stats.ln.runs, npu_stats.ln.run_errors);
+#ifdef HOST_HAS_FUSION
+  fprintf(stderr, "invoke %u ln inputs staged %u\n", id, aaml_fusion_stats.ln_staged);
+#endif
+#endif
+#ifdef HOST_HAS_FUSION
+  fprintf(stderr,
+          "invoke %u fusion: chains ln_npu %u ln_tail %u sqd_mean %u attn %u fc_heads %u bmm_out %u const_attn %u, "
+          "fused %u, "
+          "skipped ops %u\n",
+          id, aaml_fusion_stats.ln_npu, aaml_fusion_stats.ln_tail, aaml_fusion_stats.sqd_mean, aaml_fusion_stats.attn,
+          aaml_fusion_stats.fc_heads, aaml_fusion_stats.bmm_out, aaml_fusion_stats.const_attn,
+          aaml_fusion_stats.fused_calls, aaml_fusion_stats.skipped_ops);
+#endif
+#ifdef HOST_HAS_PAIR_LUT
+  {
+    static unsigned prev = 0;
+    const unsigned now = fast_pair_lut_uses();
+    fprintf(stderr, "invoke %u fast ops: 2-D value-range tables %u\n", id, now - prev);
+    prev = now;
+  }
 #endif
   TfLiteTensor* out = interp.output(0);
   if (out == nullptr || out->type != kTfLiteFloat32 ||
