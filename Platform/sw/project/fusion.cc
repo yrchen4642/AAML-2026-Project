@@ -939,6 +939,9 @@ bool run_sqd_mean(TfLiteContext* ctx, const Group& g) {
   for (int v = 0; v < 256; ++v) start[v + 1] = (int16_t)(start[v + 1] + start[v]);
   for (long r = 0; r < R; ++r) order[start[mean[r] + 128]++] = (int16_t)r;
   int32_t lut[256];
+  MeanQuant mq;
+  mean_quant_init(mq, (size_t)C, rm.mean_in_zp, rm.mean_in_scale, rm.mean_out_zp,
+                  rm.mean_out_scale);
   int cur = 1000;
   for (long k = 0; k < R; ++k) {
     const long r = order[k];
@@ -955,8 +958,7 @@ bool run_sqd_mean(TfLiteContext* ctx, const Group& g) {
     const int8_t* xr = x + r * C;
     int32_t sum = 0;
     for (int c = 0; c < C; ++c) sum += lut[xr[c] + 128];
-    res[r] = fast_mean_quantize(sum, (size_t)C, rm.mean_in_zp, rm.mean_in_scale, rm.mean_out_zp,
-                                rm.mean_out_scale);
+    res[r] = mean_quant(mq, sum);
   }
   memcpy(eo->data.raw, res, (size_t)R);
   return true;
@@ -970,13 +972,13 @@ struct LnRowCtx {
   const Reg* rr;    // RSQRT
   int C;
   int8_t eps, var_pos;
+  MeanQuant q1, q2;         // m1, m2 set up for C
   int16_t rs_of_var[256];   // memo, 1000 = not yet
 };
 
 int8_t ln_mean_of_sum(void* p, int32_t sum) {
   const LnRowCtx& c = *(const LnRowCtx*)p;
-  return fast_mean_quantize(sum, (size_t)c.C, c.m1->mean_in_zp, c.m1->mean_in_scale,
-                            c.m1->mean_out_zp, c.m1->mean_out_scale);
+  return mean_quant(c.q1, sum);
 }
 
 // elementwise.cc RsqrtEvalQuantized (int8), verbatim math.
@@ -997,8 +999,7 @@ int32_t ref_rsqrt(const Reg& r, int32_t i) {
 
 bool ln_rs_of_sum(void* p, int32_t sum, int8_t* rs) {
   LnRowCtx& c = *(LnRowCtx*)p;
-  const int8_t var = fast_mean_quantize(sum, (size_t)c.C, c.m2->mean_in_zp, c.m2->mean_in_scale,
-                                        c.m2->mean_out_zp, c.m2->mean_out_scale);
+  const int8_t var = mean_quant(c.q2, sum);
   int16_t& memo = c.rs_of_var[var + 128];
   if (memo == 1000) {
     const int32_t raw = c.var_pos == 1 ? scaled_in(*c.re, 1, var) + scaled_in(*c.re, 2, c.eps)
@@ -1040,6 +1041,10 @@ bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
   c.C = C;
   c.eps = g.eps_val;
   c.var_pos = g.eps_var_pos;
+  mean_quant_init(c.q1, (size_t)C, c.m1->mean_in_zp, c.m1->mean_in_scale, c.m1->mean_out_zp,
+                  c.m1->mean_out_scale);
+  mean_quant_init(c.q2, (size_t)C, c.m2->mean_in_zp, c.m2->mean_in_scale, c.m2->mean_out_zp,
+                  c.m2->mean_out_scale);
   for (int v = 0; v < 256; ++v) c.rs_of_var[v] = 1000;
 
   int8_t* out = (int8_t*)eo->data.raw;

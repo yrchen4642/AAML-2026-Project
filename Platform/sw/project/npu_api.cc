@@ -59,13 +59,16 @@ static void print_op_stats(const char* name, const NpuOpStats& s) {
   print_u64(s.clean_lines);
   printf(" inval_lines=");
   print_u64(s.inval_lines);
-  printf("\n[NPU] %-3s phase load_a=", name);
+  const bool ln = &s == &npu_stats.ln;   // ln: CPU-side phases (layernorm_body)
+  printf("\n[NPU] %-3s phase %s=", name, ln ? "setup" : "load_a");
   print_u64(s.cnt[NPU_CNT_LOAD_A]);
-  printf(" load_b=");
+  printf(ln ? " rows=" : " load_b=");
   print_u64(s.cnt[NPU_CNT_LOAD_B]);
-  printf(" compute=");
-  print_u64(s.cnt[NPU_CNT_COMPUTE]);
-  printf(" write_c=");
+  if (!ln) {
+    printf(" compute=");
+    print_u64(s.cnt[NPU_CNT_COMPUTE]);
+  }
+  printf(ln ? " out=" : " write_c=");
   print_u64(s.cnt[NPU_CNT_WRITE_C]);
   printf("\n");
 }
@@ -576,7 +579,11 @@ static inline uint32_t ln_run(int pass) {
   return status;
 }
 
+// LN phases in NpuOpStats::cnt (printed as setup / rows / out): CSR setup and
+// input cleans, the per-row CPU steps after passes 1 and 2, out_prepare and
+// the final inval.
 static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
+  const uint64_t t_setup = perf_get_mcycle64();
   const int R = j.rows, C = j.cols;
   const uintptr_t align = (uintptr_t)j.in1 | (uintptr_t)j.out | (uintptr_t)j.gamma |
                           (uintptr_t)j.beta | (j.add ? (uintptr_t)j.in2 : 0);
@@ -604,6 +611,7 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
   if (j.add) st.clean_lines += clean_operand(j.in2, n);
   st.clean_lines += clean_operand(j.gamma, (uint32_t)C);
   st.clean_lines += clean_operand(j.beta, (uint32_t)C);
+  st.cnt[NPU_CNT_LOAD_A] += perf_get_mcycle64() - t_setup;
 
   // pass 1: X = ADD(in1, in2), S = row sums -> MEAN
   uint64_t t0 = perf_get_mcycle64();
@@ -611,7 +619,9 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
   st.run_cycles += perf_get_mcycle64() - t0;
   st.runs++;
   if (status != 0) { st.run_errors++; return NPU_LN_NOT_RUN; }
+  uint64_t t_rows = perf_get_mcycle64();
   for (int r = 0; r < R; ++r) npu_ln_set_mean(r, j.mean_of_sum(j.ctx, npu_ln_rd_sum(r)));
+  st.cnt[NPU_CNT_LOAD_B] += perf_get_mcycle64() - t_rows;
 
   // pass 2: S = row sums of SQD(X, MEAN) -> RS
   t0 = perf_get_mcycle64();
@@ -619,19 +629,25 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
   st.run_cycles += perf_get_mcycle64() - t0;
   st.runs++;
   if (status != 0) { st.run_errors++; return NPU_LN_NOT_RUN; }
+  t_rows = perf_get_mcycle64();
   for (int r = 0; r < R; ++r) {
     int8_t rs;
     if (!j.rs_of_sum(j.ctx, npu_ln_rd_sum(r), &rs)) return NPU_LN_NOT_RUN;
     npu_ln_set_rs(r, rs);
   }
+  st.cnt[NPU_CNT_LOAD_B] += perf_get_mcycle64() - t_rows;
 
   // pass 3 writes out behind the cache (section 14.4)
+  const uint64_t t_out = perf_get_mcycle64();
   out_prepare(j.out, n, st);
+  st.cnt[NPU_CNT_WRITE_C] += perf_get_mcycle64() - t_out;
   t0 = perf_get_mcycle64();
   status = ln_run(3);
   st.run_cycles += perf_get_mcycle64() - t0;
   st.runs++;
+  t0 = perf_get_mcycle64();
   st.inval_lines += cache_inval(j.out, n);
+  st.cnt[NPU_CNT_WRITE_C] += perf_get_mcycle64() - t0;
   if (status != 0) { st.run_errors++; return NPU_LN_OUT_BAD; }
   return NPU_LN_OK;
 }

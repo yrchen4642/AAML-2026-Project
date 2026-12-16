@@ -659,7 +659,8 @@ bitstream 是 Opt 3（`out.bit`，WNS +0.142 ns），5 筆 public golden 全部 
 | + FC 權重只 clean 一次、ATTN 機率直接交給 BMM、V 4×4 區塊轉置 | 487.4M | −37.7% |
 | + residual ADD 用 2D 表（13.12） | 469.4M | −40.0% |
 | + 自訂模型：最後一層只算 token 0（15） | 424.0M | −45.8% |
-| Opt 4 + Opt 5 bitstream，residual ADD + LayerNorm 在 NPU（14.9） | **167.5M** | **−78.6%** |
+| Opt 4 + Opt 5 bitstream，residual ADD + LayerNorm 在 NPU（14.9） | 167.5M | −78.6% |
+| + 每列 MEAN 改用整數算（14.10） | **158.0M** | **−79.8%** |
 
 BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一版見 13.11）：
 
@@ -673,7 +674,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 | MEAN | 34 | 12.9M | LayerNorm 第一個 MEAN（17 × 0.75M），SQD_MEAN 的 MEAN 只剩約 1.4k |
 | TRANSPOSE / RESHAPE | 32 / 33 | 44k / 39k | 32 個 TRANSPOSE 和 32 個 RESHAPE 都跳過（原本合計 43.4M） |
 
-5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）→ 12.9 s（14.9，Opt 5 bitstream）。
+5 筆 public golden 總時間（65 MHz）：Opt 3 約 60.2 s → 38.8 s（BMM_OUT）→ 37.5 s（13.11）→ 36.1 s（13.12）→ 32.6 s（15）→ 12.9 s（14.9，Opt 5 bitstream）→ 12.2 s（14.10）。
 
 ### 13.9 FC 直接寫出 TRANSPOSE 後的排列（FC_HEADS）
 
@@ -922,6 +923,62 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
   - LN 17 組合計 17.0M，其中 LN_RUN 3.5M，其餘是 CPU 的 cbo（clean 和 inval 各約 6 萬條 line）、每列 MEAN 的 float 步驟和重疊段的備份。每組約 1.0–1.5M，profile 裡算在 residual ADD 上。
   - FULLY_CONNECTED 84.5M（48%）、MUL 58.3M（幾乎都是 8 組 ATTN）、ADD 19.3M（LN_NPU）、BATCH_MATMUL 12.5M。
   - MEAN、SQD、RSQRT 都被跳過，合計約 0.1M。
+
+### 14.10 每列 MEAN 改用整數算（`fast_ops.cc` 的 `MeanQuant`）
+
+**問題**
+- 14.9 的 LN 17 組裡，NPU 只用了 3.5M，CPU 卻用了 13.5M。
+- 拆開量測後發現，大部分時間花在每列兩次的 `fast_mean_quantize`：pass 1 之後算 mean，pass 2 之後算 var。
+- 原因是 CPU 為 rv32im，沒有 FPU。`QuantizedMeanOrSum` 的 float 除法、乘法、加法和 round 都要用軟體模擬，每列要幾千 cycles，每次 inference 約 4000 列。
+
+**做法**
+- 每個 MEAN 開頭先呼叫一次 `mean_quant_init`，之後每列呼叫 `mean_quant(sum)`。結果和 float 算法每個 bit 都一樣。
+- n 是 2 的冪次（BERT 的 n = 512）時：
+  - `sum / n` 在 float 裡是精確的，所以 float 算法只有兩次 rounding，`* scale` 和 `+ bias`；
+  - 這兩次都用整數照 IEEE single 的 round-to-nearest-even 做出來，之後的 `TfLiteRound`（.5 遠離 0）、`+ zp`、clamp 也照做；
+  - 結果不是 normal float，或數值超出檢查範圍時，才改跑原本的 float 算法（BERT 裡沒有發生）。
+- n 不是 2 的冪次時，改用 Q32 定點算精確值，再估 float 算法最多差多少：
+  - 離進位邊界（x.5）比這個誤差上限還遠，就直接用定點結果；
+  - 否則跑原本的 float 算法。
+- 只有第一版（只有 Q32）時，LayerNorm 的 var MEAN 約有一半的列落在邊界附近（scale 比值約 1500，bias 約 1.4×10⁵，float 的 ulp 約 0.016），每次 inference 約 920 列還在跑 float。改成精確算法後是 0 列。
+- 使用的地方：
+  - LN_NPU 每列的 mean、var；
+  - LN_TAIL（`SQD_MEAN`）；
+  - `fast_mean_int8`（單獨的 MEAN op）。
+- `npu_stats.ln` 多了 CPU 端的分段時間，印成 `phase setup= rows= out=`：
+  - setup：LN_SET 和輸入的 clean；
+  - rows：pass 1、2 之後每列的 CPU 步驟；
+  - out：out 的 out_prepare 和最後的 inval。
+
+**驗證**
+- `fast_ops_test` 加了 MEAN quantizer 的窮舉測試：
+  - 參數組含 BERT 實際的 var MEAN 參數、隨機參數、各種 2 的冪次 n，以及 q2、bias 很大但相減後很小的情形（1 ulp 就會改變輸出）；
+  - 每組把範圍內的每個 sum 都和 `fast_mean_quantize` 比，共約 3800 萬個，全部一樣。
+- 5 個故意改錯的版本都會被抓到：
+  - ties 改成進位；
+  - ties 改成捨去；
+  - 拿掉加法的 rounding；
+  - 拿掉乘法的 rounding；
+  - round 改成截斷。
+  另外，Q32 的邊界 margin 設成 0 時也會被抓到。
+- host model：
+  - golden 5/5；
+  - `compare_random.sh` 和前一版各比 400 筆，完全一樣；
+  - `-DAAML_NO_LN_NPU`（走 LN_TAIL / MEAN）比 200 筆，也完全一樣；
+  - 每次 invoke 跑 float 的次數是 0，host_model 會印出 `mean float fallbacks`。
+- `run_host_test.sh` 全部通過：C model 1137、host 785、fast ops 5620、q8 371、mutant 15/15，ASan/UBSan 乾淨。
+
+**板子**（Opt 5 bitstream，和 14.9 相同；時間以 65 MHz 換算）
+
+| 版本 | LN 17 組（sample 0） | 每筆平均 | 5 筆合計 |
+|---|---|---|---|
+| 14.9 | 17.0M（0.262 s） | 167.5M（2.58 s） | 837.5M（12.88 s） |
+| Q32，邊界附近跑 float | 9.1M（0.140 s）；rows 4.3M | 159.6M（2.46 s） | 798.1M（12.28 s） |
+| 精確算法（這一版） | 7.3M（0.112 s）；rows 2.5M | **158.0M（2.43 s）** | **790.1M（12.16 s）** |
+
+- 5 筆全部 PASS：157.9M / 157.8M / 158.0M / 158.1M / 158.3M。
+- rows 剩 2.5M（約 4000 列，每列約 600 cycles）：每列兩個 CFU 指令（讀 sum、寫 mean / rs）、callback 和整數運算，還沒有再拆開量。
+- setup 0.7M、out 0.6M，是 cbo 約 12 萬條 line 的成本。
 
 ## 15. 自訂模型：最後一層只算 token 0
 

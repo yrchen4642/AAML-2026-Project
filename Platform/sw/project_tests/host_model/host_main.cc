@@ -207,6 +207,7 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
           npu_stats.ln.calls, npu_stats.ln.fallbacks, npu_stats.ln.runs, npu_stats.ln.run_errors);
 #ifdef HOST_HAS_FUSION
   fprintf(stderr, "invoke %u ln inputs staged %u\n", id, aaml_fusion_stats.ln_staged);
+  fprintf(stderr, "invoke %u mean float fallbacks (cumulative) %u\n", id, mean_quant_slow_count());
 #endif
 #endif
 #ifdef HOST_HAS_FUSION

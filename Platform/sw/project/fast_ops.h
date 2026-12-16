@@ -74,6 +74,32 @@ bool fast_transpose_int8(const tflite::TransposeParams& params,
 int8_t fast_mean_quantize(int32_t sum, size_t num_elements_in_axis, int32_t input_zero_point,
                           float input_scale, int32_t output_zero_point, float output_scale);
 
+// fast_mean_quantize for one MEAN, set up once, bit-identical to the float
+// code without running it (rv32im has no FPU: the float code costs thousands
+// of cycles per output). When n is a power of two the float code's two
+// roundings are reproduced exactly in integers. Otherwise integer (Q32) math
+// is used, and only when the exact value lies so close to a rounding boundary
+// (x.5) that the float code's rounding error could decide the result, or
+// outside the checked ranges, the float code runs itself.
+struct MeanQuant {
+  int32_t in_zp, out_zp;
+  float in_scale, out_scale;
+  size_t n;
+  bool fast;
+  int64_t k;   // scale / n, Q32
+  int64_t b;   // bias, Q32
+  // n a power of two: sum / n is exact in float, so the float code has two
+  // roundings only (* scale, + bias), done here exactly in integers.
+  bool exact;
+  int lg;              // n = 2^lg
+  int32_t sm, bm;      // scale = sm * 2^se, bias = bm * 2^be (signed mantissas)
+  int se, be;
+};
+void mean_quant_init(MeanQuant& m, size_t num_elements_in_axis, int32_t input_zero_point,
+                     float input_scale, int32_t output_zero_point, float output_scale);
+int8_t mean_quant(const MeanQuant& m, int32_t sum);
+unsigned mean_quant_slow_count();   // outputs that took the float code
+
 // reference_ops::QuantizedMeanOrSum<int8_t, int32_t> with compute_sum = false
 // (MEAN), when the only reduced axis is the last one.
 bool fast_mean_int8(const int8_t* input_data, int32_t input_zero_point, float input_scale,

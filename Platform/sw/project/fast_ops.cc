@@ -516,12 +516,14 @@ bool fast_mean_int8(const int8_t* input_data, int32_t input_zero_point, float in
   for (int i = 0; i < output_num_dims; ++i) num_outputs *= (size_t)output_dims[i];
   if (num_outputs != rows) return false;
 
+  MeanQuant mq;
+  mean_quant_init(mq, (size_t)depth, input_zero_point, input_scale, output_zero_point,
+                  output_scale);
   for (size_t idx = 0; idx < num_outputs; ++idx) {
     const int8_t* in = input_data + idx * (size_t)depth;
     int32_t sum = 0;
     for (int k = 0; k < depth; ++k) sum += in[k];
-    output_data[idx] = fast_mean_quantize(sum, (size_t)depth, input_zero_point, input_scale,
-                                          output_zero_point, output_scale);
+    output_data[idx] = mean_quant(mq, sum);
   }
   return true;
 }
@@ -537,6 +539,156 @@ int8_t fast_mean_quantize(int32_t sum, size_t num_elements_in_axis, int32_t inpu
       static_cast<float>(std::numeric_limits<int8_t>::max()));
   result = tflite::TfLiteMax(result, static_cast<float>(std::numeric_limits<int8_t>::min()));
   return static_cast<int8_t>(result);
+}
+
+static unsigned g_mean_quant_slow;
+unsigned mean_quant_slow_count() { return g_mean_quant_slow; }
+
+// f = *m * 2^*e with |*m| < 2^24, for zero and normal floats (false for
+// subnormals, inf, NaN).
+static bool float_parts(float f, int32_t* m, int* e) {
+  uint32_t u;
+  memcpy(&u, &f, 4);
+  const int ex = (int)((u >> 23) & 0xff);
+  if (ex == 0xff) return false;
+  if (ex == 0) {
+    if (u & 0x7fffffu) return false;
+    *m = 0;
+    *e = 0;
+    return true;
+  }
+  const int32_t mag = (int32_t)((u & 0x7fffffu) | 0x800000u);
+  *m = (u >> 31) ? -mag : mag;
+  *e = ex - 150;
+  return true;
+}
+
+static inline int bitlen64(uint64_t a) { return a ? 64 - __builtin_clzll(a) : 0; }
+
+// v = m * 2^e rounded to 24 significant bits (round to nearest, ties to
+// even, as an IEEE single operation does). false if the result is not a
+// normal float (or zero): then the float code decides.
+static inline bool round24(int64_t& m, int& e) {
+  if (m == 0) {
+    e = 0;
+    return true;
+  }
+  const bool neg = m < 0;
+  uint64_t a = neg ? 0 - (uint64_t)m : (uint64_t)m;
+  int len = bitlen64(a);
+  if (len > 24) {
+    const int s = len - 24;
+    const uint64_t half = (uint64_t)1 << (s - 1), rem = a & ((half << 1) - 1);
+    a >>= s;
+    if (rem > half || (rem == half && (a & 1))) ++a;   // may carry to 2^24: still exact
+    e += s;
+    len = bitlen64(a);
+  }
+  const int top = len - 1 + e;                         // floor(log2 |v|)
+  if (top < -126 || top > 127) return false;
+  m = neg ? -(int64_t)a : (int64_t)a;
+  return true;
+}
+
+// fast_mean_quantize with n = 2^lg, |sum| <= 2^24: float_mean = sum * 2^-lg
+// exactly; q2 = fl(float_mean * scale); q3 = fl(q2 + bias); TfLiteRound
+// (half away from zero); + out_zp and the clamp are exact in float. false:
+// a step left the checked ranges.
+static bool mean_quant_exact(const MeanQuant& m, int32_t sum, int8_t* out) {
+  int64_t q2 = (int64_t)sum * m.sm;                    // |.| < 2^48
+  int e2 = m.se - m.lg;
+  if (!round24(q2, e2)) return false;
+  int64_t q3;
+  int e3;
+  if (q2 == 0) {
+    q3 = m.bm;
+    e3 = m.be;
+  } else if (m.bm == 0) {
+    q3 = q2;
+    e3 = e2;
+  } else {
+    const int lo = e2 < m.be ? e2 : m.be;
+    const int d2 = e2 - lo, db = m.be - lo;
+    if (d2 > 37 || db > 37) return false;              // keep the shifted sum < 2^63
+    q3 = q2 * ((int64_t)1 << d2) + (int64_t)m.bm * ((int64_t)1 << db);
+    e3 = lo;
+    if (!round24(q3, e3)) return false;
+  }
+  const bool neg = q3 < 0;
+  const uint64_t a = neg ? 0 - (uint64_t)q3 : (uint64_t)q3;
+  int64_t r;
+  if (e3 >= 0) {
+    if (bitlen64(a) + e3 > 40) return false;
+    r = (int64_t)(a << e3);
+  } else {
+    const int sh = -e3;
+    r = sh > 40 ? 0 : (int64_t)((a + ((uint64_t)1 << (sh - 1))) >> sh);
+  }
+  if (neg) r = -r;
+  r += m.out_zp;
+  *out = (int8_t)(r < -128 ? -128 : r > 127 ? 127 : r);
+  return true;
+}
+
+void mean_quant_init(MeanQuant& m, size_t num_elements_in_axis, int32_t input_zero_point,
+                     float input_scale, int32_t output_zero_point, float output_scale) {
+  m.in_zp = input_zero_point;
+  m.out_zp = output_zero_point;
+  m.in_scale = input_scale;
+  m.out_scale = output_scale;
+  m.n = num_elements_in_axis;
+  m.fast = false;
+  m.k = m.b = 0;
+  m.exact = false;
+  m.lg = m.se = m.be = 0;
+  m.sm = m.bm = 0;
+  // The same float scale and bias as fast_mean_quantize computes.
+  const float scale = input_scale / output_scale;
+  const float bias = -input_zero_point * scale;
+  if (m.n != 0 && m.n <= (1u << 23) && (m.n & (m.n - 1)) == 0 &&
+      float_parts(scale, &m.sm, &m.se) && float_parts(bias, &m.bm, &m.be)) {
+    while (((size_t)1 << m.lg) < m.n) ++m.lg;
+    m.exact = true;
+  }
+  if (m.n == 0 || m.n >= (1u << 24)) return;                   // n is exact as a float
+  if (!(scale == scale) || !(bias == bias)) return;            // NaN
+  const double kq = (double)scale / (double)m.n * 4294967296.0;
+  const double bq = (double)bias * 4294967296.0;
+  const double kLim = 4398046511104.0;                         // 2^42
+  const double bLim = 4503599627370496.0;                      // 2^52
+  if (!(kq < kLim && kq > -kLim) || !(bq < bLim && bq > -bLim)) return;   // also inf
+  m.k = (int64_t)(kq + (kq >= 0 ? 0.5 : -0.5));
+  m.b = (int64_t)(bq + (bq >= 0 ? 0.5 : -0.5));
+  m.fast = true;
+}
+
+// Exact value r = sum * scale / n + bias, scaled by 2^32: v = sum * k + b,
+// off by at most |sum| / 2 + 1 (k, b rounded to integers; |sum| <= 2^20, so
+// <= 2^19 + 1). The float code (n exact, IEEE single, round to nearest) is off
+// from r by at most (3 |sum * scale / n| + |bias|) * 2^-24 before TfLiteRound.
+// Both stay below the margin, so when r + 1/2 is farther than the margin from
+// an integer, round half away from zero gives floor(r + 1/2) in both, and the
+// rest (+ out_zp, clamp, cast) is exact in float.
+int8_t mean_quant(const MeanQuant& m, int32_t sum) {
+  int8_t res;
+  if (m.exact && sum <= (1 << 24) && sum >= -(1 << 24) && mean_quant_exact(m, sum, &res))
+    return res;
+  if (m.fast && sum <= (1 << 20) && sum >= -(1 << 20)) {
+    const int64_t p = (int64_t)sum * m.k;
+    const int64_t t = p + m.b + ((int64_t)1 << 31);            // (r + 1/2) * 2^32
+    const int64_t fl = t >> 32;                                 // floor
+    const uint32_t frac = (uint32_t)(uint64_t)t;                // t - fl * 2^32
+    const uint64_t ap = p < 0 ? (uint64_t)-p : (uint64_t)p;
+    const uint64_t ab = m.b < 0 ? (uint64_t)-m.b : (uint64_t)m.b;
+    const uint64_t margin = ((ap + ab) >> 20) + ((uint64_t)1 << 20);
+    const uint32_t dist = frac < 0x80000000u ? frac : (uint32_t)(0u - frac);
+    if (dist > margin && fl > -(1 << 16) && fl < (1 << 16)) {
+      int32_t res = (int32_t)fl + m.out_zp;
+      return (int8_t)(res < -128 ? -128 : res > 127 ? 127 : res);
+    }
+  }
+  ++g_mean_quant_slow;
+  return fast_mean_quantize(sum, m.n, m.in_zp, m.in_scale, m.out_zp, m.out_scale);
 }
 
 // ---------------------------------------------------------------------------
