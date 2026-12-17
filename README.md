@@ -48,8 +48,9 @@ row, so the result does not depend on Q or K.
 (changed only through this setting, as the spec allows). With the v3 NPU
 (128 MACs per cycle) the full SoC misses timing at 65 MHz: the failing path is
 inside the CPU (D-cache hit -> stall -> instruction buffer), not in the NPU.
-At 60 MHz the post-route WNS is +0.103 ns. Details:
-`Platform/sw/project/NPU_README.md` section 18.
+At 60 MHz the post-route WNS is +0.103 ns with v3 Opt B and +0.246 ns with
+the current NPU (v3 Opt D). Details: `Platform/sw/project/NPU_README.md`
+sections 18–20.
 
 ### Build settings: `Platform/sw/project.mk` is committed
 It is added with `git add -f` (allowed by the TAs) so grading builds the same

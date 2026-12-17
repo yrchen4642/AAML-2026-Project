@@ -97,7 +97,7 @@ C model 沒有 clock，每次成功的 RUN 加上 RTL 的理想 cycle 數，讓 
 | COMPUTE | N × M × ceil(K / P)（P 個 lane 一個 cycle 做一步） |
 | WRITE_C | N × M |
 
-P 是 hardware 的 lane 數，C model 用 `-DNPU_EMU_P=` 指定，預設 32。實際 hardware 還會多 AXI latency 和每個向量幾個 cycle 的 pipeline 延遲。RTL simulation 裡 BERT 的 tile（N = 125）比理想值多 1~6%。實際的數字以上板量到的為準。
+P 是 hardware 的 lane 數，C model 用 `-DNPU_EMU_P=` 指定，預設 32。實際 hardware 還會多 AXI latency 和每個向量幾個 cycle 的 pipeline 延遲。RTL simulation 裡 BERT 的 tile（N = 125）比理想值多 1~6%。實際的數字以上板量到的為準。v3 Opt C 起 FC 的 tile 一次算兩列（第 19 節），hardware 的 COMPUTE 約是這個理想值的一半，C model 的理想值沒有跟著改。
 
 ---
 
@@ -109,7 +109,7 @@ K4 = K 往上取到 4 的倍數。每個值都用完整 32 bits 比較，例如 
 |---|---|---|
 | M | 1 ~ 256 | 每個向量的 M 個 C 先暫存在 NPU 裡再 burst 寫回 |
 | K | 1 ~ 2048 | B buffer 2 KB，BERT 最大的 K 是 2048 |
-| M × K4 | ≤ 65536 | A buffer 64 KB |
+| M × ceil(K / 128) | ≤ 1024 | A buffer 128 KB，P = 128 時一列佔 ceil(K / 128) 個 entry，一共 1024 個。v3 Opt D 之前是 M × K4 ≤ 65536（第 20 節） |
 | N | 1 ~ 4096 | counter 寬度，BERT 最多用到 125 |
 | ldc | M ~ 4096 | C 一列至少要放得下 M 個結果 |
 | a_off、b_off | -128 ~ 128 | TFLM 的 offset 是 `-zero_point`，範圍 [-127, 128]，加上 int8 之後還是 9-bit signed |
@@ -213,22 +213,22 @@ v1 的 `g_term`（A 的列和）、`pack_B_sum`（B 的和）、`K × a_off × b
 
 ```
 K4 = round_up(K, 4)
-Mc = min(M, 256, floor(65536 / K4))                 每次 RUN 的列數
+Mc = min(M, 256, floor(1024 / ceil(K / 128)))       每次 RUN 的列數（NPU_A_MAX_ROWS(K)）
 Nc = min(N, 4096, floor(g_C 的 words / M))           一個 N chunk 的向量數
      B 要複製時再 min(Nc, floor(g_Bpad 的 bytes / K4))
 ```
 
 | 層 | M × K | Mc | 一次呼叫幾次 RUN | 每筆 inference |
 |---|---|---|---|---|
-| FC Q/K/V/O | 512 × 512 | 128 | 4 | 4 × 4 × 8 = 128 |
-| FC FFN up | 2048 × 512 | 128 | 16 | 128 |
-| FC FFN down | 512 × 2048 | 32 | 16 | 128 |
-| Pooler / classifier | 512 × 512、2 × 512 | 128、2 | 4、1 | 5 |
+| FC Q/K/V/O | 512 × 512 | 256 | 2 | 4 × 2 × 8 = 64 |
+| FC FFN up | 2048 × 512 | 256 | 8 | 64 |
+| FC FFN down | 512 × 2048 | 64 | 8 | 64 |
+| Pooler / classifier | 512 × 512、2 × 512 | 256、2 | 2、1 | 3 |
 | BMM scores | 125 × 64 | 125 | 1 | 64 |
 | BMM context | 64 × 125 | 64 | 1 | 64 |
-| 合計 | | | | 517 |
+| 合計 | | | | 323 |
 
-BERT 的形狀都是一個 N chunk。`host_test.cc` 會檢查每種形狀的 RUN 數和這張表一樣。
+BERT 的形狀都是一個 N chunk。`host_test.cc` 會檢查每種形狀的 RUN 數和這張表一樣。v3 Opt D 之前 A 的上限是 64 KB，Mc 是 128、128、32，每筆 inference 517 次 RUN。
 
 ### 7.2 一次呼叫的流程
 
@@ -250,7 +250,7 @@ npu_fc_int8 / npu_bmm_int8:
 ```
 
 - 回傳 false 時，patch 後的 kernel 跑原本的 reference 迴圈（第 9 節）。`npu_fc_int8` / `npu_bmm_int8` 的 signature 和 v1 一樣，`tflm_patches/` 沒改。
-- A 是一個 tile 一個 tile 複製，所以 g_Apad 只要 64 KB，M 再大都可以。N 分好幾個 chunk 又要複製 A 時，A 會被重複複製，BERT 不會遇到。
+- A 是一個 tile 一個 tile 複製，所以 g_Apad 只要一個 tile 的大小（128 KB），M 再大都可以。N 分好幾個 chunk 又要複製 A 時，A 會被重複複製，BERT 不會遇到。
 - pad bytes（每列 K..K4-1）不會清 0，hardware 會遮掉。
 
 ### 7.3 靜態 buffer（`.bss`，在 DDR）
@@ -258,7 +258,7 @@ npu_fc_int8 / npu_bmm_int8:
 | buffer | 大小 | 用途 |
 |---|---|---|
 | `g_C` | 2¹⁸ int32 = 1 MB | 一個 N chunk 的 int32 結果 `[nc][M]`，夠放 FFN up 的 125 × 2048 |
-| `g_Apad` | 64 KB | 一個 A tile 的 stride-K4 複本 |
+| `g_Apad` | 128 KB | 一個 A tile 的 stride-K4 複本（v3 Opt D 之前是 64 KB） |
 | `g_Bpad` | 256 KB | 一個 N chunk 的 stride-K4 複本，夠放 125 × 2048 |
 
 都對齊 32 bytes、大小是 32 bytes 的倍數。v1 的 `g_A`（約 1 MB）、`g_B`、`g_acc`、`g_term` 都拿掉了。
@@ -704,7 +704,7 @@ BMM_OUT 那一版各型別的 cycles（sample 0 的 profile，507.3M；最新一
 - int8、`adj_x = adj_y = false`、batch 維度一樣時，不呼叫 `TransposeRowsColumns`。`build_yt` 直接從 V 轉置寫進 `g_Apad`（列寬 K4），第 1、2 步合成一次複製；機率照舊複製進 `g_Bpad`。
 - `matrix_times_vectors` 多了 `padded`（A / B 已經是列寬 K4，不用再複製）和 `ldo`（輸出列間距，只用 RUN_Q8）。
 - BMM_OUT（`fusion.cc`）：圖上是 BMM → TRANSPOSE [0,2,1,3] → RESHAPE [..., N, Hn·H] 時，`aaml_fusion_bmm_target()` 給出 RESHAPE 輸出的位址，第 b 個 head 寫到 `out + b·64`、列間距 512。TRANSPOSE 和 RESHAPE 跳過。
-- **輸出和輸入重疊**：memory planner 把 RESHAPE 輸出放在機率的同一段記憶體（這個 BMM 是機率的最後一個使用者；實際位址：輸出從機率的第 63488 byte 開始）。所以 `stage_all`：第一次 RUN 前先把 8 個 head 的機率全部複製到 `g_Bpad`（128 KB）、V 轉置全部寫到 `g_Apad`（剛好 64 KB），之後 NPU 只讀這兩份。放不下就什麼都不寫、回 false，照原本流程跑。
+- **輸出和輸入重疊**：memory planner 把 RESHAPE 輸出放在機率的同一段記憶體（這個 BMM 是機率的最後一個使用者；實際位址：輸出從機率的第 63488 byte 開始）。所以 `stage_all`：第一次 RUN 前先把 8 個 head 的機率全部複製到 `g_Bpad`（128 KB）、V 轉置全部寫到 `g_Apad`（64 KB），之後 NPU 只讀這兩份。放不下就什麼都不寫、回 false，照原本流程跑。
   - cache：複製時經過 cache 讀，CPU 剛寫的（dirty）機率也讀得到；之後 `out_prepare` 把輸出範圍裡的整行 inval，丟掉的只是已經複製走的舊輸入。
   - NPU 中途出錯時原本的輸入可能已經被蓋掉，不能退回原本流程：改用 CPU 從 `g_Apad` / `g_Bpad` 把剩下的 head 算完（TFLM 的 `MultiplyByQuantizedMultiplier`，結果一樣）。
 - 板子：BMM #31 從 3.72M 降到 3.23M，TRANSPOSE #32 + RESHAPE #33 從 0.79M 降到約 2.5k，每層合計省約 1.3M。BMM #31 剩下的大多是 `build_yt`（逐 byte、跳著 64 byte 讀）和機率的複製，NPU 計算只占一小部分。
@@ -1251,3 +1251,143 @@ BERT 大小的 tile（`NPU_tb` 的 C model case，固定 latency 的 memory mode
 - `PLATFORM_CLOCK_HZ` 改成 60 MHz 以後 timing 過了：WNS +0.103 ns。上板 5 筆都 PASS，sample 1–4 平均 124.69M，換成時間是 2.08 s（Opt A 在 65 MHz 是 2.25 s）。
 - 和 2c 合在一起以後（`hw-v3` `fec7329`，60 MHz）：5 筆都 PASS，sample 1–4 平均 83.60M，1.393 s。Opt 5 + 2c 是 119.72M，65 MHz 1.842 s。細節在 `OPTIMIZATION_LOG.md` 的「v3：Opt A + Opt B + 2c 合併」。
 - 再合進 `sw-v3`（`integration-v3` `7f1509c`）：sample 1–4 平均 66.83M，1.114 s（14.11）。
+
+## 19. v3 Opt C：一個 DSP 同時算兩列（`dot_array.v`、`gemm_engine.v`）
+
+指令、參數、C 的結果都和 v3 Opt B 一樣，driver 和 C model 不用改。能不能兩列一起算（下面叫 pack）由 hardware 在 RUN 開始時判斷：BERT 的 FC 會 pack，BMM 和原本一樣一次一列。
+
+### 19.1 為什麼
+
+- 合進 `sw-v3` 之後（`integration-v3`，Opt B 的 bitstream），FC 的 NPU RUN 一共 28.24M，其中 COMPUTE 19.87M（70%）。
+- P 沒辦法再加倍：P = 128 時整個 SoC 已經用了 199 個 DSP（一共 240）。
+- 每個 lane 的乘法是 9-bit × 9-bit，DSP48E1 的乘法器是 25 × 18，A port 大部分的 bit 沒用到。FC 的權重 zero point 是 0（a_off = 0），兩列權重可以放進同一個 A port，共用同一個 b，一個 DSP 一次算出兩個乘積。
+
+### 19.2 怎麼做
+
+每個 lane 的 DSP 算：
+
+```
+ax = a1·2^16 + (a0 + a_off)     25-bit signed，a0 是第 m 列、a1 是第 m + 1 列的同一個 k
+bx = b + b_off                  9-bit signed
+q  = ax·bx + 2^15
+lo = q[15:0] − 2^15             16-bit signed（把 q[15] 反相）
+hi = q[32:16]                   17-bit signed
+```
+
+- 不管乘積多少，ax·bx = hi·2^16 + lo 都成立。lo、hi 各自進一棵 adder tree，兩棵 tree 一樣的形狀，register 放在一樣的層。
+- pack 時 a_off = 0、b_off ≠ −128，所以 |a0·bx| ≤ 128 × 255 = 32640，加上 2^15 之後在 [0, 65535] 裡面，不會借位到 bit 16 以上。所以 lo 就是 a0·bx，hi 就是 a1·bx，兩棵 tree 加出來就是兩列的結果。
+- 不 pack 時 a1 = 0，結果 = Σlo + Σhi·2^16，和原本一樣，任何 a_off、b_off 都對。
+- 第 m + 1 列從 A buffer 的第二個 port 讀：LOAD_A 寫完以後寫入的 port 就沒在用，改成讀 (m + 1)·E + e（`tile_buffer` 的 `RD2`）。這是 true dual-port BRAM 本來就有的 port，不用多 BRAM。
+- 兩列的結果同一個 cycle 從 `dot_array` 出來，第二個晚一個 cycle 再交給後面。bias、`requant_unit`、C buffer 還是一個 cycle 收一個結果，順序照 m。
+- M 是奇數時最後一列單獨算。
+
+### 19.3 什麼時候 pack
+
+RUN 開始時看三個條件，都成立才 pack，整個 RUN 不變：
+
+| 條件 | 原因 |
+|---|---|
+| a_off = 0 | a + a_off 是 9 bits 時，乘積放不進 16 bits。BMM 的 A 是 activation，zero point 通常不是 0，不會 pack |
+| b_off ≠ −128 | bx = −256、a0 = −128 時乘積是 32768，放不進 16-bit signed。TFLM 的 offset 範圍是 [−127, 128]，實際上不會遇到，但 hardware 接受 [−128, 128]，所以要擋 |
+| K > P | 每列至少 2 個 entries，兩組結果至少差 2 個 cycle，第二個結果晚一個 cycle 不會撞到下一組。K ≤ P 時一組兩列一個 cycle 就算完，後面一個 cycle 只收得下一個結果，pack 也不會比較快 |
+
+### 19.4 Cycle 數
+
+- `dot_array` 的 latency 多 1 cycle（最後把兩個 field 合起來）：P = 64、128 是 8 cycles，P = 32 是 7，P = 4 是 6。
+- 每個 token 的 COMPUTE（RUN_Q8 再加 6）：
+
+```
+rows    = pack ? ceil(M / 2) : M
+COMPUTE = rows·E + dot array latency + 2 + (pack 而且 M 是偶數 ? 1 : 0)
+```
+
+- C model 的理想值（第 2 節）沒有算 pack，還是 N × M × ceil(K / P)。
+
+### 19.5 驗證和 simulation 的 cycle 數
+
+- `run_v2_sim.sh` 全部 PASS：
+  - `dot_array_tb` 改成也測 pack：P = 32、64、128、4 各 2,018–2,266 列，其中 888–986 對是 pack。
+  - `NPU_tb`（P = 128）543 次 RUN，其中 18 次 pack，C 每個 byte 都和 C model 一樣。`READ_CNT` 的 COMPUTE 照 19.4 的公式檢查，17.6 的每個 cycle 順序檢查也都通過。
+  - `ln_tb` PASS。
+  - Verilator lint：整個 NPU 沒有 warning；`gemm_engine` 單獨在 P = 4、32、64、128 也沒有。
+
+BERT 大小的 tile（`NPU_tb` 的 C model case，固定 latency 的 memory model，不 stall）：
+
+| | M | K | N | Opt B | Opt C | Opt C 的 LOAD_B | Opt C 的 COMPUTE | 差 |
+|---|---|---|---|---|---|---|---|---|
+| RUN_Q8 | 128 | 512 | 125 | 82,899 | 51,149 | 137 | 34,125 | −38.3% |
+| RUN_Q8 | 32 | 2048 | 125 | 83,168 | 82,666 | 31,774 | 34,125 | −0.6% |
+| RUN_Q8 | 125 | 64 | 125 | 19,612 | 19,737 | 25 | 17,625 | +0.6% |
+| RUN_Q8 | 64 | 125 | 125 | 12,035 | 12,160 | 41 | 10,000 | +1.0% |
+
+- M = 128、K = 512：每個 token 的 COMPUTE 從 527 變 273 cycles。
+- M = 32、K = 2048：COMPUTE 一樣少一半，但一個 token 的 B 有 512 個 beat，算只要 273 cycles，變成在等 B，LOAD_B 從 526 變 31,774，RUN 幾乎沒變。這部分由 Opt D 處理（第 20 節）。
+- K = 64、125 的 BMM 每列只有一個 entry，不 pack，每個 token 多 1 cycle 的 latency，一個 RUN 多 125 cycles。`NPU_tb` 裡 a_off ≠ 0 的 RUN case 也一樣。
+
+### 19.6 合成和板子
+
+- 完整 SoC post-route（60 MHz，`hw-v3` `e2ff4ce`）：WNS +0.537 ns、WHS +0.009 ns。最慢的還是 CPU 的 D-cache hit → instruction buffer，報表列出的 path 裡沒有 NPU 的。
+
+| 資源 | Opt B | Opt C |
+|---|---|---|
+| `dot_array` | 738 LUT、84 FF、149 DSP | 5,088 LUT、1,880 FF、128 DSP |
+| NPU | 8,723 LUT、4,913 FF、195 DSP | 13,097 LUT、6,685 FF、174 DSP |
+| 整個 SoC | 37,415 LUT（59.0%）、83 BRAM tile、199 DSP | 41,778 LUT（65.9%）、83 BRAM tile、178 DSP |
+
+- DSP 少了 21 個，LUT 多了約 4,350。目前推測 Opt B 的 adder tree 有一部分是用 DSP 裡的加法器做的；Opt C 的乘積要先拆成 lo、hi 兩個 field 才能相加，兩棵 tree 都只能放在 LUT 裡，現在每個 DSP 只做乘法。
+- 上板（2026-12-17，firmware 是 `integration-v3` 原本那一份，沒有重新 build）：5 筆都 PASS，logits 和之前一樣。每一筆 62.43M、61.10M、61.20M、61.33M、61.49M，sample 1–4 平均 66.83M → 61.28M（−5.55M，−8.3%），1.021 s。
+- FC 的 phase：COMPUTE 19.87M → 10.35M，LOAD_B 1.63M → 5.62M（K = 2048 的 tile 在等 B），NPU RUN 28.24M → 22.70M。
+
+## 20. v3 Opt D：A buffer 用到 128 KB（`NPU.v`、`gemm_engine.v`、`npu_api.cc`）
+
+一次 RUN 的 A 上限從 M × K4 ≤ 65536 改成 M × ceil(K / 128) ≤ 1024，K = 2048 的 FC 一個 tile 從 32 列變 64 列。指令、C 的結果不變，driver 的 tiling 跟著新的上限改。
+
+### 20.1 為什麼
+
+- Opt C 之後 FC 的 LOAD_B 從 1.63M 變 5.62M，主要是 FFN down（M × K = 512 × 2048）：一個 tile 只有 32 列，pack 之後每個 token 只要算 273 cycles，讀一個 token 的 B（2048 bytes，512 個 beat）比算還久。
+- tile 是 32 列，FFN down 一次呼叫要把 125 個 token 的 B 讀 16 次。tile 變 64 列，B 只要讀 8 次，每個 token 算 529 cycles，讀 B 就藏得住。
+- P = 128 時 A buffer 是 32 個 RAMB36 並排，每個 1K × 32 bits，一共 128 KB。舊的上限只用到 768 個 entries（65536 / 128 = 512，加上每列從新的 entry 開始最多多 256 個），用滿 1024 個不用多 BRAM。
+
+### 20.2 新的限制
+
+- M × ceil(K / 128) ≤ 1024：P = 128 時一列佔 ceil(K / 128) 個 entry。P 比較小時 A buffer 的深度是 131072 / P，一樣放得下。
+- 舊的限制下合法的形狀，新的限制下都合法（M ≤ 256 時 M × ceil(K / 128) ≤ M × K4 / 128 + M ≤ 768），所以舊的 firmware 可以直接在 Opt D 的 bitstream 上跑。
+- 反過來不行：新的 firmware 會送 64 列、K = 2048 的 tile，Opt C 以前的 bitstream 會回 `PARAM_ERR`。
+
+| 檔案 | 改了什麼 |
+|---|---|
+| `NPU.v` | 參數檢查改成 M × ceil(K / 128) ≤ 1024 |
+| `gemm_engine.v` | `A_DEPTH` = 131072 / P（P = 128 時 1024），LOAD_A 的 byte 數改成 18 bits |
+| `axi_read_engine.v` | 長度改成 18 bits，一次最多讀 131072 bytes |
+| `ln_engine.v` | 長度接 18 bits，LN 讀的長度不變 |
+| `npu_cmd.h` | `NPU_A_BUF_CHUNKS`（1024）、`NPU_A_BUF_BYTES`（131072）、`NPU_A_MAX_ROWS(K)` |
+| `npu_api.cc` | Mc = min(M, 256, `NPU_A_MAX_ROWS(K)`)，`g_Apad` 跟著變 128 KB |
+| `npu_emu.cc` | C model 的參數檢查和 `NPU.v` 一樣 |
+
+每筆 inference 的 RUN 數從 517 變 323（7.1）：K = 512 的 FC 每個 tile 128 → 256 列，FFN down 32 → 64 列。
+
+### 20.3 驗證和 simulation 的 cycle 數
+
+- `run_v2_sim.sh` 全部 PASS：
+  - `axi_read_engine_tb` 577 次讀，長度加了 65536、131068、131072 bytes，最長的讀也測了 AXI 錯誤。
+  - `NPU_tb`（P = 128）561 次 RUN，其中 33 次 pack，C 每個 byte 都和 C model 一樣。新的邊界：64 × 2048、256 × 512、204 × 513、255 × 384 合法；65 × 2048、129 × 1024、205 × 513 回 `PARAM_ERR`，沒有發 AXI request，C 沒被改到。
+  - `ln_tb` PASS；Verilator lint 沒有 warning（整個 NPU，和 `gemm_engine` 單獨在 P = 4、32、64、128）。
+- `NPU_EMU_P=128 bash project_tests/run_host_test.sh`：model test 1,141 / 1,141、host test 783 / 783、fast ops 5,280 / 5,280、q8 example 371 / 371，15 個 mutant 全部抓到。`host_test` 檢查每種形狀的 RUN 數和 7.1 的表一樣。
+- 合進 `integration-v3` 以後的 host model：golden 5/5，和 Opt D 之前的 `integration-v3` 比 400 筆隨機輸入（`compare_random.sh`，seed 1、7），logits 每個 bit 都一樣。
+
+BERT 大小的 tile（RUN_Q8，N = 125，和 19.5 一樣的 memory model）：
+
+| | Opt C：兩個 tile | Opt D：一個 tile | Opt D 的 LOAD_A | Opt D 的 LOAD_B | Opt D 的 COMPUTE | 差 |
+|---|---|---|---|---|---|---|
+| FFN down，64 × 2048 | 2 × 82,666 = 165,332 | 100,162 | 33,483 | 526 | 66,125 | −39.4% |
+| Q/K/V/O、FFN up，256 × 512 | 2 × 51,149 = 102,298 | 100,013 | 33,675 | 137 | 66,125 | −2.2% |
+
+- FFN down：每個 token 算 32 × 16 + 17 = 529 cycles，讀 B 的 512 個 beat 藏得住，LOAD_B 只剩第一個 token 的 526。
+- K = 512 的 tile 本來就沒有在等 B，只少了第二個 tile 的第一個 token 和每個 token 固定的幾個 cycle。
+
+### 20.4 合成和板子
+
+- 完整 SoC post-route（60 MHz，`hw-v3` `75fdbcc`）：WNS +0.246 ns、WHS +0.009 ns。最慢的是 reset 的 recovery path：`cpu_psr` → CPU register file 的 async clear，0 層 logic，94% 是 routing（Opt A、Opt B 最慢的也是這種 path）。不是 reset 的最慢 path 是 CPU 的 `m_EX_MEM` → instruction queue 的 CE，+0.575 ns。報表列出的 path 裡沒有 NPU 的。
+- 資源：A buffer 還是 32 個 RAMB36，整個 SoC 83 個 BRAM tile 不變。LUT 41,778 → 41,831，DSP 178 → 177。
+- 上板（2026-12-17，firmware 是 `integration-v3` `709b237`）：5 筆都 PASS。每一筆 57.73M、56.40M、56.51M、56.65M、56.83M，sample 1–4 平均 61.28M → 56.60M（−4.68M，−7.6%），0.943 s。
+- FC：RUN 389 → 243 次，LOAD_B 5.62M → 1.28M，COMPUTE 10.35M → 10.08M，LOAD_A 6.68M → 6.67M，NPU RUN 22.70M → 18.07M。事先估約少 4.5M。
