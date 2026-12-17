@@ -1473,7 +1473,24 @@ Opt E 上板的 profile（sample 0）：FC 的 NPU RUN 18.07M，其中 LOAD_A 6.
 
 - `NPU_tb` 只跑 prefetch 的 case：96 次 RUN（45 次 hit）、1,673 個 CUSTOM-0 指令、7,699 個 AR、267 個 AW burst，PASS。
 - `run_v2_sim.sh` 全部 PASS：`NPU_tb` 676 次 RUN（C model 的 case 有 RUN 73 + 32 個、RUN_Q8 118 + 24 個，70 個 pack，40 次 prefetch hit）、11,600 個 CUSTOM-0 指令（含 5,394 個 `READ_CNT`）、28,903 個 AR、6,411 個 AW burst。`ln_tb` 139 個 case、`sm_tb` 132 個 case、`dot_array_tb`（P = 4、32、64、128）、`axi_read_engine_tb`、`axi_write_engine_tb`、`requant_unit_tb` 都 PASS，整個 NPU 的 Verilator lint 沒有 warning。
-- 合成（60 MHz）：WNS +0.228 ns、WHS +0.011 ns，LUT 46,411（73.2%）、FF 41,479（32.7%）、BRAM 115（85.2%）、DSP 199（82.9%）。上板結果待補。
+- 合成（60 MHz，`hw-v3` `e8efc18`）：WNS +0.228 ns、WHS +0.011 ns，最慢的是 reset 的 recovery path（`cpu_psr` → CPU register file 的 async clear）。LUT 46,411（73.2%）、FF 41,479（32.7%）、BRAM 115（85.2%）、DSP 199（82.9%）。
+
+### 23.6 上板
+
+2026-12-18，bitstream 是 `hw-v3` `e8efc18`（含 Opt F），firmware 是 `integration-v3` `e79f7aa`（Opt F、Opt G 的 driver）。Opt F 沒有單獨上板，下面是兩個一起的結果。選單 `t` 五筆都 PASS。
+
+| | Opt E | Opt F + G | 差 |
+|---|---|---|---|
+| sample 0 | 39.38M | 32.03M | −7.34M |
+| sample 1–4 平均 | 38.21M | 29.86M | −8.34M（−21.8%） |
+| 每筆時間（60 MHz） | 0.637 s | 0.498 s | −0.139 s |
+| 五筆一共 | 3,203 ms | 2,524 ms | |
+
+profile（sample 0，29.83M）：
+- BATCH_MATMUL 7.28M → 1.65M：V FC 直接寫出 Vᵀ、每個 BMM 只做一次 `out_prepare`（Opt F）。`npu_stats.bmm` 2.38M → 1.41M，cbo 的 line 從 52K + 119K 變成 8K + 22K。
+- FULLY_CONNECTED 20.39M → 18.01M：NPU 的 `load_a` 6.67M → 4.83M（187 次 RUN 裡 149 次有 prefetch），`load_b` 1.29M → 0.96M。
+- MUL（8 組 ATTN）2.04M → 1.75M，ADD（17 組 LN_NPU）7.35M → 7.36M 不變。
+- Log 在 integration 資料夾的 `Platform/build/board_logs/20261218-011626_optG.log`。
 - host（`run_host_test.sh`，`NPU_EMU_P=128`）：model test 1281/1281、host test 865/865、fast ops 5620/5620、q8 371/371，ASan/UBSan 沒有錯，20 個 mutant 都抓到。
 
 ## 24. v3 Opt H：一條指令 clean / inval 一整段（CPU 的 `dcache_pro.v`、`MEM.v`、`Control.v`）
@@ -1524,7 +1541,22 @@ Opt E 上板的 profile（sample 0）：一筆 inference 的 cbo 有 FC 108K + 1
 - host 端 cbo 本來就是空的，所以 host model 和 host test 不受影響。`run_host_test.sh`（`NPU_EMU_P=128`）：model test 1281/1281、host test 865/865、fast ops 5620/5620、q8 371/371，ASan/UBSan 沒有錯，20 個 mutant 都抓到，`npu_stats` 的 line 數和 Opt G 一樣。
 - rv32 `make sw_build` 沒有 warning；`npu_api.o` 裡每一處都是 `.word 0x00b5002b`（clean）或 `0x00b5202b`（inval）後面接 `lw zero, 0(sp)`。
 
-（合成和上板結果待補）
+### 24.6 合成和上板
+
+Opt H 和 Opt I 一起合成、一起上板（`hw-v3` `31abf31`，firmware 是 `integration-v3` `eddfcf5`），總數見第 25.7 節。
+
+- 合成（60 MHz）：WNS +0.044 ns、WHS +0.013 ns。最慢的 path 是 CPU 的 `m_EX_MEM` 的 `mem_ctrl` → D-cache 的 stall → instruction queue 的 CE，就是第 18 節提到的那條。Opt H 在這條 path 上多了一個 `mem_ctrl` 的解碼，slack 從 Opt D 的 +0.575 ns 變成 +0.044 ns，60 MHz 還是有過。
+- 上板 profile（sample 0）：cbo 的 line 數和 Opt G 一樣，每個 line 的 cycle 變少：
+
+| | Opt G | Opt H + I |
+|---|---|---|
+| FC 的 `cycles − run`（cbo 和 driver） | 2.02M | 0.14M |
+| LN setup（clean in1、in2、γ、β） | 0.65M | 0.09M |
+| LN out（`out_prepare`） | 0.28M | 0.02M |
+| BMM 的 `cycles − run` | 0.24M | 0.10M |
+| softmax 的 `cycles − run` | 0.14M | 0.05M |
+
+加起來約 −2.9M（預估是 3.4M）。
 
 ## 25. v3 Opt I：LayerNorm 每一列的 MEAN、VAR 在 NPU 量化（`ln_engine.v`）
 
@@ -1576,5 +1608,19 @@ OK = dist > margin 而且 −2^16 < fl < 2^16，Q = clamp(fl + zp, −128, 127)
 - `fusion.cc`：`ln_rs_of_sum` 拆成 `ln_rs_of_var`（memo）加上 `mean_quant`。`run_ln_npu` 把兩個 `MeanQuant` 的 k、b、zp 放進 job。
 - `npu_use_ln_mq = false` 時每一列都由 CPU 算（舊的 bitstream 用這個）。
 
-（合成和上板結果待補）
+### 25.7 合成和上板
+
+- 合成（60 MHz，`hw-v3` `31abf31`，含 Opt H）：timing 見第 24.6 節。`ln_engine` LUT 4,069 → 4,793、FF 3,216 → 3,637、DSP 40 → 43。整個 SoC LUT 46,411 → 47,799（75.4%），FF 41,479 → 41,978，DSP 199 → 202（84.2%），BRAM 115 不變。
+- 上板（2026-12-18，firmware 是 `integration-v3` `eddfcf5`）：選單 `t` 五筆都 PASS。
+
+| | Opt G | Opt H + I | 差 |
+|---|---|---|---|
+| sample 0 | 32.03M | 27.22M | −4.81M |
+| sample 1–4 平均 | 29.86M | 25.12M | −4.75M（−15.9%） |
+| 每筆時間（60 MHz） | 0.498 s | 0.419 s | −0.079 s |
+| 五筆一共 | 2,524 ms | 2,128 ms | |
+
+- Opt I 的部分（sample 0 profile）：LN 的 `rows` 2.42M → 0.64M（−1.78M）。3,754 列裡 CPU 補 269 列，和 host model 一樣。NPU 跑 LN 的時間 3.50M → 3.52M。
+- profile（sample 0，24.83M）：FULLY_CONNECTED 15.92M（64%）、ADD（17 組 LN_NPU）4.76M（19%）、MUL 1.67M、BATCH_MATMUL 1.39M、其他 0.99M。FC 裡 NPU 的 compute 10.02M、`load_a` 4.78M。
+- Log 在 integration 資料夾的 `Platform/build/board_logs/20261218-020614_optHI.log`。
 

@@ -45,5 +45,7 @@ row, so the result does not depend on Q or K.
 (128 MACs per cycle) the full SoC misses timing at 65 MHz: the failing path is
 inside the CPU (D-cache hit -> stall -> instruction buffer), not in the NPU.
 At 60 MHz the post-route WNS is +0.103 ns with v3 Opt B, +0.246 ns with
-v3 Opt D and +0.245 ns with the current NPU (v3 Opt E). Details:
-`Platform/sw/project/NPU_README.md` sections 18–21.
+v3 Opt D, +0.245 ns with v3 Opt E, +0.228 ns with v3 Opt G and +0.044 ns with
+the current design (v3 Opt I). The worst path is again that CPU path; the
+cbo range instruction of v3 Opt H added one decode on it. Details:
+`Platform/sw/project/NPU_README.md` sections 18–25.

@@ -22,6 +22,8 @@
 | v3 Opt C | FC 一個 DSP 同時算兩列：a_off = 0 時兩列權重放進同一個 A port，由 hardware 判斷，driver 不變 | 0.061G | 0.032G | 0.029G | 上板 5/5 PASS（`hw-v3` `e2ff4ce`，firmware 是 `integration-v3`），完整 SoC post-route（60 MHz）WNS +0.537 ns |
 | v3 Opt D | A buffer 用到 128 KB：M × ceil(K/128) ≤ 1024，FFN down 一個 tile 從 32 列變 64 列，driver 的 tiling 跟著改 | 0.057G | 0.028G | 0.029G | 上板 5/5 PASS（`hw-v3` `75fdbcc`，firmware 是 `integration-v3` `709b237`），完整 SoC post-route（60 MHz）WNS +0.246 ns |
 | v3 Opt E | attention 的 softmax 搬進 NPU（funct7 = 4）：MUL、mask ADD、ADD 疊成的 LUT 和 softmax 一起算，結果直接寫成下一個 BMM 的排列 | 0.038G | 0.028G | 0.010G | 上板 5/5 PASS（`hw-v3` `05d03dd`，firmware 是 `integration-v3` `23c4c36`），完整 SoC post-route（60 MHz）WNS +0.245 ns |
+| v3 Opt F + Opt G | Opt F：bias 照 vector 索引，V FC 直接寫出 Vᵀ；Opt G：算的時候先把下一個 A tile 讀進另一個 A bank（funct7 = 8） | 0.030G | 0.020G | 0.010G | 上板 5/5 PASS（`hw-v3` `e8efc18`，firmware 是 `integration-v3` `e79f7aa`），完整 SoC post-route（60 MHz）WNS +0.228 ns |
+| v3 Opt H + Opt I | Opt H：CPU 一條指令 clean / inval 一整段（custom-1），D-cache 一個 cycle 掃一個 set；Opt I：LayerNorm 每一列的 MEAN、VAR 在 NPU 量化，CPU 只補判斷不了的列 | 0.025G | 0.017G | 0.008G | 上板 5/5 PASS（`hw-v3` `31abf31`，firmware 是 `integration-v3` `eddfcf5`），完整 SoC post-route（60 MHz）WNS +0.044 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -29,7 +31,7 @@ v3 Opt A、Opt B 那兩列是在沒有 2c 的 firmware（和 Opt 5 一樣）上�
 
 v3 Opt B 起 clock 是 60 MHz，之前都是 65 MHz。表裡是 cycles，換成時間要用各自的 clock。
 
-v3 Opt C、Opt D、Opt E 三列用的是 `integration-v3` 的 firmware（`hw-v3` 加上張睿承的 `sw-v3`），Opt C 之前同一份 firmware 在 Opt B 的 bitstream 上是 66.83M。
+v3 Opt C 之後的列用的都是 `integration-v3` 的 firmware（`hw-v3` 加上張睿承的 `sw-v3`），Opt C 之前同一份 firmware 在 Opt B 的 bitstream 上是 66.83M。
 
 Opt 3 的兩列是張睿承用 Opt 3 的 bitstream 上板量的，total 是選單 `t` 五筆的平均（`Platform/sw/project/NPU_README.md` 第 13.8 節）。Opt 3 + fusion 的 FC + BMM 和其他 op 是 2026-12-12 在劉冠璘的板子上跑 sample 0 profile 量的（467.85M），同一塊板子 `t` 五筆平均 471.66M，比張睿承量的多 0.5%。Driver 和 fusion 都是張睿承的 software，見下面 Opt 3 一節。
 
@@ -801,6 +803,44 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - 現在 FC 佔一半以上。FC 裡 NPU 沒在算的主要是 LOAD_A 6.67M。
 - Log 在 integration 資料夾的 `Platform/build/board_logs/20261217-181325_optE.log`，profile 在 `Platform/build/profiles/`，都不在 git 裡。
 
+## v3 Opt F + Opt G：Vᵀ、A prefetch
+
+細節在 `Platform/sw/project/NPU_README.md` 第 22、23 節。
+
+- Opt F：`SET_BIAS` rs2 = 1 時 bias 照 vector 索引（bias[n]，N ≤ 512），V FC 可以反過來跑，直接寫出下一個 BMM 要的 Vᵀ；每個 BMM 只做一次 `out_prepare`。FC 和 BMM 的 RUN 從 323 次變成 267 次。
+- Opt G：funct7 = 8 的 `SET_PF` 在 RUN 的同時把下一個 A tile 讀進另一個 128 KB 的 A bank（多 32 個 RAMB36），和讀 B 共用 `axi_read_engine`，B 優先。
+- 合成（60 MHz，`hw-v3` `e8efc18`）：WNS +0.228 ns、WHS +0.011 ns，LUT 46,411（73.2%）、BRAM 115（85.2%）、DSP 199。
+
+**上板（2026-12-18）：** firmware 是 `integration-v3` `e79f7aa`，五筆都 PASS。
+
+| | Opt E | Opt F + G | 差 |
+|---|---|---|---|
+| sample 1–4 平均 | 38.21M | 29.86M | −8.34M（−21.8%） |
+| 每筆時間（60 MHz） | 0.637 s | 0.498 s | −0.139 s |
+| 五筆一共 | 3,203 ms | 2,524 ms | |
+
+profile（sample 0，29.83M）：BATCH_MATMUL 7.28M → 1.65M，FULLY_CONNECTED 20.39M → 18.01M（NPU `load_a` 6.67M → 4.83M），MUL 2.04M → 1.75M，ADD（LN）7.36M 不變。
+
+## v3 Opt H + Opt I：cbo range 指令、LayerNorm 的 MEAN 和 VAR 在 NPU 量化
+
+細節在 `Platform/sw/project/NPU_README.md` 第 24、25 節。
+
+- Opt H：CPU 多一條 custom-1 指令（funct3 0 clean、1 或 3 flush、2 inval，rs1 = 開頭、rs2 = 結尾），D-cache 最多掃 512 個 set，一個 cycle 一個 set，取代每個 line 一條 `cbo`（約 10 cycles）。driver 的 `cache_clean`、`cache_inval`、`out_prepare` 改用這條指令。
+- Opt I：pass 1、pass 2 最後 NPU 用 `mean_quant` 的 Q32 判斷把每一列的 S 量化成 MEAN、VAR，OK 的結果和 TFLM 的 float MEAN 一樣（證明在 NPU_README 第 25.3 節），一列 5 cycles。CPU 只補離 .5 邊界太近的列。
+- 合成（60 MHz，`hw-v3` `31abf31`）：WNS +0.044 ns（CPU 的 `m_EX_MEM` → instruction queue 的 CE，Opt H 多了一個解碼）、WHS +0.013 ns，LUT 47,799（75.4%）、BRAM 115、DSP 202。
+
+**上板（2026-12-18）：** firmware 是 `integration-v3` `eddfcf5`，五筆都 PASS。
+
+| | Opt F + G | Opt H + I | 差 |
+|---|---|---|---|
+| sample 1–4 平均 | 29.86M | 25.12M | −4.75M（−15.9%） |
+| 每筆時間（60 MHz） | 0.498 s | 0.419 s | −0.079 s |
+| 五筆一共 | 2,524 ms | 2,128 ms | |
+
+- Opt H 約 −2.9M：cbo 的 line 數不變，FC 的 cbo 時間 2.02M → 0.14M，LN 的 setup 和 out 0.93M → 0.11M，BMM 和 softmax 一共少 0.22M。
+- Opt I 約 −1.78M：LN 每一列的 CPU 時間 2.42M → 0.64M，3,754 列裡 CPU 只補 269 列。
+- profile（sample 0，24.83M）：FULLY_CONNECTED 15.92M（64%，NPU compute 10.02M、`load_a` 4.78M）、ADD（LN）4.76M、MUL 1.67M、BATCH_MATMUL 1.39M。
+
 ---
 
 ## 怎麼重現
@@ -815,6 +855,8 @@ cd Platform/sw && NPU_EMU_P=128 bash project_tests/run_host_test.sh  # 同上，
 # Opt 3：run_v2_sim.sh 已經包含 requant_unit_tb 和 RUN_Q8 的測資；host test 的 npu_model_test 和 q8_example_test 包含 RUN_Q8
 # Opt 5：run_v2_sim.sh 已經包含 ln_tb 和 gen_ln_vectors 的測資；host test 的 npu_model_test 包含 LayerNorm
 # v3 Opt E：run_v2_sim.sh 已經包含 sm_tb 和 gen_sm_vectors 的測資（gen_sm_vectors 要 tflite-micro 的 header）
+# v3 Opt I：run_v2_sim.sh 的 ln_tb 包含 NPU 量化 MEAN、VAR 的 case；host test 的 npu_model_test 和 TFLM 比
+cd Platform/hw && bash tb/run_cbo_eq.sh                              # v3 Opt H：cbo range 指令和每個 line 一條 cbo 的等價檢查
 cd Platform && make sw_build -j12                                    # 先產生 host model 要用的 TFLM tree（套好 tflm_patches）
 cd Platform/sw && make -C project_tests/host_model -j12 HOST_DEFINES=-DNPU_SW_EMU=1 && ../build/sw/host/host_model --golden
 cd Platform/sw && bash project_tests/host_model/compare_random.sh REF_BIN NEW_BIN 200   # 兩個 build 的 logits 每個 bit 都要一樣
