@@ -1522,6 +1522,10 @@ V FC：`V[t][f] = requant(Σ_k (x[t][k] + in_off)(W[f][k] + w_off) + bias[f])`�
 - `g_vt` 和 `g_staged` 平常不留 cache line：第一次用的時候整塊 drop 一次，之後 CPU 讀完就 drop，所以 NPU 寫之前不用 `out_prepare`。
 - host model：golden 5/5，logits 和 Opt E 一樣；`compare_random.sh` 400 筆隨機輸入（seed 1、7）每個 bit 都一樣。一筆 inference 的 RUN 323 → 267 次，BATCH_MATMUL 的 A 複製 64 → 0 次。
 
+### 22.6 驗證
+
+- `run_v2_sim.sh` 全部 PASS：`NPU_tb` 585 次 RUN，C model 的 case 有 RUN 73 + 32 個、RUN_Q8 118 + 24 個（status 0 + status 2），其中 40 個 pack；9,929 個 CUSTOM-0 指令（含 4,666 個 `READ_CNT`），21,037 個 AR、6,192 個 AW burst。`ln_tb` 139 個 case、`sm_tb` 132 個 case、`dot_array_tb`（P = 4、32、64、128）、`axi_read_engine_tb`、`axi_write_engine_tb`、`requant_unit_tb` 都 PASS，整個 NPU 的 Verilator lint 沒有 warning。
+
 ## 23. v3 Opt G：A prefetch（funct7 = 8，`gemm_engine.v`、`NPU.v`）
 
 `SET_PF` 告訴 NPU 下一個 A tile 的位址和列數。下一筆 RUN 讀 B、算、寫回的同時，把這個 tile 讀進另一個 A bank；再下一筆 RUN 的 A 是這個 tile 時就不讀 A，LOAD_A 只剩 bias。
@@ -1559,7 +1563,6 @@ Opt E 上板的 profile（sample 0）：FC 的 NPU RUN 18.07M，其中 LOAD_A 6.
 - hit 時 IDLE 直接進 TOKENS（有 bias 時先讀 bias），不經過 A_START、A_RUN。
 - `NPU.v`：`SET_PF` 的兩個 32-bit register、參數檢查。RUN 回 status 2 時馬上把 rs1 清成 0；參數合法時等 `gemm_engine` 收下這筆 command（下一個 cycle）才清。
 
-
 ### 23.4 Driver（`integration-v3`）
 
 - `matrix_times_vectors`（`npu_api.cc`）：每筆 RUN 前送 `SET_PF`，指向同一個 chunk 的下一個 tile，或下一個 chunk 的第 0 個 tile。A 在呼叫一開始就 clean 過，呼叫期間不會改。`copy_a` 時不送（`g_Apad` 每個 tile 都會重寫）。最後一筆 RUN 不送，所以呼叫結束之後 NPU 不會留記錄。
@@ -1567,3 +1570,60 @@ Opt E 上板的 profile（sample 0）：FC 的 NPU RUN 18.07M，其中 LOAD_A 6.
 - `npu_use_pf = false` 可以關掉做 A/B，`npu_stats.*.prefetches` 是送了幾次。
 - host model（C model，P = 128）：一筆 inference 送 205 次 `SET_PF`（FC 149、BATCH_MATMUL 56）。LOAD_A 的理想 beats（C model 不算 prefetch 讀的部分）FC 5,205,760 → 1,011,456，BATCH_MATMUL 163,072 → 48,384。golden 5/5，`compare_random.sh` 400 筆隨機輸入（seed 1、7）和 Opt F 每個 bit 都一樣。
 - `host_test`：多個 tile 的 FC（FFN up、FFN down、Q/K heads、N = 1、最後一個 tile 比較短）只有第 0 個 tile 讀 A；權重改掉再呼叫一次，結果是新的權重算的（C model hit 時用的是 prefetch 當下的內容，所以留下的記錄會被抓到）；BERT 的 probs × V^T 8 個 head 送 7 次。
+
+### 23.5 驗證
+
+- `NPU_tb` 只跑 prefetch 的 case：96 次 RUN（45 次 hit）、1,673 個 CUSTOM-0 指令、7,699 個 AR、267 個 AW burst，PASS。
+- `run_v2_sim.sh` 全部跑一次：（結果待補）
+- host（`run_host_test.sh`，`NPU_EMU_P=128`）：model test 1281/1281、host test 865/865、fast ops 5620/5620、q8 371/371，ASan/UBSan 沒有錯，20 個 mutant 都抓到。
+
+## 24. v3 Opt H：一條指令 clean / inval 一整段（CPU 的 `dcache_pro.v`、`MEM.v`、`Control.v`）
+
+NPU 讀寫 memory 之前，driver 要把那一段的 cache line 寫回或丟掉（第 12.5 節）。原本每個 line 一條 `cbo.clean` / `cbo.inval`，走 LSU 和 MMU 的 slow path。這一節加一條 CPU 指令，D-cache 自己掃過那一段用到的 set，一個 cycle 一個 set。
+
+### 24.1 為什麼
+
+Opt E 上板的 profile（sample 0）：一筆 inference 的 cbo 有 FC 108K + 108K、BATCH_MATMUL 52K + 119K、LayerNorm 58K + 30K、softmax 8K + 28K 個 line（clean + inval）。LayerNorm 的 out phase 只有 `out_prepare`，0.28M cycles 做 30K 個 inval，一個 line 約 9.3 cycles；setup phase 0.65M cycles 做 58K 個 clean，一個 line 約 11 cycles。Opt F 之後 BATCH_MATMUL 剩約 8K + 22K、softmax 約 8K + 0（host model），合計還有約 34 萬個 line，目前推測約 3.4M cycles。
+
+### 24.2 指令（custom-1，opcode `0101011`，R-type）
+
+| funct3 | 動作 |
+|---|---|
+| 0 | clean：寫回範圍內 dirty 的 line，line 留著 |
+| 1、3 | flush：寫回範圍內 dirty 的 line，再把範圍內的 line 丟掉 |
+| 2 | inval：範圍內的 line 直接丟掉（dirty 的內容不寫回，和 `cbo.inval` 一樣） |
+
+- funct7 = 0、rd = 0。rs1 = 第一個 byte，rs2 = 最後一個 byte 的下一個。範圍是和 [rs1, rs2) 有重疊的每一條 line，也就是 line address `rs1 / 32` 到 `ceil(rs2 / 32) − 1`。rs2 ≤ rs1 時什麼都不做。
+- inval 也會丟掉頭尾只有一部分在範圍內的 line，所以 inval 只用在對齊的範圍（和每個 line 一條 `cbo.inval` 一樣）。
+- 指令做完才算完成（和 fence.i 一樣是 blocking 的 mem op），下一個 mem op 要等它。driver 在後面接一條 `lw zero, 0(sp)`：這條 load 要等 walk 做完才會開始，後面的指令（例如 NPU 的指令）又排在這條 load 後面，所以 NPU 一定看到寫回之後的 memory。
+- 沒有 Opt H 的 CPU 不認得這條指令，所以用了它的 firmware 只能在 Opt H 的 bitstream 上跑。`npu_use_cbo_range = false` 時 driver 照舊每個 line 一條 cbo，任何 bitstream 都能跑。
+
+### 24.3 Hardware
+
+- `Control.v`：decode 這條指令，`mem_ctrl` = `4'b1110`（bit 2:1 = 11，和 fence.i 一樣算 mem op，不寫 register）。
+- `MEM.v`：dispatch 時存下 `lo = rs1[31:5]`、`hi = (rs2 + 31) >> 5`（28 bits）和 funct3 解出的 write back、invalidate 兩個 bit，送一個 level 的 request 給 `dcache_pro`，等到和 fence.i 共用的 `clean_done` 才完成。這條指令不經過 LSU。
+- `dcache_pro.v`：沿用 fence.i 的 walk（`CL_SCAN` → `CL_WM` → `CL_WMEND`）。range 時 walk 從 `lo` 的 set 開始，做 `min(hi − lo, 512)` 個 set（index 到 511 之後繞回 0）。每個 set 兩個 way 的 `{tag, set}` 和 [lo, hi) 比較；在範圍內、dirty、要寫回的 line 照 fence.i 的方式寫回再清 dirty，同一個 set 重新看一次；沒有要寫回的 line 時，要 invalidate 就在這個 cycle 把範圍內的 line 的 valid、dirty 清掉，換下一個 set。`hi ≤ lo` 時直接回 done。fence.i 走同一段 logic，範圍是整個 cache、只寫回。
+- Cycles：dispatch 到完成約 `min(line 數, 512) + 3`，加上寫回的 line。一個 4,000 個 line 的 activation 從約 40K cycles 變成約 520 cycles。
+
+### 24.4 驗證（`tb/run_cbo_eq.sh`）
+
+從 git 取出改之前（`e8efc18`）的 `Backend_top`、`Decode`、`Control`、`MEM`、`dcache_pro`，module 名稱加上 `_old`：
+
+- `tb/cbo_eq_tb.v`：從 `tb/ras_eq_tb.v` 改來。新舊兩個 `Backend_top` 吃同樣的隨機指令和 bus 回應（包括 fence.i、`cbo.*`、NPU 指令、隨機的 32-bit word，只是不產生這條新指令的 encoding），每個 cycle 比對所有輸出，每 1000 cycles 比對 register file。
+- `tb/cbo_range_tb.v`：同一串隨機操作做成兩個程式，舊的 CPU 每個 line 一條 cbo，新的 CPU 用這條指令。操作有 sw / sb、連續寫一整段（兩個 way 都 dirty）、lw（累加到一個 register）、三種 cbo、fence.i、整個 cache 的 clean（舊的用 fence.i）、NPU 指令（tb 在 `NPU_start` 時直接改 memory，模擬 NPU 寫入）。兩邊各自有 memory 和隨機延遲，跑完 memory 和 register 要一樣。範圍有空的、一兩個 line、剛好 512、超過 512、set index 繞回 0、頭尾不對齊。另外檢查 NPU 指令開始時 walk 已經做完。
+
+`bash tb/run_cbo_eq.sh 4 300000 300` 和另外 6 個 seed 的 `cbo_range_tb`（各 300 個操作）都 PASS：
+
+- `cbo_eq_tb`：4 個 seed × 300,000 cycles，每個 seed 約 320 次 fence.i 的 walk、9,800–15,600 個 `cbo.*`、約 950 個 NPU 指令，輸出和 register file 都一樣。
+- `cbo_range_tb`：10 個 seed 一共 699 條 range 指令（233,484 個 line），其中 47 個空的、207 個超過 512 個 line、35 個 set index 繞回 0、555 個頭尾不對齊，另外 69 次整個 cache 的 clean、270 次 NPU 寫入。兩邊寫回 memory 的 line 數都一樣（共 15,261 個），最後的 memory 和 register 都一樣。一條 range 指令從 dispatch 到完成最長 3,416 cycles（含寫回）。
+- 每個 seed 的舊程式約 45,000–67,000 條指令，新程式約 2,700–5,800 條。
+- `verilator --lint-only -Wall`（`Backend_top`）：多出來的 warning 只有 `range_end_p31[4:0]` 沒用到。
+
+### 24.5 Driver（`integration-v3`）
+
+- `npu_api.cc`：`cache_clean`、`cache_inval` 一次送一條，`out_prepare` 中間完整的 line 一條 inval（頭尾不完整的 line 照舊 `cbo.clean`）。`out_finish` 只有頭尾兩個 line，照舊。`npu_stats` 的 `clean_lines` / `inval_lines` 照舊算 line 數。
+- host 端 cbo 本來就是空的，所以 host model 和 host test 不受影響。`run_host_test.sh`（`NPU_EMU_P=128`）：model test 1281/1281、host test 865/865、fast ops 5620/5620、q8 371/371，ASan/UBSan 沒有錯，20 個 mutant 都抓到，`npu_stats` 的 line 數和 Opt G 一樣。
+- rv32 `make sw_build` 沒有 warning；`npu_api.o` 裡每一處都是 `.word 0x00b5002b`（clean）或 `0x00b5202b`（inval）後面接 `lw zero, 0(sp)`。
+
+（合成和上板結果待補）
+

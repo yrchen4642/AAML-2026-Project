@@ -42,6 +42,13 @@ module dcache_pro(
 	input writeback_i,
 	input clean_all_i,       // fence.i: write back every dirty line (level, held until clean_done_o)
 	output clean_done_o,     // one-cycle pulse when the whole-cache writeback walk has finished
+	// v3 Opt H, cbo range: the same walk over the sets of the lines [range_lo_i, range_hi_i)
+	// (at most 512 sets, starting at range_lo_i's set). Level, held until clean_done_o.
+	input range_i,
+	input [26:0] range_lo_i,  // line address (byte address / 32) of the first line
+	input [27:0] range_hi_i,  // one past the last line
+	input range_wb_i,         // write back the dirty lines in the range
+	input range_inv_i,        // invalidate the lines in the range (after the write back)
 	
 	// mem interface //
 	output reg [31:0] mem_addr,
@@ -134,33 +141,51 @@ module dcache_pro(
 	parameter CL_SCAN = 7;      // fence.i walk: look for a dirty way at walk_idx
 	parameter CL_WM = 8;        // fence.i walk: write that line to memory
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
-	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
+	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean (cbo range: all its sets done)
 
     reg [3:0]cs, ns;
 
-	// fence.i whole-cache writeback walk state
+	// fence.i whole-cache writeback walk state (also the cbo range walk, v3 Opt H)
 	reg [8:0]walk_idx;
+	reg [8:0]walk_cnt;   // sets done
+	reg [8:0]walk_last;  // sets to do - 1
 	reg walk_way;
 	reg [17:0]walk_tag;
-	wire walk_dty0 = vld_0 & dty_0;
-	wire walk_dty1 = vld_1 & dty_1;
+	// cbo range: lines of the walked set inside [range_lo_i, range_hi_i); fence.i: every line
+	wire [27:0] walk_line0 = {1'b0, tag_0, walk_idx};
+	wire [27:0] walk_line1 = {1'b0, tag_1, walk_idx};
+	wire walk_in0 = vld_0 & (~range_i | ((walk_line0 >= {1'b0, range_lo_i}) & (walk_line0 < range_hi_i)));
+	wire walk_in1 = vld_1 & (~range_i | ((walk_line1 >= {1'b0, range_lo_i}) & (walk_line1 < range_hi_i)));
+	wire walk_wb_en = ~range_i | range_wb_i;
+	wire walk_dty0 = walk_in0 & dty_0 & walk_wb_en;
+	wire walk_dty1 = walk_in1 & dty_1 & walk_wb_en;
+	wire walk_inv = range_i & range_inv_i;
+	wire [27:0] range_len = range_hi_i - {1'b0, range_lo_i};
+	wire range_empty = (range_hi_i <= {1'b0, range_lo_i});
 	assign clean_done_o = (cs == CL_DONE);
 
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin
 			walk_idx <= 0;
+			walk_cnt <= 0;
+			walk_last <= 0;
 			walk_way <= 0;
 			walk_tag <= 0;
 		end
-		else if(cs == IDLE)
-			walk_idx <= 0;
+		else if(cs == IDLE)begin
+			walk_idx <= range_i ? range_lo_i[8:0] : 9'd0;
+			walk_cnt <= 0;
+			walk_last <= (range_i & (range_len[27:9] == 0)) ? range_len[8:0] - 9'd1 : 9'd511;
+		end
 		else if(cs == CL_SCAN)begin
 			if(walk_dty0 | walk_dty1)begin
 				walk_way <= ~walk_dty0;
 				walk_tag <= walk_dty0 ? tag_0 : tag_1;
 			end
-			else
+			else begin
 				walk_idx <= walk_idx + 1;
+				walk_cnt <= walk_cnt + 1;
+			end
 		end
 	end
     //reg skip_wb;
@@ -207,8 +232,8 @@ module dcache_pro(
     always@(*)begin
         ns = IDLE;
 		case(cs)
-			IDLE :  if(clean_all_i)
-						ns = CL_SCAN;
+			IDLE :  if(clean_all_i | range_i)
+						ns = (range_i & range_empty) ? CL_DONE : CL_SCAN;
 					else if(flush_i | writeback_i)begin
 						ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
 					end
@@ -244,7 +269,7 @@ module dcache_pro(
 			        end               
 			CL_SCAN:if(walk_dty0 | walk_dty1)
 						ns = CL_WM;
-					else if(walk_idx == 9'd511)
+					else if(walk_cnt == walk_last)
 						ns = CL_DONE;
 					else
 						ns = CL_SCAN;
@@ -307,6 +332,10 @@ module dcache_pro(
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
+			CL_SCAN: if(walk_inv & ~(walk_dty0 | walk_dty1))begin   // cbo range inval / flush: drop the set's lines in the range
+						wr_vld = {walk_in1, walk_in0};
+						wr_dty = {walk_in1, walk_in0};
+					end
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
 			RECOMP: begin

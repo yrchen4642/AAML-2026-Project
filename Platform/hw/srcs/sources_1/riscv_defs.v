@@ -456,6 +456,11 @@
 `define INST_CBO_ZERO       32'b000000000100_00000_010_00000_0001111
 `define INST_CBO_ZERO_MASK  32'b111111111111_00000_111_00000_1111111
 
+// v3 Opt H: cbo on every line of [rs1, rs2) (custom-1, rd = 0, funct3 bit 2 = 0)
+//   funct3 = 0 clean, 1 flush, 2 inval, 3 flush
+`define INST_CBO_RANGE      32'b0000000_00000_00000_000_00000_0101011
+`define INST_CBO_RANGE_MASK 32'b1111111_00000_00000_100_11111_1111111
+
 //--------------------------------------------------------------------
 // NPU Instruction
 //--------------------------------------------------------------------
