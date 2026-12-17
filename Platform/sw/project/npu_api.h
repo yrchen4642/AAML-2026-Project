@@ -72,9 +72,30 @@ bool npu_bmm_int8_kn(const int8_t* x, const int8_t* y, int8_t* out, int R, int C
 // x_staged (nullable): x already padded, batch b's row r at
 // x_staged + (b*R + r) * K4, word aligned, written by the CPU (it is cleaned
 // here, not copied); x is then not read.
+// x_staged_clean: x_staged has no dirty cache line (the NPU wrote it), no clean.
+// y_t (v3 Opt F): y already transposed, y_b^T = y_t + b*C*K4 with rows K4
+// apart (npu_fc_int8_vt); y is not read.
 bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int batches, int R,
                            int C, int K, const NpuQuant& q, size_t out_bstride, int ldo,
-                           bool stage_all, const int8_t* x_staged = nullptr);
+                           bool stage_all, const int8_t* x_staged = nullptr,
+                           bool x_staged_clean = false, const int8_t* y_t = nullptr);
+
+// v3 Opt F: fully_connected run the other way round (A = input, B = filter
+// rows, bias[n]): writes the transposed output vt[m*ld + b] = output[b][m]
+// to an internal buffer, ld = round_up(batches, 4); *vt and *ld tell where.
+// in_offset is folded into the bias (cached per filter) so the NPU can pack.
+// Needs batches <= 256, M <= 512, K % 4 == 0, RUN_Q8. false: nothing written.
+bool npu_fc_int8_vt(const int8_t* input, const int8_t* filter, const int32_t* bias,
+                    int batches, int K, int M, const NpuQuant& q, const int8_t** vt, int* ld);
+// The last npu_fc_int8_vt result as the FC_HEADS tensor:
+// dst[(h * N + n) * H + d] = output[n][h * H + d], for heads * H <= M rows.
+void npu_fc_vt_unpack(int8_t* dst, int heads, int N, int H);
+// Invalidate every D-cache line of [p, p + bytes) without writing back: only
+// for a buffer whose contents do not matter (fusion.cc's g_staged at first use).
+void npu_cache_drop(void* p, uint32_t bytes);
+// The bias cache of npu_fc_int8_vt assumes a filter never changes at the same
+// address (model weights). Tests that reuse memory clear it.
+void npu_fc_vt_cache_reset(void);
 
 // out[n*M + m] = clamp(MultiplyByQuantizedMultiplier(C[n*M + m] + bias[m])
 //                      + output_offset), n < rows; bias may be nullptr.
@@ -118,8 +139,11 @@ int npu_layernorm(const NpuLnJob& job);
 // caller must not keep anything there. x and the rows must not overlap.
 // false: nothing run (outside the limits or npu_use_sm is off), or the NPU
 // reported an error (out possibly partly written): run the CPU path.
+// out_no_lines (v3 Opt F): no cache line of the out range is present (the
+// CPU has not touched it since out_prepare / the NPU last wrote it), so
+// out_prepare is skipped.
 bool npu_softmax_rows(const int8_t* x, int8_t* out, int rows, int cols, int stride, bool repeat,
-                      const int8_t lut[256], const int32_t exp0[256]);
+                      const int8_t lut[256], const int32_t exp0[256], bool out_no_lines = false);
 
 // Statistics for the report / debugging, one set per op type.
 // runs counts every RUN and RUN_Q8; q8_runs only the RUN_Q8 ones.
@@ -150,6 +174,9 @@ extern bool npu_use_q8;
 // true (default): npu_softmax_rows uses the NPU. false: it always returns
 // false, so the attention softmax stays on the CPU (A/B measurements).
 extern bool npu_use_sm;
+// true (default): npu_fc_int8_vt uses the NPU. false: it always returns false
+// (the V FC and probs x V BATCH_MATMUL go back to FC_HEADS + build_yt).
+extern bool npu_use_vt;
 void npu_reset_stats(void);
 void npu_print_stats(void);
 

@@ -81,9 +81,19 @@ void aaml_fusion_bmm_done(const TfLiteNode* node);
 // padded to the NPU's K4 stride instead of to the tensor. The BMM kernel asks
 // for it (non-null: *rows rows, *row_stride bytes apart) and then must call
 // aaml_fusion_staged_release(used): used = false writes the tensor first.
+// *npu_written (if given): true when the NPU wrote all of it (no dirty
+// cache line, the BMM need not clean it).
 const int8_t* aaml_fusion_staged_input(TfLiteContext* context, const TfLiteNode* node,
-                                       int* row_stride, int* rows);
+                                       int* row_stride, int* rows, bool* npu_written = nullptr);
 void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, bool used);
+
+// v3 Opt F, FC_HEADS -> BATCH_MATMUL (second input) hand-off: the FC ran with
+// npu_fc_int8_vt and left its output transposed in the driver's buffer
+// ([heads * H][N], rows *ld bytes apart) instead of writing the tensor. The
+// BMM kernel asks for it and then must call aaml_fusion_vt_release(used):
+// used = false writes the tensor first.
+const int8_t* aaml_fusion_vt_input(TfLiteContext* context, const TfLiteNode* node, int* ld);
+void aaml_fusion_vt_release(TfLiteContext* context, const TfLiteNode* node, bool used);
 
 // Run-time switch (default true) and counters for the report.
 extern bool aaml_fusion_enabled;
@@ -94,6 +104,7 @@ struct AamlFusionStats {
   uint32_t ln_lost;                   // of those, pass 3 failed: result invalid, since reset
   uint32_t fused_calls, skipped_ops;  // since the last reset
   uint32_t const_attn;   // 2c: ATTN chains with constant scores (Q, K, QK^T not run)
+  uint32_t vt;           // v3 Opt F: FC_HEADS whose output only feeds a BMM's second input
 };
 extern AamlFusionStats aaml_fusion_stats;
 

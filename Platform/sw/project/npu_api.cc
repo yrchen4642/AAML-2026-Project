@@ -32,6 +32,7 @@
 NpuStats npu_stats;
 bool npu_use_q8 = true;
 bool npu_use_sm = true;
+bool npu_use_vt = true;
 
 void npu_reset_stats(void) {
   npu_stats = NpuStats();
@@ -309,6 +310,9 @@ enum { kPadA = 1, kPadB = 2 };
 
 // padded & kPadA / kPadB: A / B already has row stride K4 and is word
 // aligned (no copy, no clean: the caller cleaned it).
+// padded & kOutReady (RUN_Q8 only): the caller did out_prepare on a range
+// that covers out and does out_finish after the last call.
+enum { kOutReady = 4 };
 // ldo > M (RUN_Q8 only, not with head): output row stride, out[n*ldo + m].
 static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, int K,
                                  const int8_t* B, int N, int8_t* out, const NpuQuant& q,
@@ -350,11 +354,13 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
 
   npu_set_ofs(q.a_offset, q.b_offset);
   const uint32_t out_bytes = (uint32_t)(N - 1) * ldo + M;   // == N * M unless ldo > M
+  const bool out_ready = (padded & kOutReady) != 0;
+  if (out_ready && !q8) return false;
   if (q8) {
     if (bias) st.clean_lines += clean_operand(bias, (uint32_t)M * 4u);
     npu_set_qm(q.output_multiplier, q.output_shift);
     npu_set_qo(q.output_offset, q.act_min, q.act_max);
-    out_prepare(out, out_bytes, st);
+    if (!out_ready) out_prepare(out, out_bytes, st);
   }
 
   bool ok = true;
@@ -407,7 +413,7 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
   // RUN_Q8 wrote out behind the cache: drop its lines (out_finish), all of
   // them after an error, before the CPU fallback writes it, or when a copy of
   // A / B (CPU reads between RUNs) may have loaded lines of out.
-  if (q8) {
+  if (q8 && !out_ready) {
     const bool touched =
         !ok ||
         (copy_a && ranges_overlap(A, (size_t)(M - 1) * lda + K, out, out_bytes)) ||
@@ -471,6 +477,8 @@ bool npu_bmm_int8(const int8_t* lhs, const int8_t* rhs, int8_t* out, int lhs_row
 // of a, columns k..k+3); a's rows are word aligned (K4 % 4 == 0).
 typedef uint32_t __attribute__((may_alias)) u32_alias;   // word access to int8 data
 
+static uint32_t vt_drop_lines(const void* p, uint32_t bytes);   // v3 Opt F, below
+
 static void build_yt(int8_t* a, const int8_t* y, int C, int K, int K4) {
   int k0 = 0;
   if (((uintptr_t)y & 3u) == 0 && (C & 3) == 0) {
@@ -505,31 +513,44 @@ static void build_yt(int8_t* a, const int8_t* y, int C, int K, int K4) {
 
 bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int batches, int R,
                            int C, int K, const NpuQuant& q, size_t out_bstride, int ldo,
-                           bool stage_all, const int8_t* x_staged) {
+                           bool stage_all, const int8_t* x_staged, bool x_staged_clean,
+                           const int8_t* y_t) {
   if (batches < 1 || R < 1 || C < 1 || K < 1 || K > NPU_MAX_K || C > NPU_MAX_M) return false;
   if (ldo != 0 && ldo < C) return false;
   const int K4 = npu_k4(K);
   const size_t ya = (size_t)C * K4, xb = (size_t)R * K4;
-  if (ya > NPU_APAD_BYTES) return false;
-  const bool all_y = ya * batches <= NPU_APAD_BYTES;
+  if (y_t && ((uintptr_t)y_t & 3u)) return false;
+  if (!y_t && ya > NPU_APAD_BYTES) return false;
+  const bool all_y = y_t || ya * batches <= NPU_APAD_BYTES;
   if (x_staged && ((uintptr_t)x_staged & 3u)) return false;
   const bool all_x = x_staged || xb * batches <= NPU_BPAD_BYTES;
   if (stage_all && (!all_x || !all_y)) return false;
   NpuOpStats& st = npu_stats.bmm;
-  int8_t* A = (int8_t*)g_Apad;
+  int8_t* A = y_t ? (int8_t*)y_t : (int8_t*)g_Apad;
   int8_t* B = x_staged ? (int8_t*)x_staged : (int8_t*)g_Bpad;
-  if (all_y) {
+  if (y_t) {        // written by the NPU (npu_fc_int8_vt): nothing to do
+  } else if (all_y) {
     for (int b = 0; b < batches; ++b) build_yt(A + b * ya, y + (size_t)b * K * C, C, K, K4);
     st.a_copies += batches;
     st.clean_lines += cache_clean(A, (uint32_t)(ya * batches));
   }
-  if (x_staged) {   // written by the CPU (ATTN): only needs cleaning
-    st.clean_lines += cache_clean(B, (uint32_t)(xb * batches));
+  if (x_staged) {   // written by the CPU (ATTN) unless x_staged_clean
+    if (!x_staged_clean) st.clean_lines += cache_clean(B, (uint32_t)(xb * batches));
   } else if (all_x) {
     for (int b = 0; b < batches; ++b)
       st.clean_lines += copy_rows(B + b * xb, x + (size_t)b * R * K, R, K, K4);
     st.b_copies += batches;
   }
+  // RUN_Q8 with everything staged: the CPU touches nothing between the RUNs,
+  // so when the batches' outputs tile one range with no gap (BMM_OUT: rows
+  // of batches * C; or [batches][R][C]), prepare / finish it once instead of
+  // once per batch (each batch's range spans nearly all of BMM_OUT's).
+  const int L = ldo > 0 ? ldo : C;
+  const bool merged_rows = out_bstride == (size_t)C && L == batches * C;
+  const bool stacked = L == C && out_bstride == (size_t)R * C;
+  const bool one_out = q8_ok(q) && all_x && all_y && (merged_rows || stacked);
+  const uint32_t all_bytes = (uint32_t)(merged_rows ? (size_t)R * L : (size_t)batches * R * C);
+  if (one_out) out_prepare(out, all_bytes, st);
   for (int b = 0; b < batches; ++b) {
     const int8_t* a = A + (all_y ? b * ya : 0);
     if (!all_y) {
@@ -539,13 +560,13 @@ bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int ba
     }
     const int8_t* bx = all_x ? B + b * xb : x + (size_t)b * R * K;
     if (run_op(st, a, nullptr, C, K, bx, R, out + b * out_bstride, q, 0,
-               kPadA | (all_x ? kPadB : 0), ldo))
+               kPadA | (all_x ? kPadB : 0) | (one_out ? kOutReady : 0), ldo))
       continue;
+    if (one_out) st.inval_lines += out_finish(out, all_bytes, true);
     if (!stage_all) return false;   // inputs untouched: the caller falls back
     // Everything is staged, but the output may already have overwritten x or
     // y: finish from the staged copies on the CPU (the failed RUN_Q8's output
-    // lines were invalidated by matrix_times_vectors).
-    const int L = ldo > 0 ? ldo : C;
+    // lines were invalidated by matrix_times_vectors or above).
     for (int bb = b; bb < batches; ++bb)
       for (int r = 0; r < R; ++r)
         for (int c = 0; c < C; ++c) {
@@ -559,9 +580,176 @@ bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int ba
           v = v > q.act_max ? q.act_max : v;
           out[bb * out_bstride + (size_t)r * L + c] = (int8_t)v;
         }
+    // The loop only read these; NPU-written ones had no line before it and
+    // their owners count on that (fusion.cc g_staged, g_vt): drop the lines.
+    if (x_staged && x_staged_clean) st.inval_lines += cache_inval(B, (uint32_t)(xb * batches));
+    if (y_t) st.inval_lines += vt_drop_lines(y_t, (uint32_t)(ya * batches));
     return true;
   }
+  if (one_out) st.inval_lines += out_finish(out, all_bytes, false);
   return true;
+}
+
+// -----------------------------------------------------------------------------
+// v3 Opt F: fully_connected the other way round, output transposed.
+//   out[b][m] = requant(sum_k (in[b][k] + b_off) (W[m][k] + a_off) + bias[m])
+// RUN_Q8 with A = in (batches rows), B = W rows (M vectors) and bias[n]
+// (NPU_README.md section 22) writes vt[m*ld + b]. The NPU packs two A rows
+// per DSP only with a zero A offset, so in's offset b_off moves to the bias:
+//   bias'[m] = bias[m] + b_off * (sum_k W[m][k] + K * a_off)
+// (exact in int32, wrapping or not). The sums come from one RUN with B = a
+// zero vector and offsets (a_off, 1), once per filter (cached).
+// -----------------------------------------------------------------------------
+#define NPU_VT_BYTES   (1 << 16)    // [512][128]: BERT's V^T
+#define NPU_VT_SLOTS   16
+#define NPU_VT_MAX_M   NPU_BIAS_VEC_MAX_N
+
+static uint32_t g_vt[NPU_VT_BYTES / 4] __attribute__((aligned(NPU_CACHE_LINE)));
+static uint32_t g_zero[NPU_MAX_K / 4] __attribute__((aligned(NPU_CACHE_LINE)));
+
+struct VtBias {
+  const int8_t* w;
+  const int32_t* bias;
+  int32_t a_off, b_off, M, K;
+  int32_t v[NPU_VT_MAX_M] __attribute__((aligned(NPU_CACHE_LINE)));
+};
+struct VtCache {               // one struct: .bss (see fusion.cc's State)
+  int n;
+  bool zero_clean;
+  // no line of g_vt is in the D-cache: only the NPU writes g_vt, and the CPU
+  // drops the lines after reading it (vt_drop_lines). false at boot (crt0
+  // zeroed .bss through the cache): the first call does out_prepare.
+  bool vt_no_lines;
+  VtBias slot[NPU_VT_SLOTS];
+};
+static VtCache g_vtc __attribute__((aligned(NPU_CACHE_LINE)));
+
+// After the CPU read part of g_vt: drop those lines (clean, since only the
+// NPU writes g_vt) so the next npu_fc_int8_vt can skip out_prepare.
+static uint32_t vt_drop_lines(const void* p, uint32_t bytes) {
+  if ((const uint32_t*)p != g_vt) return 0;
+  return cache_inval(p, bytes);
+}
+
+// bias' for this filter, computed on first use. nullptr: a RUN failed.
+static const int32_t* vt_bias(const int8_t* W, const int32_t* bias, int M, int K,
+                              const NpuQuant& q, NpuOpStats& st) {
+  for (int i = 0; i < g_vtc.n; ++i) {
+    const VtBias& s = g_vtc.slot[i];
+    if (s.w == W && s.bias == bias && s.a_off == q.a_offset && s.b_off == q.b_offset &&
+        s.M == M && s.K == K)
+      return s.v;
+  }
+  if (g_vtc.n >= NPU_VT_SLOTS) return nullptr;   // more filters than BERT has
+  if (!g_vtc.zero_clean) {                       // .bss: crt0 may have left dirty lines
+    st.clean_lines += cache_clean(g_zero, sizeof(g_zero));
+    g_vtc.zero_clean = true;
+  }
+  // sums[m] = sum_k (W[m][k] + a_off) * (0 + 1), into g_C (RUN, int32)
+  const int K4 = npu_k4(K);
+  const int Mc = min_i(min_i(M, NPU_MAX_M), NPU_A_MAX_ROWS(K));
+  st.clean_lines += clean_operand(W, (uint32_t)M * K4);
+  npu_set_ofs(q.a_offset, 1);
+  npu_set_b(g_zero);
+  for (int m0 = 0; m0 < M; m0 += Mc) {
+    const int mc = min_i(Mc, M - m0);
+    npu_set_a(W + (size_t)m0 * K4);
+    npu_set_mk(mc, K);
+    npu_set_nl(1, mc);
+    npu_set_c(g_C + m0);
+    st.runs++;
+    const uint32_t status = npu_run();
+    if (status != NPU_STATUS_OK) {
+      report_error(status, mc, K, 1, false, st);
+      return nullptr;
+    }
+  }
+  st.inval_lines += cache_inval(g_C, (uint32_t)M * 4u);
+  VtBias& s = g_vtc.slot[g_vtc.n++];
+  s.w = W;
+  s.bias = bias;
+  s.a_off = q.a_offset;
+  s.b_off = q.b_offset;
+  s.M = M;
+  s.K = K;
+  for (int m = 0; m < M; ++m)
+    s.v[m] = (int32_t)((uint32_t)(bias ? bias[m] : 0) + (uint32_t)q.b_offset * (uint32_t)g_C[m]);
+  st.clean_lines += cache_clean(s.v, (uint32_t)M * 4u);
+  return s.v;
+}
+
+static bool fc_vt_body(const int8_t* input, const int8_t* filter, const int32_t* bias,
+                       int batches, int K, int M, const NpuQuant& q, NpuOpStats& st) {
+  if (!npu_use_vt || !q8_ok(q)) return false;
+  if (batches < 1 || batches > NPU_MAX_M || M < 1 || M > NPU_VT_MAX_M || K < 1 ||
+      K > NPU_MAX_K || (K & 3) || batches > NPU_A_MAX_ROWS(K))
+    return false;
+  const int ld = npu_k4(batches);
+  if ((size_t)M * ld > NPU_VT_BYTES) return false;
+  if (((uintptr_t)input | (uintptr_t)filter | (uintptr_t)bias) & 3u) return false;
+  if (q.a_offset < NPU_OFS_MIN || q.a_offset > NPU_OFS_MAX ||
+      q.b_offset < NPU_OFS_MIN || q.b_offset > NPU_OFS_MAX)
+    return false;
+  const int32_t* bv = vt_bias(filter, bias, M, K, q, st);
+  if (bv == nullptr) return false;
+
+  st.clean_lines += clean_operand(input, (uint32_t)batches * K);
+  int8_t* vt = (int8_t*)g_vt;
+  const uint32_t out_bytes = (uint32_t)(M - 1) * ld + batches;
+  npu_set_ofs(0, q.a_offset);                   // A = input (offset folded), B = W
+  npu_set_qm(q.output_multiplier, q.output_shift);
+  npu_set_qo(q.output_offset, q.act_min, q.act_max);
+  if (!g_vtc.vt_no_lines) {                     // first call: crt0's lines
+    out_prepare(vt, NPU_VT_BYTES, st);
+    g_vtc.vt_no_lines = true;
+  }
+  npu_set_a(input);
+  npu_set_mk(batches, K);
+  npu_set_b(filter);
+  npu_set_nl(M, ld);
+  npu_set_c(vt);
+  npu_set_bias_vec(bv);
+  st.runs++;
+  st.q8_runs++;
+  const uint64_t t0 = perf_get_mcycle64();
+  const uint32_t status = npu_run_q8();
+  st.run_cycles += perf_get_mcycle64() - t0;
+  st.inval_lines += out_finish(vt, out_bytes, status != NPU_STATUS_OK);
+  if (status != NPU_STATUS_OK) return report_error(status, batches, K, M, true, st);
+  return true;
+}
+
+void npu_fc_vt_unpack(int8_t* dst, int heads, int N, int H) {
+  const int ld = npu_k4(N);
+  const int8_t* vt = (const int8_t*)g_vt;
+  for (int h = 0; h < heads; ++h)
+    for (int n = 0; n < N; ++n)
+      for (int d = 0; d < H; ++d)
+        dst[((size_t)h * N + n) * H + d] = vt[(size_t)(h * H + d) * ld + n];
+  vt_drop_lines(vt, (uint32_t)heads * H * ld);
+}
+
+void npu_fc_vt_cache_reset(void) { g_vtc.n = 0; }
+
+void npu_cache_drop(void* p, uint32_t bytes) { npu_stats.sm.inval_lines += cache_inval(p, bytes); }
+
+bool npu_fc_int8_vt(const int8_t* input, const int8_t* filter, const int32_t* bias,
+                    int batches, int K, int M, const NpuQuant& q, const int8_t** vt, int* ld) {
+  NpuOpStats& st = npu_stats.fc;
+  const uint64_t t0 = perf_get_mcycle64();
+  npu_cnt_t c0, c1;
+  npu_read_cnts(&c0);
+  st.calls++;
+  const bool ok = fc_vt_body(input, filter, bias, batches, K, M, q, st);
+  if (!ok) st.fallbacks++;
+  npu_read_cnts(&c1);
+  for (int i = 0; i < NPU_NUM_CNT; ++i) st.cnt[i] += (uint32_t)(c1.c[i] - c0.c[i]);
+  st.cycles += perf_get_mcycle64() - t0;
+  if (ok) {
+    *vt = (const int8_t*)g_vt;
+    *ld = npu_k4(batches);
+  }
+  return ok;
 }
 
 bool npu_bmm_int8_kn(const int8_t* x, const int8_t* y, int8_t* out, int R, int C, int K,
@@ -682,7 +870,8 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
 static uint32_t g_smtab[NPU_SM_TAB_BYTES / 4] __attribute__((aligned(NPU_CACHE_LINE)));
 
 static bool softmax_body(const int8_t* x, int8_t* out, int rows, int cols, int stride, bool repeat,
-                         const int8_t lut[256], const int32_t exp0[256], NpuOpStats& st) {
+                         const int8_t lut[256], const int32_t exp0[256], bool out_no_lines,
+                         NpuOpStats& st) {
   if (!npu_use_sm || rows < 1 || rows > NPU_SM_MAX_ROWS || cols < 1 || cols > NPU_SM_MAX_COLS ||
       stride < cols || stride >= 65536 || (stride & 3) || (((uintptr_t)x | (uintptr_t)out) & 3))
     return false;
@@ -695,7 +884,7 @@ static bool softmax_body(const int8_t* x, int8_t* out, int rows, int cols, int s
   memcpy((uint8_t*)g_smtab + 256, exp0, 1024);   // int32 little endian, as SM_LOAD reads it
   st.clean_lines += cache_clean(g_smtab, NPU_SM_TAB_BYTES);
   st.clean_lines += clean_operand(x, in_bytes);
-  out_prepare(out, out_bytes, st);
+  if (!out_no_lines) out_prepare(out, out_bytes, st);
   npu_sm_set_ptr(NPU_SM_SRC, x);
   npu_sm_set_ptr(NPU_SM_DST, out);
   npu_sm_set(NPU_SM_STRIDE, stride);
@@ -724,11 +913,11 @@ static bool softmax_body(const int8_t* x, int8_t* out, int rows, int cols, int s
 }
 
 bool npu_softmax_rows(const int8_t* x, int8_t* out, int rows, int cols, int stride, bool repeat,
-                      const int8_t lut[256], const int32_t exp0[256]) {
+                      const int8_t lut[256], const int32_t exp0[256], bool out_no_lines) {
   NpuOpStats& st = npu_stats.sm;
   const uint64_t t0 = perf_get_mcycle64();
   st.calls++;
-  const bool ok = softmax_body(x, out, rows, cols, stride, repeat, lut, exp0, st);
+  const bool ok = softmax_body(x, out, rows, cols, stride, repeat, lut, exp0, out_no_lines, st);
   if (!ok) st.fallbacks++;
   st.cycles += perf_get_mcycle64() - t0;
   return ok;

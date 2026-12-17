@@ -46,10 +46,12 @@ bool aaml_fusion_fc(TfLiteContext*, const TfLiteNode*, const tflite::FullyConnec
 }
 bool aaml_fusion_bmm_target(TfLiteContext*, const TfLiteNode*, int8_t**, int*) { return false; }
 void aaml_fusion_bmm_done(const TfLiteNode*) {}
-const int8_t* aaml_fusion_staged_input(TfLiteContext*, const TfLiteNode*, int*, int*) {
+const int8_t* aaml_fusion_staged_input(TfLiteContext*, const TfLiteNode*, int*, int*, bool*) {
   return nullptr;
 }
 void aaml_fusion_staged_release(TfLiteContext*, const TfLiteNode*, bool) {}
+const int8_t* aaml_fusion_vt_input(TfLiteContext*, const TfLiteNode*, int*) { return nullptr; }
+void aaml_fusion_vt_release(TfLiteContext*, const TfLiteNode*, bool) {}
 #else
 
 extern const uint8_t g_model[];   // generated model_data.c (board and host model)
@@ -106,7 +108,17 @@ struct State {
   // ATTN -> BATCH_MATMUL hand-off: tensor `staged_t` is held in g_staged
   // (rows of staged_c bytes, staged_k4 apart) instead of in the arena.
   bool staged;
+  bool staged_npu;   // the NPU wrote g_staged (v3 Opt E): no dirty line
+  // v3 Opt F: no line of g_staged is in the D-cache (the CPU has not touched
+  // it since the NPU last wrote it), so the softmax skips out_prepare. false
+  // at boot (crt0 zeroed .bss through the cache).
+  bool staged_no_lines;
   int staged_t, staged_rows, staged_c, staged_k4;
+  // v3 Opt F, FC_HEADS -> BATCH_MATMUL hand-off: tensor `vt_t` is held
+  // transposed at vt_p ([vt_heads * vt_head][vt_rows], rows vt_ld apart).
+  bool vt;
+  int vt_t, vt_ld, vt_rows, vt_heads, vt_head;
+  const int8_t* vt_p;
   int pad[2];
 };
 State g_st;
@@ -234,6 +246,9 @@ struct Group {
   // 2c: dead = FC_HEADS whose output only feeds a skipped QK^T (not run);
   //     const_row = ATTN whose scores are constant (one row, then copies)
   bool dead, const_row;
+  // v3 Opt F: FC_HEADS whose output only a BATCH_MATMUL reads, as its second
+  // input (attention's V): the FC hands it over transposed (npu_fc_int8_vt)
+  bool vt;
 };
 
 Group g_groups[kMaxGroups];
@@ -756,6 +771,33 @@ void plan_const_attn() {
 #endif
 }
 
+// v3 Opt F: an FC_HEADS output read only by a BATCH_MATMUL as its second
+// input (y of probs x V, no adj_y) is handed over transposed: y^T is the A
+// operand that BMM needs, so neither the FC nor the BMM writes or transposes
+// the tensor. Checked again at run time (aaml_fusion_fc, the BMM kernel).
+void plan_vt() {
+  using namespace tflite;
+  for (int gi = 0; gi < g_st.num_groups; ++gi) {
+    Group& g = g_groups[gi];
+    if (g.kind != kFcHeads || g.dead || !private_to(g.out, 1)) continue;
+    for (int j = g.last + 1; j < g_graph.nops; ++j) {
+      if (n_in(j) < 1) continue;
+      bool reads = false;
+      for (int k = 0; k < n_in(j); ++k) reads = reads || in_t(j, k) == g.out;
+      if (!reads) continue;
+      if (is_op(j, BuiltinOperator_BATCH_MATMUL, 2) && in_t(j, 1) == g.out &&
+          in_t(j, 0) != g.out && g_role[j] != kRoleDead) {
+        const BatchMatMulOptions* o = op_at(j)->builtin_options_as_BatchMatMulOptions();
+        if (o == nullptr || (!o->adj_x() && !o->adj_y())) {
+          g.vt = true;
+          aaml_fusion_stats.vt++;
+        }
+      }
+      break;
+    }
+  }
+}
+
 void build_plan() {
   g_st.planned = true;
   memset(g_role, 0, sizeof(g_role));
@@ -797,6 +839,7 @@ void build_plan() {
     if (try_bmm_out(op)) { aaml_fusion_stats.bmm_out++; continue; }
   }
   plan_const_attn();
+  plan_vt();
 }
 
 // ---------------------------------------------------------------------------
@@ -1201,8 +1244,16 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
     // an NPU error, takes the CPU loop, which writes every row again.
     bool one_table = true;
     for (int j = 1; j < nvals && one_table; ++j) one_table = memcmp(luts[j], luts[0], 256) == 0;
+    // v3 Opt F: drop every line of g_staged once (its contents do not
+    // matter here); while only the NPU writes it, no line comes back and
+    // the softmax skips out_prepare.
+    if (one_table && !g_st.staged_no_lines) {
+      npu_cache_drop(g_staged, kStagedBytes);
+      g_st.staged_no_lines = true;
+    }
     const bool on_npu = one_table && npu_softmax_rows(x, g_staged, (int)rows, C, K4, g.const_row,
-                                                      luts[0], fast_softmax_exp0(sp));
+                                                      luts[0], fast_softmax_exp0(sp), true);
+    if (!on_npu) g_st.staged_no_lines = false;   // the CPU loop below writes it
     for (long r = 0; r < rows && !on_npu; ++r) {
       if (g.const_row && r > 0) {    // 2c: every row equals row 0
         memcpy(g_staged + r * K4, g_staged, (size_t)C);
@@ -1213,6 +1264,7 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
       if (!fast_softmax_rows(sp, v, g_staged + r * K4, 1, C)) return false;   // cannot fail
     }
     g_st.staged = true;
+    g_st.staged_npu = on_npu;
     g_st.staged_t = g.out;
     g_st.staged_rows = (int)rows;
     g_st.staged_c = C;
@@ -1372,6 +1424,25 @@ bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
   if (ib < oe && ob < ie) return false;
   const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
                       p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  // v3 Opt F: V for probs x V, handed over transposed (the tensor is written
+  // only if that BMM cannot use it, aaml_fusion_vt_release)
+  if (g_st.vt && g_st.vt_t == g.out) g_st.vt = false;
+  const int8_t* vt = nullptr;
+  int vt_ld = 0;
+  if (g.vt && npu_fc_int8_vt(in, (const int8_t*)ew->data.raw,
+                             eb ? (const int32_t*)eb->data.raw : nullptr, (int)N, K, M, q,
+                             &vt, &vt_ld)) {
+    g_st.vt = true;
+    g_st.vt_t = g.out;
+    g_st.vt_p = vt;
+    g_st.vt_ld = vt_ld;
+    g_st.vt_rows = (int)N;
+    g_st.vt_heads = g.fc_heads;
+    g_st.vt_head = g.fc_head;
+    g.done = true;
+    aaml_fusion_stats.fused_calls++;
+    return true;
+  }
   if (!npu_fc_int8_heads(in, (const int8_t*)ew->data.raw,
                          eb ? (const int32_t*)eb->data.raw : nullptr, out, (int)N, K, M,
                          g.fc_head, q))
@@ -1429,12 +1500,13 @@ void aaml_fusion_bmm_done(const TfLiteNode* node) {
 // in the returned buffer, rows *row_stride bytes apart (the tensor was not
 // written). The BMM must call aaml_fusion_staged_release either way.
 const int8_t* aaml_fusion_staged_input(TfLiteContext*, const TfLiteNode* node, int* row_stride,
-                                       int* rows) {
+                                       int* rows, bool* npu_written) {
   if (!g_st.staged || node == nullptr || node->inputs == nullptr || node->inputs->size < 1 ||
       node->inputs->data[0] != g_st.staged_t)
     return nullptr;
   *row_stride = g_st.staged_k4;
   *rows = g_st.staged_rows;
+  if (npu_written) *npu_written = g_st.staged_npu;
   return g_staged;
 }
 
@@ -1446,11 +1518,35 @@ void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, 
     return;
   g_st.staged = false;
   if (used) return;
+  g_st.staged_no_lines = false;      // read below
   TfLiteEvalTensor* e = T(context, g_st.staged_t);
   int8_t* dst = (int8_t*)e->data.raw;
   for (int r = 0; r < g_st.staged_rows; ++r)
     memcpy(dst + (size_t)r * g_st.staged_c, g_staged + (size_t)r * g_st.staged_k4,
            (size_t)g_st.staged_c);
+}
+
+// v3 Opt F hand-off. Non-null: this BMM's second input is held transposed
+// at the returned address ([heads * H][N], rows *ld bytes apart; the tensor
+// [1, heads, N, H] was not written). The BMM must call aaml_fusion_vt_release.
+const int8_t* aaml_fusion_vt_input(TfLiteContext*, const TfLiteNode* node, int* ld) {
+  if (!g_st.vt || node == nullptr || node->inputs == nullptr || node->inputs->size < 2 ||
+      node->inputs->data[1] != g_st.vt_t)
+    return nullptr;
+  *ld = g_st.vt_ld;
+  return g_st.vt_p;
+}
+
+// used = false: write the tensor y[h][n][d] = vt[(h * H + d) * ld + n] first
+// (the NPU wrote vt and dropped its cache lines, so plain reads are fresh).
+void aaml_fusion_vt_release(TfLiteContext* context, const TfLiteNode* node, bool used) {
+  if (!g_st.vt || node == nullptr || node->inputs == nullptr || node->inputs->size < 2 ||
+      node->inputs->data[1] != g_st.vt_t)
+    return;
+  g_st.vt = false;
+  if (used) return;
+  TfLiteEvalTensor* e = T(context, g_st.vt_t);
+  npu_fc_vt_unpack((int8_t*)e->data.raw, g_st.vt_heads, g_st.vt_rows, g_st.vt_head);
 }
 
 #endif  // TFLM_MODEL_ENABLED
