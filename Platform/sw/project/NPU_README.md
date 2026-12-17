@@ -1362,3 +1362,10 @@ SRDHM(a, b) = floor((a·b + 2^30) / 2^31)，RDBPOT 是 gemmlowp 的 `RoundingDiv
 - `npu_softmax_rows`（`npu_api.cc`）：檢查形狀和對齊、把 LUT 和 EXP0 放進 `g_smtab` 再 clean、clean input、對輸出做 `out_prepare`，送 `SM_SET` × 6、`SM_LOAD`、`SM_RUN`，最後 `out_finish`。不合法或 NPU 回錯就回 false。`npu_use_sm = false` 可以關掉做 A/B。統計在 `npu_stats.sm`。
 - `fast_softmax_exp0`（`fast_ops.cc`）：回傳 `softmax_table` 的 `exp0`，和 CPU 用的是同一張。
 - `run_attn`（`fusion.cc`）：交給 BATCH_MATMUL 的路徑（`g_staged`）裡，每個 column 的 LUT 內容都一樣時呼叫 `npu_softmax_rows`，const_row 用 repeat。BERT 的 int8 model 裡不同的 mask 值建出來的 LUT 都一樣，host model 的 6 種隨機 mask（含 padding、mask 全 0、值 1 和 2）都走 NPU，沒有 fallback。其他情況或 NPU 回錯就走原本的 CPU 迴圈，每一列重寫一次。
+
+### 21.7 合成和板子
+
+- 完整 SoC post-route（60 MHz，`hw-v3` `05d03dd`）：WNS +0.245 ns、WHS +0.010 ns。最慢的還是 reset 的 recovery path：`cpu_psr` → CPU BTB `valid_array` 的 async clear，0 層 logic，97% 是 routing。不是 reset 的最慢 path 是 CPU 的 register file → EX 的 jalr target，+1.059 ns。報表列出的 path 裡沒有 NPU 的。
+- 資源：`softmax_engine` 3,088 LUT（其中 780 個 LUTRAM）、1,561 FF、21 DSP，沒有用 BRAM。整個 SoC LUT 41,831 → 44,881（70.8%），FF 37,469 → 39,067，DSP 177 → 198（82.5%），BRAM 83 個 tile 不變。
+- 上板（2026-12-17，firmware 是 `integration-v3` `23c4c36`）：5 筆都 PASS，logits 和 Opt D 一樣。每一筆 39.38M、38.03M、38.13M、38.26M、38.41M，sample 1–4 平均 56.60M → 38.21M（−18.39M，−32.5%），0.637 s。五筆一共 3,203 ms（Opt D 4,735 ms）。
+- profile（sample 0，38.17M）：MUL（8 組 ATTN）20.32M → 2.04M。完整算的兩層各 8.31M → 0.34M，const_row 的五層各 0.70M → 0.23M，最後一層 0.126M → 0.125M。`npu_stats.sm`：8 次呼叫、0 次 fallback，一共 1.05M，其中 NPU 在跑 0.65M，複製 table、cbo、`SM_SET` 0.40M。MUL 剩下的約 1M 目前推測是 CPU 建 LUT（每層約 0.12M，最後一層只有 8 列，幾乎全是這部分）。
