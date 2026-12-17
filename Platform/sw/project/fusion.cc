@@ -1092,9 +1092,10 @@ int32_t ref_rsqrt(const Reg& r, int32_t i) {
   return output < -128 ? -128 : output > 127 ? 127 : output;
 }
 
-bool ln_rs_of_sum(void* p, int32_t sum, int8_t* rs) {
+// RS from the VAR (the second MEAN's int8 output); the NPU computes the VAR
+// itself for most rows (v3 Opt I), ln_rs_of_sum below for the others.
+bool ln_rs_of_var(void* p, int8_t var, int8_t* rs) {
   LnRowCtx& c = *(LnRowCtx*)p;
-  const int8_t var = mean_quant(c.q2, sum);
   int16_t& memo = c.rs_of_var[var + 128];
   if (memo == 1000) {
     const int32_t raw = c.var_pos == 1 ? scaled_in(*c.re, 1, var) + scaled_in(*c.re, 2, c.eps)
@@ -1106,6 +1107,10 @@ bool ln_rs_of_sum(void* p, int32_t sum, int8_t* rs) {
   if (memo == -1000) return false;
   *rs = (int8_t)memo;
   return true;
+}
+
+bool ln_rs_of_sum(void* p, int32_t sum, int8_t* rs) {
+  return ln_rs_of_var(p, mean_quant(((LnRowCtx*)p)->q2, sum), rs);
 }
 
 // pass 3 writes out only after pass 1 has read in1 / in2, so the NPU reads
@@ -1162,6 +1167,14 @@ bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
   j.mean_of_sum = ln_mean_of_sum;
   j.rs_of_sum = ln_rs_of_sum;
   j.ctx = &c;
+  const MeanQuant* mq[2] = {&c.q1, &c.q2};
+  for (int i = 0; i < 2; ++i) {
+    j.mq_ok[i] = mq[i]->fast;
+    j.mq_k[i] = mq[i]->k;
+    j.mq_b[i] = mq[i]->b;
+    j.mq_zp[i] = mq[i]->out_zp;
+  }
+  j.rs_of_var = ln_rs_of_var;
   const int r = npu_layernorm(j);
   if (r == NPU_LN_OK) return true;
   if (r == NPU_LN_OUT_BAD && overlap) {

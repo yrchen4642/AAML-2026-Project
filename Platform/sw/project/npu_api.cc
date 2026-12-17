@@ -34,6 +34,7 @@ bool npu_use_q8 = true;
 bool npu_use_sm = true;
 bool npu_use_vt = true;
 bool npu_use_pf = true;
+bool npu_use_ln_mq = true;
 
 void npu_reset_stats(void) {
   npu_stats = NpuStats();
@@ -73,6 +74,7 @@ static void print_op_stats(const char* name, const NpuOpStats& s) {
   }
   printf(ln ? " out=" : " write_c=");
   print_u64(s.cnt[NPU_CNT_WRITE_C]);
+  if (ln) printf(" mq_rows=%lu mq_cpu_rows=%lu", (unsigned long)s.mq_rows, (unsigned long)s.mq_cpu_rows);
   printf("\n");
 }
 
@@ -869,7 +871,22 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
   npu_ln_set_ptr(NPU_LN_BETA, j.beta);
   npu_ln_set(NPU_LN_ROWS, R);
   npu_ln_set(NPU_LN_COLS, C);
-  npu_ln_set(NPU_LN_FLAGS, j.add ? 1 : 0);
+  // v3 Opt I: per-row MEAN / VAR in the NPU (k, b within the 43 / 53 bits it uses)
+  bool mq[2];
+  uint32_t flags = j.add ? NPU_LN_FLAG_ADD : 0u;
+  for (int i = 0; i < 2; ++i) {
+    const int64_t kl = (int64_t)1 << 42, bl = (int64_t)1 << 52;
+    mq[i] = npu_use_ln_mq && j.mq_ok[i] && j.mq_k[i] > -kl && j.mq_k[i] < kl && j.mq_b[i] > -bl &&
+            j.mq_b[i] < bl && j.mq_zp[i] >= -128 && j.mq_zp[i] <= 127 && (i == 0 || j.rs_of_var);
+    if (!mq[i]) continue;
+    flags |= i == 0 ? NPU_LN_FLAG_MQ_MEAN : NPU_LN_FLAG_MQ_VAR;
+    npu_ln_set(NPU_LN_MQ_K_LO(i), (int32_t)(uint32_t)(uint64_t)j.mq_k[i]);
+    npu_ln_set(NPU_LN_MQ_K_HI(i), (int32_t)(uint32_t)((uint64_t)j.mq_k[i] >> 32));
+    npu_ln_set(NPU_LN_MQ_B_LO(i), (int32_t)(uint32_t)(uint64_t)j.mq_b[i]);
+    npu_ln_set(NPU_LN_MQ_B_HI(i), (int32_t)(uint32_t)((uint64_t)j.mq_b[i] >> 32));
+  }
+  flags |= NPU_LN_FLAGS_ZP(mq[0] ? j.mq_zp[0] : 0, mq[1] ? j.mq_zp[1] : 0);
+  npu_ln_set(NPU_LN_FLAGS, (int32_t)flags);
   for (int op = 0; op < NPU_LN_NUM_OPS; ++op)
     for (int f = 0; f < NPU_LN_NUM_FIELDS; ++f)
       if (!ln_is_mul(op) || ln_mul_field(f)) npu_ln_set(NPU_LN_Q(op, f), j.q[op][f]);
@@ -888,7 +905,17 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
   st.runs++;
   if (status != 0) { st.run_errors++; return NPU_LN_NOT_RUN; }
   uint64_t t_rows = perf_get_mcycle64();
-  for (int r = 0; r < R; ++r) npu_ln_set_mean(r, j.mean_of_sum(j.ctx, npu_ln_rd_sum(r)));
+  if (mq[0]) {
+    // the NPU wrote MEAN[r] for the rows it could decide
+    st.mq_rows += (uint32_t)R;
+    for (int r = 0; r < R; ++r) {
+      if (npu_ln_rd_q(r) & 0x100u) continue;
+      npu_ln_set_mean(r, j.mean_of_sum(j.ctx, npu_ln_rd_sum(r)));
+      st.mq_cpu_rows++;
+    }
+  } else {
+    for (int r = 0; r < R; ++r) npu_ln_set_mean(r, j.mean_of_sum(j.ctx, npu_ln_rd_sum(r)));
+  }
   st.cnt[NPU_CNT_LOAD_B] += perf_get_mcycle64() - t_rows;
 
   // pass 2: S = row sums of SQD(X, MEAN) -> RS
@@ -898,9 +925,19 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
   st.runs++;
   if (status != 0) { st.run_errors++; return NPU_LN_NOT_RUN; }
   t_rows = perf_get_mcycle64();
+  if (mq[1]) st.mq_rows += (uint32_t)R;
   for (int r = 0; r < R; ++r) {
     int8_t rs;
-    if (!j.rs_of_sum(j.ctx, npu_ln_rd_sum(r), &rs)) return NPU_LN_NOT_RUN;
+    bool ok;
+    uint32_t q = 0;
+    if (mq[1]) q = npu_ln_rd_q(r);
+    if (q & 0x100u) {
+      ok = j.rs_of_var(j.ctx, (int8_t)q, &rs);
+    } else {
+      if (mq[1]) st.mq_cpu_rows++;
+      ok = j.rs_of_sum(j.ctx, npu_ln_rd_sum(r), &rs);
+    }
+    if (!ok) return NPU_LN_NOT_RUN;
     npu_ln_set_rs(r, rs);
   }
   st.cnt[NPU_CNT_LOAD_B] += perf_get_mcycle64() - t_rows;

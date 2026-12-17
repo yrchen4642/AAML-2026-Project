@@ -1679,6 +1679,7 @@ OK = dist > margin 而且 −2^16 < fl < 2^16，Q = clamp(fl + zp, −128, 127)
 - `layernorm_body`（`npu_api.cc`）：`NpuLnJob` 的 `mq_ok[i]`（`MeanQuant::fast`）而且 k、b、zp 在範圍內時送 idx 8–15 和 FLAGS 的 bit。pass 1 之後每一列讀 `LN_RD_Q`，OK = 0 的列照舊 `LN_RD_SUM` → `mean_of_sum` → `LN_SET_MEAN`。pass 2 之後 OK 的列用 VAR 查 RSQRT 的 memo（`rs_of_var`），其他列照舊 `rs_of_sum`。`npu_stats.ln` 多 `mq_rows`、`mq_cpu_rows`。
 - `fusion.cc`：`ln_rs_of_sum` 拆成 `ln_rs_of_var`（memo）加上 `mean_quant`。`run_ln_npu` 把兩個 `MeanQuant` 的 k、b、zp 放進 job。
 - `npu_use_ln_mq = false` 時每一列都由 CPU 算（舊的 bitstream 用這個）。
+- host model（`NPU_SW_EMU`，`NPU_EMU_P` = 128）：5 個 public sample 的 golden 都 PASS，`compare_random.sh` 200 筆的 logits 和 Opt G 的 binary 一樣。每筆 inference 要算 MEAN、VAR 的 3,754 列裡，NPU 量化 3,485–3,504 列，CPU 補 250–269 列（`host_main.cc` 的 `npu ln` 那一行會印）。`run_host_test.sh` 全部 PASS，21 個 mutant 都抓到。rv32 `make sw_build` 沒有 warning。
 
 （合成和上板結果待補）
 

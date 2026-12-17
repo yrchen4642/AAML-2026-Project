@@ -121,6 +121,14 @@ struct NpuLnJob {
   int8_t (*mean_of_sum)(void* ctx, int32_t sum);
   bool (*rs_of_sum)(void* ctx, int32_t sum, int8_t* rs);
   void* ctx;
+  // v3 Opt I (NPU_README.md section 25): the NPU quantizes the row sums of
+  // pass 1 (i = 0, MEAN) and pass 2 (i = 1, VAR) itself when mq_ok[i]: k, b,
+  // zero point are MeanQuant::k, ::b, ::out_zp of a MeanQuant with ::fast.
+  // Rows it cannot decide still go through mean_of_sum / rs_of_sum.
+  bool mq_ok[2];
+  int64_t mq_k[2], mq_b[2];
+  int32_t mq_zp[2];
+  bool (*rs_of_var)(void* ctx, int8_t var, int8_t* rs);   // RS from the VAR (needed for mq_ok[1])
 };
 // NPU_LN_OK: out written. NPU_LN_NOT_RUN: nothing written (parameters outside
 // section 14.2, a pass 1 / 2 error, or rs_of_sum said stop): run the ops on
@@ -159,6 +167,7 @@ struct NpuOpStats {
   uint32_t q8_runs;                // RUNs done as RUN_Q8 (also counted in runs)
   uint32_t a_copies, b_copies;     // calls that copied A / B to a K4-stride buffer
   uint32_t prefetches;             // RUNs sent with SET_PF (v3 Opt G)
+  uint32_t mq_rows, mq_cpu_rows;   // ln: rows quantized by the NPU / of those left to the CPU (v3 Opt I)
   uint64_t cycles, run_cycles, requant_cycles;
   uint64_t clean_lines, inval_lines;
   uint64_t cnt[NPU_NUM_CNT];
@@ -186,6 +195,9 @@ extern bool npu_use_pf;
 // instruction (one per range) instead of one cbo per line. Needs the Opt H
 // bitstream; false = one cbo per line (any bitstream).
 extern bool npu_use_cbo_range;
+// v3 Opt I: true (default): LayerNorm lets the NPU quantize the MEAN and VAR
+// of each row (needs the Opt I bitstream). false: the CPU does every row.
+extern bool npu_use_ln_mq;
 void npu_reset_stats(void);
 void npu_print_stats(void);
 

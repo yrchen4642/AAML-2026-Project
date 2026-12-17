@@ -204,8 +204,9 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
           npu_stats.fc.q8_runs + npu_stats.bmm.q8_runs,
           npu_stats.fc.run_errors + npu_stats.bmm.run_errors, npu_stats.fc.a_copies,
           npu_stats.fc.b_copies, npu_stats.bmm.a_copies, npu_stats.bmm.b_copies);
-  fprintf(stderr, "invoke %u npu ln: %u calls %u fallbacks, %u passes, %u errors\n", id,
-          npu_stats.ln.calls, npu_stats.ln.fallbacks, npu_stats.ln.runs, npu_stats.ln.run_errors);
+  fprintf(stderr, "invoke %u npu ln: %u calls %u fallbacks, %u passes, %u errors, MEAN/VAR rows %u by the NPU (%u to the CPU)\n",
+          id, npu_stats.ln.calls, npu_stats.ln.fallbacks, npu_stats.ln.runs, npu_stats.ln.run_errors,
+          npu_stats.ln.mq_rows - npu_stats.ln.mq_cpu_rows, npu_stats.ln.mq_cpu_rows);
   fprintf(stderr, "invoke %u npu sm: %u calls %u fallbacks, %u runs, %u errors\n", id,
           npu_stats.sm.calls, npu_stats.sm.fallbacks, npu_stats.sm.runs, npu_stats.sm.run_errors);
   // v3 Opt G: SET_PF count and the C model's ideal LOAD_A beats (a hit reads no A)
