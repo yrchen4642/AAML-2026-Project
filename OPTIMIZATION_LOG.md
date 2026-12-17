@@ -22,7 +22,7 @@
 | v3 + `sw-v3` | software（張睿承）：LN 每列 MEAN 改用整數算（`MeanQuant`），刪掉不需要的 cbo 和 LN 備份 | 0.067G | 0.038G | 0.029G | 上板 5/5 PASS（`integration-v3` `7f1509c`），bitstream 和上一列相同 |
 | v3 Opt C | FC 一個 DSP 同時算兩列：a_off = 0 時兩列權重放進同一個 A port，由 hardware 判斷，driver 不變 | 0.061G | 0.032G | 0.029G | 上板 5/5 PASS（`hw-v3` `e2ff4ce`，firmware 是 `integration-v3`），完整 SoC post-route（60 MHz）WNS +0.537 ns |
 | v3 Opt D | A buffer 用到 128 KB：M × ceil(K/128) ≤ 1024，FFN down 一個 tile 從 32 列變 64 列，driver 的 tiling 跟著改 | 0.057G | 0.028G | 0.029G | 上板 5/5 PASS（`hw-v3` `75fdbcc`，firmware 是 `integration-v3` `709b237`），完整 SoC post-route（60 MHz）WNS +0.246 ns |
-| v3 Opt E | attention 的 softmax 搬進 NPU（funct7 = 4）：MUL、mask ADD、ADD 疊成的 LUT 和 softmax 一起算，結果直接寫成下一個 BMM 的排列 | 尚待上板 | – | – | simulation 和 host model 通過，尚待合成 |
+| v3 Opt E | attention 的 softmax 搬進 NPU（funct7 = 4）：MUL、mask ADD、ADD 疊成的 LUT 和 softmax 一起算，結果直接寫成下一個 BMM 的排列 | 0.038G | 0.028G | 0.010G | 上板 5/5 PASS（`hw-v3` `05d03dd`，firmware 是 `integration-v3` `23c4c36`），完整 SoC post-route（60 MHz）WNS +0.245 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -30,7 +30,7 @@ v3 Opt A、Opt B 那兩列是在沒有 2c 的 firmware（和 Opt 5 一樣）上�
 
 v3 Opt B 起 clock 是 60 MHz，之前都是 65 MHz。表裡是 cycles，換成時間要用各自的 clock。
 
-v3 Opt C、Opt D 兩列用的是 `integration-v3` 的 firmware（`hw-v3` 加上張睿承的 `sw-v3`），Opt C 之前同一份 firmware 在 Opt B 的 bitstream 上是 66.83M。
+v3 Opt C、Opt D、Opt E 三列用的是 `integration-v3` 的 firmware（`hw-v3` 加上張睿承的 `sw-v3`），Opt C 之前同一份 firmware 在 Opt B 的 bitstream 上是 66.83M。
 
 Opt 3 的兩列是張睿承用 Opt 3 的 bitstream 上板量的，total 是選單 `t` 五筆的平均（`Platform/sw/project/NPU_README.md` 第 13.8 節）。Opt 3 + fusion 的 FC + BMM 和其他 op 是 2026-12-12 在劉冠璘的板子上跑 sample 0 profile 量的（467.85M），同一塊板子 `t` 五筆平均 471.66M，比張睿承量的多 0.5%。Driver 和 fusion 都是張睿承的 software，見下面 Opt 3 一節。
 
@@ -811,7 +811,35 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 
 **Simulation 的 cycle 數（沒有 AXI stall）：** 1000 × 125 一次 `SM_RUN` 142,085 cycles（一列 142），repeat 40,187 cycles。
 
-**預估：** 目前推測 ATTN 從 20.3M 降到 2M 以下（2 × 約 0.2M + 5 × 約 0.05M，加上 cbo 和 `SM_SET`），每筆 inference 約 37M，60 MHz 約 0.62 s。DDR 的延遲和 cbo 的實際 cycle 數尚待上板確認。
+**預估：** ATTN 從 20.3M 降到 2M 以下（2 × 約 0.2M + 5 × 約 0.05M，加上 cbo 和 `SM_SET`），每筆 inference 約 37M，60 MHz 約 0.62 s。實際是 38.21M，多出來的主要是 CPU 建 LUT（見下面的 profile）。
+
+**完整 SoC 的 post-route（2026-12-17，`make prog`，`hw-v3` `05d03dd`，60 MHz）：timing 過了。**
+
+- WNS = +0.245 ns、WHS = +0.010 ns。最慢的是 reset 的 recovery path：`cpu_psr` → CPU BTB `valid_array` 的 async clear，0 層 logic，97% 是 routing。不是 reset 的最慢 path 是 CPU 的 register file → EX 的 jalr target，+1.059 ns（Opt D 是 `m_EX_MEM` → instruction queue 的 CE，+0.575 ns）。報表列出的 path 裡沒有 NPU 的。
+- `softmax_engine` 3,088 LUT（780 個 LUTRAM）、1,561 FF、21 DSP、0 BRAM。整個 SoC LUT 41,831 → 44,881（70.8%），FF 37,469 → 39,067，DSP 177 → 198（82.5%），BRAM 83 個 tile 不變。
+
+**上板（2026-12-17，劉冠璘的板子）：** bitstream 是上面這一版，firmware 是 `integration-v3` `23c4c36`（含 Opt E 的 driver）。選單 `t` 五筆都 PASS，logits 和 Opt D 一樣。
+
+| | Opt D | Opt E | 差 |
+|---|---|---|---|
+| sample 0 | 57.73M | 39.38M | −18.35M |
+| sample 1–4 平均 | 56.60M | 38.21M | −18.39M（−32.5%） |
+| 每筆時間（60 MHz） | 0.943 s | 0.637 s | −0.306 s |
+| 五筆一共 | 4,735 ms | 3,203 ms | |
+
+**profile（sample 0，先跑 `t` 再 profile，38.17M）：**
+
+| op | Opt D | Opt E | 佔比 | 說明 |
+|---|---|---|---|---|
+| FULLY_CONNECTED | 20.39M | 20.39M | 53% | NPU RUN 18.07M：COMPUTE 10.08M、LOAD_A 6.67M、LOAD_B 1.29M |
+| ADD（17 組 LN_NPU） | 7.33M | 7.35M | 19% | `npu_stats.ln` 6.89M：NPU 三個 pass 3.51M，CPU 每列的步驟 2.45M |
+| BATCH_MATMUL | 7.39M | 7.28M | 19% | `npu_stats.bmm` 2.38M，其中 NPU 在跑 1.15M |
+| MUL（8 組 ATTN） | 20.32M | 2.04M | 5% | `npu_stats.sm` 1.05M（NPU 在跑 0.65M）；完整算的兩層 8.31M → 0.34M，const_row 五層 0.70M → 0.23M，最後一層 0.126M → 0.125M |
+| 其他 | 1.00M | 1.11M | 3% | TANH 0.43M、GATHER 0.26M 等 |
+
+- MUL 剩下的約 1M 目前推測是 CPU 建 LUT：每層約 0.12M，最後一層只有 8 列，0.125M 幾乎全是這部分。
+- 現在 FC 佔一半以上。FC 裡 NPU 沒在算的主要是 LOAD_A 6.67M。
+- Log 在 integration 資料夾的 `Platform/build/board_logs/20261217-181325_optE.log`，profile 在 `Platform/build/profiles/`，都不在 git 裡。
 
 ---
 
