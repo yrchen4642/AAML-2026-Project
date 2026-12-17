@@ -283,11 +283,11 @@ static int8_t ref_q8(int64_t dot, int32_t bias, const Q8& q) {
 
 static uint32_t run_q8(const void* A, const void* B, void* C, const void* bias, uint32_t M,
                        uint32_t K, uint32_t N, uint32_t ldc, int32_t ao, int32_t bo,
-                       const Q8& q) {
+                       const Q8& q, uint32_t bias_rs2 = NPU_BIAS_ROW) {
   npu_set_a(A); npu_set_b(B); npu_set_c(C);
   npu_emu_set_mk(M, K); npu_emu_set_nl(N, ldc);
   npu_set_ofs(ao, bo);
-  npu_emu_set_bias(bias);
+  npu_emu_set_bias(bias, bias_rs2);
   npu_emu_set_qm(q.mult, q.shift);
   npu_emu_set_qo(q.ofs, q.act);
   return npu_run_q8();
@@ -326,13 +326,14 @@ static Q8 rand_q8(int K) {
 
 // Random RUN_Q8: garbage pad bytes, C starting at byte c_lo of a word, and a
 // sentinel byte everywhere the NPU must not write (between rows, around C).
+// bias_vec: bias[n] (v3 Opt F) instead of bias[m].
 static void q8_case(int M, int K, int N, int ldc, int32_t ao, int32_t bo, int c_lo,
-                    bool with_bias, const Q8& q) {
+                    bool with_bias, const Q8& q, bool bias_vec = false) {
   const int K4 = npu_k4(K);
   Buf8 A((size_t)M * K4), B((size_t)N * K4);
   fill_i8(A.p(), (size_t)M * K4);
   fill_i8(B.p(), (size_t)N * K4);
-  std::vector<int32_t> bias(M);
+  std::vector<int32_t> bias(bias_vec ? N : M);
   for (auto& x : bias) x = rnd_bias();
   const size_t span = (size_t)(N - 1) * ldc + M;
   const int8_t kSent = 0x5A;
@@ -340,28 +341,30 @@ static void q8_case(int M, int K, int N, int ldc, int32_t ao, int32_t bo, int c_
   memset(Cb.p(), kSent, span + 16);
   int8_t* C = Cb.p() + 4 + c_lo;
   const uint32_t st = run_q8(A.p(), B.p(), C, with_bias ? bias.data() : nullptr, M, K, N, ldc,
-                             ao, bo, q);
+                             ao, bo, q, bias_vec ? NPU_BIAS_VEC : NPU_BIAS_ROW);
   bool ok = st == NPU_STATUS_OK;
   for (long i = -4 - c_lo; i < (long)span + 8 && ok; ++i) {
     const int8_t got = C[i];
     if (i >= 0 && i < (long)span && i % ldc < M) {
       const int n = (int)(i / ldc), m = (int)(i % ldc);
       const int64_t dot = ref_dot(A.p() + (size_t)m * K4, B.p() + (size_t)n * K4, K, ao, bo);
-      ok = got == ref_q8(dot, with_bias ? bias[m] : 0, q);
+      ok = got == ref_q8(dot, with_bias ? bias[bias_vec ? n : m] : 0, q);
     } else {
       ok = got == kSent;
     }
   }
   char msg[200];
-  snprintf(msg, sizeof msg, "q8 M=%d K=%d N=%d ldc=%d c_lo=%d bias=%d mult=0x%x shift=%d ofs=%d act=0x%x",
-           M, K, N, ldc, c_lo, with_bias, q.mult, (int32_t)q.shift, (int32_t)q.ofs, q.act);
+  snprintf(msg, sizeof msg, "q8 M=%d K=%d N=%d ldc=%d c_lo=%d bias=%d%s mult=0x%x shift=%d ofs=%d act=0x%x",
+           M, K, N, ldc, c_lo, with_bias, bias_vec ? "[n]" : "", q.mult, (int32_t)q.shift,
+           (int32_t)q.ofs, q.act);
   check(ok, msg);
 }
 
 // One RUN_Q8 limit case: expect OK (and correct C) or PARAM_ERR (and C untouched).
-// bias_mode: 0 none, 1 aligned, 2 misaligned. misalign: 1 A, 2 B.
+// bias_mode: 0 none, 1 aligned, 2 misaligned. misalign: 1 A, 2 B. bias_rs2: SET_BIAS rs2.
 static void q8_limit(const char* name, uint32_t M, uint32_t K, uint32_t N, uint32_t ldc,
-                     const Q8& q, bool expect_ok, int bias_mode = 1, int misalign = 0) {
+                     const Q8& q, bool expect_ok, int bias_mode = 1, int misalign = 0,
+                     uint32_t bias_rs2 = NPU_BIAS_ROW) {
   const int Mi = (int)std::min<uint32_t>(std::max<uint32_t>(M, 1), 300);
   const int Ki = (int)std::min<uint32_t>(std::max<uint32_t>(K, 1), 2100);
   const int Ni = (int)std::min<uint32_t>(std::max<uint32_t>(N, 1), 4200);
@@ -370,7 +373,7 @@ static void q8_limit(const char* name, uint32_t M, uint32_t K, uint32_t N, uint3
   Buf8 A((size_t)Mi * K4 + 8), B((size_t)Ni * K4 + 8);
   fill_i8(A.p(), (size_t)Mi * K4 + 8);
   fill_i8(B.p(), (size_t)Ni * K4 + 8);
-  std::vector<int32_t> bias(Mi + 2);
+  std::vector<int32_t> bias(std::max(Mi, Ni) + 2);
   for (auto& x : bias) x = rnd(-5000, 5000);
   const void* bp = bias_mode == 0 ? nullptr : (const int8_t*)bias.data() + 2 * (bias_mode == 2);
   const int8_t* a = A.p() + (misalign == 1);
@@ -379,7 +382,7 @@ static void q8_limit(const char* name, uint32_t M, uint32_t K, uint32_t N, uint3
   Buf8 Cb(bytes);
   memset(Cb.p(), 0x5A, bytes);
   int8_t* c = Cb.p() + 3;                      // C never needs to be aligned
-  const uint32_t st = run_q8(a, b, c, bp, M, K, N, ldc, 0, 0, q);
+  const uint32_t st = run_q8(a, b, c, bp, M, K, N, ldc, 0, 0, q, bias_rs2);
   bool ok;
   if (expect_ok) {
     ok = st == NPU_STATUS_OK;
@@ -387,7 +390,7 @@ static void q8_limit(const char* name, uint32_t M, uint32_t K, uint32_t N, uint3
       for (int m = 0; m < Mi && ok; ++m) {
         const int64_t dot = ref_dot(a + (size_t)m * K4, b + (size_t)n * K4, Ki, 0, 0);
         int32_t bm = 0;
-        if (bp) memcpy(&bm, (const int8_t*)bp + 4 * m, 4);
+        if (bp) memcpy(&bm, (const int8_t*)bp + 4 * (bias_rs2 == NPU_BIAS_VEC ? n : m), 4);
         ok = c[(size_t)n * ldc + m] == ref_q8(dot, bm, q);
       }
   } else {
@@ -431,6 +434,19 @@ static void test_q8() {
   q8_case(9, 33, 4, 9, 128, -128, 2, true, q8_of(1 << 30, 0, -128, -128, 127));   // shift = 0
   q8_case(9, 33, 4, 9, 128, -128, 3, true, q8_of(1 << 30, -8, 127, 5, 5));        // act_min = act_max
   q8_case(9, 33, 4, 9, -128, 128, 0, true, q8_of(1 << 30, -8, -128, -128, -128));
+  // v3 Opt F: bias[n]. The V FC with A = tokens, B = weight rows (V^T out,
+  // rows 128 bytes apart), and random shapes with N up to 512
+  q8_case(125, 512, 512, 128, 0, 0, 0, true, rand_q8(512), true);
+  q8_case(125, 512, 64, 128, 0, 0, 0, true, rand_q8(512), true);
+  q8_case(1, 1, 512, 1, 0, 0, 1, true, rand_q8(1), true);
+  for (int i = 0; i < 100; ++i) {
+    const int M = rnd(1, 256);
+    const int kmax = std::min(NPU_MAX_K, NPU_A_BUF_CHUNKS / M * 128);
+    const int K = rnd(1, std::min(kmax, 200));
+    const int N = rnd(0, 3) == 0 ? rnd(400, NPU_BIAS_VEC_MAX_N) : rnd(1, 9);
+    q8_case(M, K, N, M + rnd(0, 9), rnd(-128, 128), rnd(-128, 128), rnd(0, 3), rnd(0, 3) != 0,
+            rand_q8(K), true);
+  }
 
   // limits, both sides of every boundary that RUN_Q8 adds or changes
   const Q8 ok_q = q8_of(1 << 30, -8, 0, -128, 127);
@@ -464,6 +480,15 @@ static void test_q8() {
   q8_limit("act_min=act_max", 5, 4, 2, 5, q8_of(1 << 30, -8, 0, -3, -3), true);
   q8_limit("act 0x00800000 (max=128)", 5, 4, 2, 5, Q8{1u << 30, (uint32_t)-8, 0, 0x00800000u}, false);
   q8_limit("act 0x007F0080 (min=128)", 5, 4, 2, 5, Q8{1u << 30, (uint32_t)-8, 0, 0x007F0080u}, false);
+  q8_limit("bias[n] N=512", 5, 4, 512, 5, ok_q, true, 1, 0, NPU_BIAS_VEC);
+  q8_limit("bias[n] N=513", 5, 4, 513, 5, ok_q, false, 1, 0, NPU_BIAS_VEC);
+  q8_limit("no bias, rs2=1, N=512", 5, 4, 512, 5, ok_q, true, 0, 0, NPU_BIAS_VEC);
+  q8_limit("no bias, rs2=1, N=513", 5, 4, 513, 5, ok_q, false, 0, 0, NPU_BIAS_VEC);
+  q8_limit("bias[m] N=4096", 5, 4, 4096, 5, ok_q, true, 1, 0, NPU_BIAS_ROW);
+  q8_limit("bias rs2=2", 5, 4, 2, 5, ok_q, false, 1, 0, 2);
+  q8_limit("bias rs2=0x80000001", 5, 4, 2, 5, ok_q, false, 1, 0, 0x80000001u);
+  q8_limit("no bias, rs2=3", 5, 4, 2, 5, ok_q, false, 0, 0, 3);
+  q8_limit("bias[n] misaligned", 5, 4, 2, 5, ok_q, false, 2, 0, NPU_BIAS_VEC);
 
   // counters: bias words go to LOAD_A, WRITE_C counts the words each row touches
   {
@@ -489,6 +514,14 @@ static void test_q8() {
     npu_read_cnts(&t1);
     check(st2 == NPU_STATUS_PARAM_ERR && memcmp(&t0, &t1, sizeof t0) == 0,
           "q8 cnt: PARAM_ERR RUN_Q8 leaves the counters unchanged");
+    std::vector<int32_t> bias_n(N);
+    npu_read_cnts(&t0);
+    const uint32_t st3 = run_q8(A.p(), B.p(), Cb.p() + c_lo, bias_n.data(), M, K, N, ldc, 0, 0,
+                                ok_q, NPU_BIAS_VEC);
+    npu_read_cnts(&t1);
+    const npu_cnt_t d3 = cnt_delta(t0, t1);
+    check(st3 == NPU_STATUS_OK && d3.c[NPU_CNT_LOAD_A] == (uint32_t)(M * K4 / 4 + N),
+          "q8 cnt: bias[n] reads N words in LOAD_A");
   }
 }
 

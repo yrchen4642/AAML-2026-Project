@@ -17,13 +17,16 @@
 // v3 Opt E (funct7 = 4): attention softmax rows, int8 -> int8, with the
 // MUL / mask ADD / ADD chain in front folded into one 256-entry table
 // (NPU_README.md section 21).
+// v3 Opt F: SET_BIAS rs2 = 1 indexes the bias by vector (bias[n], N <= 512)
+// for FCs run with A = activations and B = weights (NPU_README.md section 22).
 // =============================================================================
 #ifndef NPU_CMD_H
 #define NPU_CMD_H
 
 #include <stdint.h>
 
-#define NPU_IF_VERSION 5   // 2 + funct7 = 1 (Opt 3) + funct7 = 2 (Opt 5) + funct7 = 4 (v3 Opt E)
+#define NPU_IF_VERSION 6   // 2 + funct7 = 1 (Opt 3) + funct7 = 2 (Opt 5) + funct7 = 4 (v3 Opt E)
+                           // + SET_BIAS rs2 (v3 Opt F)
 
 // ---- Commands: cfu_raw_op(funct3, funct7 = 0, rs1, rs2) -> rd ---------------
 #define NPU_F3_SET_A   0   // rs1 = byte address of A tile row 0         rd = 0
@@ -41,9 +44,14 @@
 // SET_A/B/C/MK/NL/OFS are shared between RUN and RUN_Q8.
 #define NPU_F7_Q8        1
 #define NPU_F3_SET_BIAS  0  // rs1 = byte address of bias[0] (int32), 0 = no bias
+                            // rs2 = bias index (v3 Opt F, below)
 #define NPU_F3_SET_QM    1  // rs1 = output_multiplier, rs2 = output_shift
 #define NPU_F3_SET_QO    2  // rs1 = output_offset, rs2 = act_min[15:0] | act_max[31:16]
 #define NPU_F3_RUN_Q8    4  // int8 C, ldc in bytes; BLOCKING        rd = status
+#define NPU_BIAS_ROW     0  // SET_BIAS rs2: x = acc + bias[m]
+#define NPU_BIAS_VEC     1  // SET_BIAS rs2: x = acc + bias[n], needs N <= NPU_BIAS_VEC_MAX_N
+                            // (other rs2 values: RUN_Q8 returns status 2)
+#define NPU_BIAS_VEC_MAX_N 512
 
 // ---- Opt 5 commands (LayerNorm): cfu_raw_op(funct3, funct7 = 2, rs1, rs2) ----
 // funct7 bit 1 selects these (bit 0 is then ignored). funct3 = 7 stays
@@ -149,7 +157,8 @@
 #define NPU_CACHE_LINE    32       // D-cache line in bytes (cbo granularity)
 
 // RUN_Q8 only: ldc is in bytes (M <= ldc <= NPU_MAX_LDC), C may be any byte
-// address, bias must be word aligned (or 0), and
+// address, bias must be word aligned (or 0), the bias index NPU_BIAS_ROW or
+// NPU_BIAS_VEC (with N <= 512, checked with or without a bias), and
 #define NPU_Q8_SHIFT_MIN  (-31)    // output_shift in [-31, 0]: right shift only
 #define NPU_Q8_SHIFT_MAX  0
 #define NPU_Q8_OUT_MIN    (-128)   // output_offset, act_min, act_max in [-128, 127]
@@ -185,7 +194,7 @@ void     npu_emu_set_nl(uint32_t N, uint32_t ldc);
 void     npu_emu_set_ofs(int32_t a_off, int32_t b_off);
 uint32_t npu_emu_run(void);
 uint32_t npu_emu_read_cnt(uint32_t idx);
-void     npu_emu_set_bias(const void* p);
+void     npu_emu_set_bias(const void* p, uint32_t mode);   // mode = raw rs2
 void     npu_emu_set_qm(uint32_t mult, uint32_t shift);   // raw 32-bit rs1, rs2
 void     npu_emu_set_qo(uint32_t ofs, uint32_t act);      // raw 32-bit rs1, rs2
 uint32_t npu_emu_run_q8(void);
@@ -208,7 +217,8 @@ static inline void     npu_set_nl(int N, int ldc)            { npu_emu_set_nl((u
 static inline void     npu_set_ofs(int32_t ao, int32_t bo)   { npu_emu_set_ofs(ao, bo); }
 static inline uint32_t npu_run(void)                         { return npu_emu_run(); }
 static inline uint32_t npu_read_cnt(uint32_t idx)            { return npu_emu_read_cnt(idx); }
-static inline void     npu_set_bias(const int32_t* p)        { npu_emu_set_bias(p); }
+static inline void     npu_set_bias(const int32_t* p)        { npu_emu_set_bias(p, NPU_BIAS_ROW); }
+static inline void     npu_set_bias_vec(const int32_t* p)    { npu_emu_set_bias(p, NPU_BIAS_VEC); }
 static inline void     npu_set_qm(int32_t mult, int32_t shift) {
   npu_emu_set_qm((uint32_t)mult, (uint32_t)shift);
 }
@@ -256,7 +266,10 @@ static inline uint32_t npu_read_cnt(uint32_t idx) {
   return cfu_raw_op(NPU_F3_READ_CNT, 0, idx, 0);
 }
 static inline void npu_set_bias(const int32_t* p) {
-  cfu_raw_op(NPU_F3_SET_BIAS, NPU_F7_Q8, (uint32_t)(uintptr_t)p, 0);
+  cfu_raw_op(NPU_F3_SET_BIAS, NPU_F7_Q8, (uint32_t)(uintptr_t)p, NPU_BIAS_ROW);
+}
+static inline void npu_set_bias_vec(const int32_t* p) {
+  cfu_raw_op(NPU_F3_SET_BIAS, NPU_F7_Q8, (uint32_t)(uintptr_t)p, NPU_BIAS_VEC);
 }
 static inline void npu_set_qm(int32_t mult, int32_t shift) {
   cfu_raw_op(NPU_F3_SET_QM, NPU_F7_Q8, (uint32_t)mult, (uint32_t)shift);
