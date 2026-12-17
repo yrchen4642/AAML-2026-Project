@@ -33,6 +33,7 @@ NpuStats npu_stats;
 bool npu_use_q8 = true;
 bool npu_use_sm = true;
 bool npu_use_vt = true;
+bool npu_use_pf = true;
 
 void npu_reset_stats(void) {
   npu_stats = NpuStats();
@@ -47,10 +48,10 @@ static void print_u64(uint64_t v) {
 
 static void print_op_stats(const char* name, const NpuOpStats& s) {
   printf("[NPU] %-3s calls=%lu fallbacks=%lu runs=%lu q8_runs=%lu errors=%lu copies_a=%lu "
-         "copies_b=%lu\n",
+         "copies_b=%lu prefetches=%lu\n",
          name, (unsigned long)s.calls, (unsigned long)s.fallbacks, (unsigned long)s.runs,
          (unsigned long)s.q8_runs, (unsigned long)s.run_errors, (unsigned long)s.a_copies,
-         (unsigned long)s.b_copies);
+         (unsigned long)s.b_copies, (unsigned long)s.prefetches);
   printf("[NPU] %-3s cycles=", name);
   print_u64(s.cycles);
   printf(" run=");
@@ -383,6 +384,17 @@ static bool matrix_times_vectors(const int8_t* A, const int32_t* bias, int M, in
       }
       npu_set_a(a);
       npu_set_mk(mc, K);
+      // v3 Opt G: name the next tile (the next one of this chunk, or tile 0 of
+      // the next chunk) so the NPU reads it during this RUN and the next RUN
+      // skips LOAD_A. A does not change during the call and was cleaned above;
+      // not with copy_a, where g_Apad is rewritten for every tile.
+      if (npu_use_pf && !copy_a) {
+        const int m1 = m0 + Mc < M ? m0 + Mc : (n0 + Nc < N ? 0 : -1);
+        if (m1 >= 0) {
+          npu_set_pf(A + (size_t)m1 * lda, min_i(Mc, M - m1));
+          st.prefetches++;
+        }
+      }
       st.runs++;
       uint32_t status;
       const uint64_t t0 = perf_get_mcycle64();
@@ -559,9 +571,17 @@ bool npu_bmm_int8_kn_batch(const int8_t* x, const int8_t* y, int8_t* out, int ba
       st.clean_lines += cache_clean(A, (uint32_t)ya);
     }
     const int8_t* bx = all_x ? B + b * xb : x + (size_t)b * R * K;
+    // v3 Opt G: with all_y every batch's A is in place before the loop and
+    // nothing writes it during the loop: read the next one during this RUN.
+    // matrix_times_vectors has one tile here, so it sends no SET_PF itself.
+    if (npu_use_pf && all_y && b + 1 < batches) {
+      npu_set_pf(A + (b + 1) * ya, C);
+      st.prefetches++;
+    }
     if (run_op(st, a, nullptr, C, K, bx, R, out + b * out_bstride, q, 0,
                kPadA | (all_x ? kPadB : 0) | (one_out ? kOutReady : 0), ldo))
       continue;
+    npu_set_pf(nullptr, 0);   // run_op may have returned before its RUN
     if (one_out) st.inval_lines += out_finish(out, all_bytes, true);
     if (!stage_all) return false;   // inputs untouched: the caller falls back
     // Everything is staged, but the output may already have overwritten x or

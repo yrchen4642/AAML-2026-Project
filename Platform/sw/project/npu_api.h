@@ -158,6 +158,7 @@ struct NpuOpStats {
   uint32_t runs, run_errors;
   uint32_t q8_runs;                // RUNs done as RUN_Q8 (also counted in runs)
   uint32_t a_copies, b_copies;     // calls that copied A / B to a K4-stride buffer
+  uint32_t prefetches;             // RUNs sent with SET_PF (v3 Opt G)
   uint64_t cycles, run_cycles, requant_cycles;
   uint64_t clean_lines, inval_lines;
   uint64_t cnt[NPU_NUM_CNT];
@@ -177,6 +178,10 @@ extern bool npu_use_sm;
 // true (default): npu_fc_int8_vt uses the NPU. false: it always returns false
 // (the V FC and probs x V BATCH_MATMUL go back to FC_HEADS + build_yt).
 extern bool npu_use_vt;
+// true (default): when an FC or BATCH_MATMUL has more than one RUN, each RUN
+// names the next A tile with SET_PF (v3 Opt G) so the NPU reads it while it
+// computes. false: no SET_PF (A/B measurements).
+extern bool npu_use_pf;
 void npu_reset_stats(void);
 void npu_print_stats(void);
 

@@ -376,6 +376,53 @@ static void test_fc_vt(int N, int K, int M, int w_off, int buf_off, bool want_us
   report(ok, true, msg);
 }
 
+// v3 Opt G: an FC with several A tiles sends SET_PF for every tile but the
+// first, so only the first tile is read in LOAD_A (C model counters). The
+// weights are then changed and the FC run again: the C model keeps the copy a
+// prefetch read, so a hit left over from the first call would give old values.
+static void test_fc_pf(int B, int K, int M, int H, bool want_pf) {
+  FullyConnectedParams p = rand_params(true);
+  Buf8 in((size_t)B * K, 0), w((size_t)M * K, 0);
+  fill_i8(in.p(), (size_t)B * K);
+  std::vector<int32_t> bias(M);
+  for (auto& x : bias) x = rnd(-60000, 60000);
+  const int df[2] = {M, K}, dout[2] = {B, M};
+  RuntimeShape fs(2, df), os(2, dout);
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  const int K4 = (K + 3) & ~3;
+  int Mc = std::min(std::min(M, NPU_MAX_M), NPU_A_MAX_ROWS(K));
+  if (H > 0) { Mc = std::min(Mc, H); while (H % Mc != 0) --Mc; }
+  const int tiles = (M + Mc - 1) / Mc;
+  bool ok = true;
+  unsigned long pf[2] = {0, 0}, la[2] = {0, 0};
+  for (int pass = 0; pass < 2 && ok; ++pass) {
+    fill_i8(w.p(), (size_t)M * K);
+    std::vector<int8_t> plain((size_t)B * M), got((size_t)B * M);
+    orig_fc(p, fs, os, in.p(), w.p(), bias.data(), plain.data());
+    const NpuOpStats s0 = npu_stats.fc;
+    const bool used = H > 0 ? npu_fc_int8_heads(in.p(), w.p(), bias.data(), got.data(), B, K, M, H, q)
+                            : npu_fc_int8(in.p(), w.p(), bias.data(), got.data(), B, K, M, q);
+    pf[pass] = npu_stats.fc.prefetches - s0.prefetches;
+    la[pass] = (unsigned long)(npu_stats.fc.cnt[NPU_CNT_LOAD_A] - s0.cnt[NPU_CNT_LOAD_A]);
+    ok = used;
+    if (H > 0) {   // heads layout: out[(m / H) * B * H + b * H + m % H]
+      for (int b = 0; b < B && ok; ++b)
+        for (int m = 0; m < M && ok; ++m)
+          ok = got[(size_t)(m / H) * B * H + (size_t)b * H + m % H] == plain[(size_t)b * M + m];
+    } else {
+      ok = ok && got == plain;
+    }
+    const unsigned long want_n = want_pf ? (unsigned long)(tiles - 1) : 0ul;
+    const unsigned long want_la = (unsigned long)((want_pf ? Mc : M) * K4 / 4 + M);   // + bias words
+    ok = ok && pf[pass] == want_n && la[pass] == want_la;
+  }
+  char msg[200];
+  snprintf(msg, sizeof msg, "FC pf in[%d,%d] W[%d,%d] H=%d tiles=%d prefetches=%lu,%lu load_a=%lu,%lu",
+           B, K, M, K, H, tiles, pf[0], pf[1], la[0], la[1]);
+  report(ok, true, msg);
+}
+
 // npu_bmm_int8_kn: x [R][K] times y [K][C] (y not transposed), against plain loops.
 // ldo > 0: output rows ldo bytes apart; the bytes between rows stay untouched.
 static void test_bmm_kn(int R, int C, int K, int x_off, int y_off, bool want_used, int ldo = 0) {
@@ -843,6 +890,31 @@ int main(int argc, char** argv) {
     npu_use_q8 = false;
     test_fc_vt(125, 512, 512, 0, 0, false);         // RUN_Q8 off
     npu_use_q8 = true;
+    g_bert_quant = bq;
+  }
+
+  // ---- v3 Opt G: SET_PF for the next A tile -----------------------------------
+  printf("== A prefetch (v3 Opt G)\n");
+  {
+    const bool bq = g_bert_quant;
+    g_bert_quant = true;
+    test_fc_pf(125, 512, 2048, 0, true);            // BERT FFN up: 8 tiles of 256
+    test_fc_pf(125, 2048, 512, 0, true);            // FFN down: 8 tiles of 64
+    test_fc_pf(125, 512, 512, 64, true);            // Q / K heads: 8 tiles of 64
+    test_fc_pf(1, 512, 512, 0, true);               // N = 1
+    test_fc_pf(9, 64, 100, 0, true);                // one tile: no SET_PF
+    test_fc_pf(9, 64, 600, 0, true);                // 3 tiles, the last one shorter
+    npu_use_pf = false;
+    test_fc_pf(125, 512, 2048, 0, false);           // switched off
+    npu_use_pf = true;
+    {
+      const uint32_t p0 = npu_stats.bmm.prefetches;
+      test_bmm_kn_overlap(8, 125, 64, 125, 0, true, true);   // probs x V^T: 7 SET_PF
+      const uint32_t n = npu_stats.bmm.prefetches - p0;
+      char msg[96];
+      snprintf(msg, sizeof msg, "BMM kn 8 batches y^T: %u prefetches", n);
+      report(n == 7, true, msg);
+    }
     g_bert_quant = bq;
   }
 

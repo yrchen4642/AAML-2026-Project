@@ -208,6 +208,15 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
           npu_stats.ln.calls, npu_stats.ln.fallbacks, npu_stats.ln.runs, npu_stats.ln.run_errors);
   fprintf(stderr, "invoke %u npu sm: %u calls %u fallbacks, %u runs, %u errors\n", id,
           npu_stats.sm.calls, npu_stats.sm.fallbacks, npu_stats.sm.runs, npu_stats.sm.run_errors);
+  // v3 Opt G: SET_PF count and the C model's ideal LOAD_A beats (a hit reads no A)
+  fprintf(stderr, "invoke %u npu prefetch: fc %u bmm %u, load_a fc %lu bmm %lu\n", id,
+          npu_stats.fc.prefetches, npu_stats.bmm.prefetches,
+          (unsigned long)npu_stats.fc.cnt[NPU_CNT_LOAD_A], (unsigned long)npu_stats.bmm.cnt[NPU_CNT_LOAD_A]);
+  fprintf(stderr, "invoke %u npu cbo lines (clean/inval): fc %lu/%lu bmm %lu/%lu ln %lu/%lu sm %lu/%lu\n",
+          id, (unsigned long)npu_stats.fc.clean_lines, (unsigned long)npu_stats.fc.inval_lines,
+          (unsigned long)npu_stats.bmm.clean_lines, (unsigned long)npu_stats.bmm.inval_lines,
+          (unsigned long)npu_stats.ln.clean_lines, (unsigned long)npu_stats.ln.inval_lines,
+          (unsigned long)npu_stats.sm.clean_lines, (unsigned long)npu_stats.sm.inval_lines);
 #ifdef HOST_HAS_FUSION
   fprintf(stderr, "invoke %u ln out overlaps input %u, lost %u\n", id,
           aaml_fusion_stats.ln_overlap, aaml_fusion_stats.ln_lost);
