@@ -40,8 +40,11 @@
 //   funct3 = 2  LN_RD_SUM   rs1 = row（< 128，其他值回 0）                     rd = S[row]（int32）
 //   funct3 = 3  LN_SET_MEAN rs1 = row（< 128，其他值忽略），rs2[7:0] = mean     rd = 0
 //   funct3 = 4  LN_SET_RS   rs1 = row（< 128，其他值忽略），rs2[7:0] = rs       rd = 0
-//   funct3 = 5、6 不做事，rd = 0；funct3 = 7 不管 funct7 都是 READ_CNT。
+//   funct3 = 5  LN_RD_Q     rs1 = row（< 128，其他值回 0）                     rd = {OK[row], Q[row]}（v3 Opt I）
+//   funct3 = 6 不做事，rd = 0；funct3 = 7 不管 funct7 都是 READ_CNT。
 // LN_RUN 的檢查在 ln_engine（params_ok_o），不符合或 pass 不是 1–3 就回 status 2，不發 AXI request。
+// v3 Opt I（sw/project/NPU_README.md 第 25 節）：FLAGS 的 bit 1 / bit 2 打開時，pass 1 / pass 2 最後 NPU 把每一列的
+//   S 量化成 MEAN / VAR（Q[row]），判斷得出來的列 OK[row] = 1，pass 1 的同時寫進 MEAN[row]。
 //
 // v3 Opt E（sw/project/NPU_README.md 第 21 節）：funct7 的 bit 2 = 1 時是 softmax 的指令（不看 bit 0、1）：
 //   funct3 = 0  SM_SET   rs1 = 參數編號，rs2 = 值                                   rd = 0
@@ -167,6 +170,7 @@ module NPU (
     localparam FUNCT3_LN_RD_SUM   = 3'd2;
     localparam FUNCT3_LN_SET_MEAN = 3'd3;
     localparam FUNCT3_LN_SET_RS   = 3'd4;
+    localparam FUNCT3_LN_RD_Q     = 3'd5;     // v3 Opt I
 
     localparam FUNCT3_SM_SET  = 3'd0;     // funct7[2] = 1
     localparam FUNCT3_SM_LOAD = 3'd1;
@@ -355,6 +359,7 @@ module NPU (
     wire        ln_mean_we   = ln_idle_cmd && (funct3_i[2:0] == FUNCT3_LN_SET_MEAN) && ln_row_ok;
     wire        ln_rs_we     = ln_idle_cmd && (funct3_i[2:0] == FUNCT3_LN_SET_RS) && ln_row_ok;
     wire [31:0] ln_sum;
+    wire [ 8:0] ln_q;
     wire        ln_params_ok;
     wire        ln_rsp_valid;
     wire [ 1:0] ln_rsp_err;
@@ -372,6 +377,7 @@ module NPU (
         .row_i         (rs1_i[6:0]),
         .row_val_i     (rs2_i[7:0]),
         .sum_o         (ln_sum),
+        .q_o           (ln_q),
         .params_ok_o   (ln_params_ok),
         .cmd_valid_i   (ln_valid_r),
         .cmd_pass_i    (ln_pass_r),
@@ -613,6 +619,7 @@ module NPU (
                                     end
                                 end
                                 FUNCT3_LN_RD_SUM: NPU_out <= ln_row_ok ? ln_sum : 32'd0;
+                                FUNCT3_LN_RD_Q:   NPU_out <= ln_row_ok ? {23'd0, ln_q} : 32'd0;
                                 default: ;
                             endcase
                         end else begin

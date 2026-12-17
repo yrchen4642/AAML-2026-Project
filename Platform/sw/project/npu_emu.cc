@@ -30,6 +30,8 @@
 // Each op is TFLM's int8 kernel (ADD / SUB left_shift 20, SQUARED_DIFFERENCE
 // left_shift 7, activation [-128, 127]), written from the definitions.
 // LN_RUN does not change the READ_CNT counters.
+// v3 Opt I (section 25): FLAGS bit 1 / bit 2 add the row quantizer
+// (npu_emu_ln_mq) at the end of pass 1 / pass 2; LN_RD_Q reads its result.
 //
 // v3 Opt G A prefetch (funct7 = 8, NPU_README.md section 23): an OK RUN with
 // SET_PF rs1 != 0 copies that tile (rs2 rows of K4 bytes) into the other bank
@@ -348,6 +350,9 @@ static bool      emu_ln_bad[NPU_LN_NUM_OPS][NPU_LN_NUM_FIELDS];
 static int8_t    emu_ln_x[NPU_LN_MAX_ROWS * NPU_LN_MAX_COLS];
 static int32_t   emu_ln_s[NPU_LN_MAX_ROWS];
 static int8_t    emu_ln_mean[NPU_LN_MAX_ROWS], emu_ln_rs[NPU_LN_MAX_ROWS];
+// v3 Opt I: k, b words of the two row quantizers (0 MEAN, 1 VAR) and Q / OK
+static uint32_t  emu_ln_mq_w[2][4];               // K_LO, K_HI, B_LO, B_HI
+static uint32_t  emu_ln_qok[NPU_LN_MAX_ROWS];     // OK << 8 | (uint8_t)Q
 
 static bool ln_field_ok(uint32_t field, int32_t v) {
   switch (field) {
@@ -370,6 +375,8 @@ static void ln_store(uint32_t idx, uintptr_t addr, uint32_t val) {
     emu_ln_cols = val;
   } else if (idx == NPU_LN_FLAGS) {
     emu_ln_flags = val;
+  } else if (idx >= NPU_LN_MQ_K_LO(0) && idx <= NPU_LN_MQ_B_HI(1)) {
+    emu_ln_mq_w[(idx - 8) / 4][(idx - 8) % 4] = val;
   } else if (idx < 128 && (idx >> 4) >= 1 && (idx & 15u) < NPU_LN_NUM_FIELDS) {
     const uint32_t op = (idx >> 4) - 1, field = idx & 15u;
     emu_ln_q[op][field] = (int32_t)val;
@@ -395,6 +402,50 @@ void npu_emu_ln_set_mean(uint32_t row, uint32_t val) {
 }
 void npu_emu_ln_set_rs(uint32_t row, uint32_t val) {
   if (row < NPU_LN_MAX_ROWS) emu_ln_rs[row] = (int8_t)val;
+}
+uint32_t npu_emu_ln_rd_q(uint32_t row) { return row < NPU_LN_MAX_ROWS ? emu_ln_qok[row] : 0u; }
+
+// v3 Opt I (NPU_README.md section 25): the Q32 test of fast_ops.cc
+// mean_quant, with a tighter margin. Units of 2^-32; r = sum * scale / n +
+// bias exactly (scale, bias the floats TFLM uses), p = sum * k.
+//   v = p + b is r * 2^32 off by at most |sum| * (1/2 + 2^-11) + 1/2 < 2^15 + 2
+//     (k, b rounded from doubles, |sum| <= 2^16).
+//   The float code z = fl(fl(fl(sum / n) * scale) + bias) is off from r by at
+//     most (3 |x| + |bias|) * 2^-24 * (1 + 2^-22), x = sum * scale / n, which
+//     is below (3 |p| + |b|) * 2^-24 * 1.0001 + 0.01 in these units.
+//   margin = ((3 |p| + |b|) >> 23) + 2^16 is larger than the two together.
+// When t = v + 2^31 is farther than margin from a multiple of 2^32, r + 1/2
+// and z + 1/2 lie strictly inside the same integer interval: z is no tie and
+// TfLiteRound(z) = floor(z + 1/2) = floor(t / 2^32). With |fl| < 2^16 the
+// + zero point and the clamp are exact in float.
+uint32_t npu_emu_ln_mq(int32_t sum, int64_t k, int64_t b, int32_t zp) {
+  const int64_t p = (int64_t)sum * k;
+  const int64_t t = p + b + ((int64_t)1 << 31);
+  const int64_t fl = t >> 32;                                     // floor
+  const uint32_t frac = (uint32_t)(uint64_t)t;
+  const uint64_t ap = p < 0 ? (uint64_t)-p : (uint64_t)p;
+  const uint64_t ab = b < 0 ? (uint64_t)-b : (uint64_t)b;
+  const uint64_t margin = ((3 * ap + ab) >> 23) + ((uint64_t)1 << 16);
+  const uint32_t dist = frac < 0x80000000u ? frac : (uint32_t)(0u - frac);
+#ifdef MUT_LN_MQ_NO_MARGIN
+  const bool ok = fl > -(1 << 16) && fl < (1 << 16);   // bug: no margin test
+  (void)margin;
+  (void)dist;
+#else
+  const bool ok = dist > margin && fl > -(1 << 16) && fl < (1 << 16);
+#endif
+  if (!ok) return 0u;
+  const int32_t r = (int32_t)fl + zp;
+  return 0x100u | (uint8_t)(int8_t)(r < -128 ? -128 : (r > 127 ? 127 : r));
+}
+
+static int64_t ln_mq_k(int i) {   // sign-extended {K_HI[10:0], K_LO}
+  const uint64_t v = (uint64_t)(emu_ln_mq_w[i][1] & 0x7FFu) << 32 | emu_ln_mq_w[i][0];
+  return (int64_t)(v << 21) >> 21;
+}
+static int64_t ln_mq_b(int i) {   // sign-extended {B_HI[20:0], B_LO}
+  const uint64_t v = (uint64_t)(emu_ln_mq_w[i][3] & 0x1FFFFFu) << 32 | emu_ln_mq_w[i][2];
+  return (int64_t)(v << 11) >> 11;
 }
 
 static bool ln_params_ok(void) {
@@ -472,6 +523,12 @@ uint32_t npu_emu_ln_run(uint32_t pass) {
       }
       emu_ln_s[r] = sum;
     }
+    if (emu_ln_flags & NPU_LN_FLAG_MQ_MEAN) {
+      for (int r = 0; r < R; ++r) {
+        emu_ln_qok[r] = npu_emu_ln_mq(emu_ln_s[r], ln_mq_k(0), ln_mq_b(0), (int8_t)(emu_ln_flags >> 8));
+        if (emu_ln_qok[r] & 0x100u) emu_ln_mean[r] = (int8_t)emu_ln_qok[r];
+      }
+    }
   } else if (pass == 2) {
     for (int r = 0; r < R; ++r) {
       int32_t sum = 0;
@@ -483,6 +540,9 @@ uint32_t npu_emu_ln_run(uint32_t pass) {
       emu_ln_s[r] = sum;
 #endif
     }
+    if (emu_ln_flags & NPU_LN_FLAG_MQ_VAR)
+      for (int r = 0; r < R; ++r)
+        emu_ln_qok[r] = npu_emu_ln_mq(emu_ln_s[r], ln_mq_k(1), ln_mq_b(1), (int8_t)(emu_ln_flags >> 16));
   } else {
     const int8_t* gamma = (const int8_t*)emu_ln_addr[NPU_LN_GAMMA];
     const int8_t* beta = (const int8_t*)emu_ln_addr[NPU_LN_BETA];

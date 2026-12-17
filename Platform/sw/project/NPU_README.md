@@ -750,7 +750,8 @@ funct7 的 bit 1 = 1 時是 LayerNorm 的指令，bit 0 不看，software 送 2�
 | 2 | `LN_RD_SUM` | row（< 128，其他值回 0） | – | `S[row]`（int32） |
 | 3 | `LN_SET_MEAN` | row（< 128，其他值忽略） | `[7:0]` = mean（int8） | 0 |
 | 4 | `LN_SET_RS` | row（< 128，其他值忽略） | `[7:0]` = rs（int8） | 0 |
-| 5、6 | – | – | – | 0，不做事 |
+| 5 | `LN_RD_Q`（v3 Opt I，第 25 節） | row（< 128，其他值回 0） | – | `OK[row] << 8 \| Q[row]` |
+| 6 | – | – | – | 0，不做事 |
 
 - `npu_cmd.h` 的 wrapper：`npu_ln_set(idx, v)`、`npu_ln_set_ptr(idx, p)`、`npu_ln_run(pass)`、`npu_ln_rd_sum(row)`、`npu_ln_set_mean(row, v)`、`npu_ln_set_rs(row, v)`。
 - 和其他 `SET_*` 一樣只存進 register，`LN_RUN` 之後保留，順序不限。同一個 LayerNorm 的三個 pass 只要送一次參數。
@@ -768,10 +769,11 @@ funct7 的 bit 1 = 1 時是 LayerNorm 的指令，bit 0 不看，software 送 2�
 | 4 `NPU_LN_BETA` | β（C 個 int8） | word 對齊 |
 | 5 `NPU_LN_ROWS` | R | 1 ~ 128 |
 | 6 `NPU_LN_COLS` | C | 4 ~ 512，4 的倍數 |
-| 7 `NPU_LN_FLAGS` | bit 0 = 1：pass 1 做 residual ADD | 其他 bits 不看，送 0 |
+| 7 `NPU_LN_FLAGS` | bit 0 = 1：pass 1 做 residual ADD（bit 1、2、[23:8] 見第 25 節） | 其他 bits 不看，送 0 |
+| 8–15 | v3 Opt I 的 k、b（第 25 節） | – |
 | `NPU_LN_Q(op, field)` = 16 + 16·op + field | 量化參數，見下面兩張表 | 見下表 |
 
-其他 idx（8–15、field 9–15、≥ 128）忽略。
+其他 idx（field 9–15、≥ 128）忽略。v3 Opt I 之前 idx 8–15 也是忽略的。
 
 | op | 名稱 | in1 | in2 | 對應 BERT 第一層 |
 |---|---|---|---|---|
@@ -1574,7 +1576,8 @@ Opt E 上板的 profile（sample 0）：FC 的 NPU RUN 18.07M，其中 LOAD_A 6.
 ### 23.5 驗證
 
 - `NPU_tb` 只跑 prefetch 的 case：96 次 RUN（45 次 hit）、1,673 個 CUSTOM-0 指令、7,699 個 AR、267 個 AW burst，PASS。
-- `run_v2_sim.sh` 全部跑一次：（結果待補）
+- `run_v2_sim.sh` 全部 PASS：`NPU_tb` 676 次 RUN（C model 的 case 有 RUN 73 + 32 個、RUN_Q8 118 + 24 個，70 個 pack，40 次 prefetch hit）、11,600 個 CUSTOM-0 指令（含 5,394 個 `READ_CNT`）、28,903 個 AR、6,411 個 AW burst。`ln_tb` 139 個 case、`sm_tb` 132 個 case、`dot_array_tb`（P = 4、32、64、128）、`axi_read_engine_tb`、`axi_write_engine_tb`、`requant_unit_tb` 都 PASS，整個 NPU 的 Verilator lint 沒有 warning。
+- 合成（60 MHz）：WNS +0.228 ns、WHS +0.011 ns，LUT 46,411（73.2%）、FF 41,479（32.7%）、BRAM 115（85.2%）、DSP 199（82.9%）。上板結果待補。
 - host（`run_host_test.sh`，`NPU_EMU_P=128`）：model test 1281/1281、host test 865/865、fast ops 5620/5620、q8 371/371，ASan/UBSan 沒有錯，20 個 mutant 都抓到。
 
 ## 24. v3 Opt H：一條指令 clean / inval 一整段（CPU 的 `dcache_pro.v`、`MEM.v`、`Control.v`）
@@ -1624,6 +1627,58 @@ Opt E 上板的 profile（sample 0）：一筆 inference 的 cbo 有 FC 108K + 1
 - `npu_api.cc`：`cache_clean`、`cache_inval` 一次送一條，`out_prepare` 中間完整的 line 一條 inval（頭尾不完整的 line 照舊 `cbo.clean`）。`out_finish` 只有頭尾兩個 line，照舊。`npu_stats` 的 `clean_lines` / `inval_lines` 照舊算 line 數。
 - host 端 cbo 本來就是空的，所以 host model 和 host test 不受影響。`run_host_test.sh`（`NPU_EMU_P=128`）：model test 1281/1281、host test 865/865、fast ops 5620/5620、q8 371/371，ASan/UBSan 沒有錯，20 個 mutant 都抓到，`npu_stats` 的 line 數和 Opt G 一樣。
 - rv32 `make sw_build` 沒有 warning；`npu_api.o` 裡每一處都是 `.word 0x00b5002b`（clean）或 `0x00b5202b`（inval）後面接 `lw zero, 0(sp)`。
+
+（合成和上板結果待補）
+
+## 25. v3 Opt I：LayerNorm 每一列的 MEAN、VAR 在 NPU 量化（`ln_engine.v`）
+
+pass 1、pass 2 的元素迴圈做完之後，NPU 自己把每一列的 S 量化成 int8：pass 1 是 MEAN（同時寫進 MEAN[r]），pass 2 是 VAR。算法是 `fast_ops.cc` `mean_quant` 的 Q32 判斷，判斷不了的列（離四捨五入的邊界太近）留給 CPU 照原本的方式算。
+
+### 25.1 為什麼
+
+Opt E 上板的 profile：LayerNorm 7.35M 裡，CPU 每一列的處理（`npu_stats.ln` 的 `rows`）有 2.45M。17 組 LayerNorm × 125 列 × 2 次（MEAN、RSQRT 前的 VAR），一次約 576 cycles：`LN_RD_SUM`、`mean_quant`（n = 512 時走整數模擬 float 的 exact path，有好幾次 64-bit 的變數 shift 和 `__clzdi2`）、`LN_SET_MEAN` / RSQRT 的 memo、`LN_SET_RS`。
+
+### 25.2 指令
+
+- `LN_SET` idx 8–11：MEAN 的 `K_LO`、`K_HI`、`B_LO`、`B_HI`；idx 12–15：VAR 的同樣四個。k = sign extend `{K_HI[10:0], K_LO}`（43 bits），b = sign extend `{B_HI[20:0], B_LO}`（53 bits），其他 bits 不看。driver 送的是 `mean_quant_init` 算好的 `MeanQuant::k`、`::b`（`::fast` 時 |k| < 2^42、|b| < 2^52）。這幾個 idx 以前是忽略的。
+- `FLAGS`：bit 1 = pass 1 最後量化 MEAN，bit 2 = pass 2 最後量化 VAR，[15:8] = MEAN 的 output zero point，[23:16] = VAR 的 output zero point（int8）。舊的 firmware 只送 0 或 1，行為不變。
+- `LN_RD_Q`（funct3 = 5）：rs1 = row（< 128，其他值回 0），rd = `OK[row] << 8 | (uint8_t)Q[row]`，OK = 0 時 Q = 0。以前 funct3 = 5 不做事、回 0。
+- 開著的 pass 狀態是 0 時，第 0 到 R − 1 列的 Q、OK 都會更新；pass 1 OK 的列同時寫 MEAN[r]。沒開、或 pass 回錯時 Q、OK 不變。
+- `npu_cmd.h`：`NPU_LN_MQ_K_LO(i)` 等、`NPU_LN_FLAG_MQ_MEAN`、`NPU_LN_FLAG_MQ_VAR`、`NPU_LN_FLAGS_ZP(zp_mean, zp_var)`、`npu_ln_rd_q(row)`。`NPU_IF_VERSION` = 8。
+
+### 25.3 算法和正確性
+
+TFLM 的 MEAN（`reduce.h` `QuantizedMeanOrSum`，`compute_sum` = false）：`z = fl(fl(fl(sum / n) · scale) + bias)`，`out = clamp(TfLiteRound(z) + zp)`，scale、bias 是 float。NPU 算（單位 2^-32）：
+
+```
+p = S·k，t = p + b + 2^31，fl = t >> 32，frac = t mod 2^32
+dist = min(frac, 2^32 − frac)                    // t 到最近的 2^32 倍數的距離
+margin = ((3|p| + |b|) >> 23) + 2^16
+OK = dist > margin 而且 −2^16 < fl < 2^16，Q = clamp(fl + zp, −128, 127)
+```
+
+- 令 r = S·scale/n + bias（實數）。k、b 是 double 算出來再四捨五入，所以 p + b 和 r·2^32 差最多 |S|·(1/2 + 2^-11) + 1/2 < 2^15 + 2（|S| ≤ 2^16）。
+- float 的三次 rounding（`sum / n` 的 sum、n 都能用 float 精確表示）讓 z 和 r 差最多 (3|S·scale/n| + |bias|)·2^-24·(1 + 2^-22)，換成這個單位小於 (3|p| + |b|)·2^-24·1.0001 + 0.01。
+- margin 比兩者加起來大（float 那一項留了 2 倍）。dist > margin 時 r + 1/2 和 z + 1/2 都在同一個整數區間的內部：z 不是 .5，`TfLiteRound(z)` = floor(z + 1/2) = fl。|fl| < 2^16 時加 zp 和 clamp 在 float 裡也是精確的。
+- `fast_ops.cc` 的 CPU fast path 用的是比較鬆的 `((|p| + |b|) >> 20) + 2^20`。BERT 的 VAR（scale 的比值約 120–1500，bias 很大）用那個 margin 時，有 1–54% 的列判斷不了；這裡的 margin 讓 VAR 判斷不了的列降到 0–13%。
+
+### 25.4 Hardware
+
+- `ln_engine.v`：元素迴圈做完、FLAGS 對應的 bit 開著時進 `STATE_MQ`，一列 5 個 cycles（讀 S、乘、加 b 和 |p|、3|p| + |b|、比較並寫回），125 列約 625 cycles。18 × 43 bits 的乘法交給合成工具（目前推測 2–3 個 DSP），其他是加法和比較。
+- Q、OK 存在 128 × 9 bits 的 distributed RAM。`sum_mem` 多一個讀出口（MQ 用），`mean_mem` 的寫入口多一個來源（CPU 只在 IDLE 寫，不會同時發生）。
+- `NPU.v`：funct3 = 5 讀 Q。
+
+### 25.5 驗證
+
+- C model（`npu_emu.cc` 的 `npu_emu_ln_mq`）和 TFLM 的 float MEAN 比（`npu_model_test.cc` 的 `test_ln_mq`）：BERT 的 4 組參數（MEAN of x、3 組 VAR）、n = 256、128、125 的版本、1,500 組隨機參數。每組參數窮舉結果落在 [−140, 140] 的每一個 sum（超過 20,000 個時隨機取 20,000 個），再加 1,000 個全範圍的隨機 sum 和 400 個 .5 邊界兩側各 2 個 sum。OK 的結果全部和 TFLM 一樣，OK = 0 時 Q = 0。BERT 的 MEAN of x 有 99.8% 的 sum OK，3 組 VAR 分別是 100%、87%、93%。
+- 拿掉 margin 比較的 mutant（`MUT_LN_MQ_NO_MARGIN`）會錯 347 個 check，`run_host_test.sh` 的 mutant 變成 21 個。
+- `ln_tb`：`gen_ln_vectors` 多了 33 個開量化器的 case（BERT 大小、128 列一半是 tie、k、b 的極值、`K_HI`、`B_HI` 的高位亂填、只開 MEAN 或只開 VAR），716 列的 `LN_RD_Q` 和 C model 一樣，其中 54 列 MEAN 由 tb 補送；`LN_RD_Q` 的 row ≥ 128 讀回 0。BERT 大小的 case 開量化器後 pass 1 從 80,498 變成 81,100 cycles，pass 2 從 64,048 變成 64,646 cycles。全部 171 個 case PASS，整個 NPU 的 Verilator lint 沒有 warning。
+
+### 25.6 Driver（`integration-v3`）
+
+- `layernorm_body`（`npu_api.cc`）：`NpuLnJob` 的 `mq_ok[i]`（`MeanQuant::fast`）而且 k、b、zp 在範圍內時送 idx 8–15 和 FLAGS 的 bit。pass 1 之後每一列讀 `LN_RD_Q`，OK = 0 的列照舊 `LN_RD_SUM` → `mean_of_sum` → `LN_SET_MEAN`。pass 2 之後 OK 的列用 VAR 查 RSQRT 的 memo（`rs_of_var`），其他列照舊 `rs_of_sum`。`npu_stats.ln` 多 `mq_rows`、`mq_cpu_rows`。
+- `fusion.cc`：`ln_rs_of_sum` 拆成 `ln_rs_of_var`（memo）加上 `mean_quant`。`run_ln_npu` 把兩個 `MeanQuant` 的 k、b、zp 放進 job。
+- `npu_use_ln_mq = false` 時每一列都由 CPU 算（舊的 bitstream 用這個）。
 
 （合成和上板結果待補）
 

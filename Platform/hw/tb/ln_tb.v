@@ -10,6 +10,8 @@
 //     位址都在 in1、in2、gamma、beta、out 的範圍內
 //   - 參數不合法時三個 pass 都回 status 2、不發 AXI request；pass 不是 1–3 也回 status 2
 //   - LN_SET 不認得的 idx 忽略（包含 idx + 128·k 這種只差高位的值），同一個 field 最後一次 SET 為準
+//   - v3 Opt I：FLAGS bit 1 / bit 2 開著時 pass 1 / pass 2 之後每一列的 LN_RD_Q 和 C model 一樣；
+//     pass 1 OK 的列 MEAN 由 NPU 寫（tb 只對 OK = 0 的列送 LN_SET_MEAN，pass 2 的 S 會用到）；LN_RD_Q row ≥ 128 讀回 0
 //   - LN_RD_SUM、LN_SET_MEAN、LN_SET_RS 的 row ≥ 128：讀回 0、寫入忽略（不會 wrap 到 row & 127）
 //   - AXI 出錯（R 或 B 回 SLVERR）回 status 1，之後重跑要正常；pass 3 寫出錯時 X 已經改了，要從 pass 1 重來
 //   - pass 之間插入 gemm 的 RUN：AXI master 切換正確、C 正確，LN 的 X、S、MEAN、RS 不受影響；
@@ -121,6 +123,7 @@ module ln_tb;
     localparam F3_LN_RD_SUM   = 4'd2;
     localparam F3_LN_SET_MEAN = 4'd3;
     localparam F3_LN_SET_RS   = 4'd4;
+    localparam F3_LN_RD_Q     = 4'd5;     // v3 Opt I
     // funct7 = 0
     localparam F3_SET_A    = 4'd0;
     localparam F3_SET_B    = 4'd1;
@@ -603,6 +606,9 @@ module ln_tb;
     reg  [31:0] qv      [0:62];
     reg  [ 7:0] e_mean  [0:127];
     reg  [ 7:0] e_rs    [0:127];
+    reg  [ 8:0] e_q1    [0:127];    // v3 Opt I：pass 1、2 之後 LN_RD_Q 的值
+    reg  [ 8:0] e_q2    [0:127];
+    reg  [31:0] mqv     [0:7];      // LN_SET idx 8–15
     reg  [31:0] e_s1    [0:127];
     reg  [31:0] e_s2    [0:127];
     reg  [31:0] e_out   [0:16383];
@@ -677,8 +683,8 @@ module ln_tb;
         end
     endtask
 
-    // LN_SET 的順序：0–7 再 63 個量化參數，打亂後送
-    reg [31:0] set_idx [0:70];
+    // LN_SET 的順序：0–15 再 63 個量化參數，打亂後送
+    reg [31:0] set_idx [0:78];
 
     function [31:0] q_idx;
         input integer j;        // 0–62
@@ -699,6 +705,8 @@ module ln_tb;
                 32'd5:   set_value = v_rows;
                 32'd6:   set_value = v_cols;
                 32'd7:   set_value = v_flags;
+                32'd8, 32'd9, 32'd10, 32'd11, 32'd12, 32'd13, 32'd14, 32'd15:
+                         set_value = mqv[idx - 8];
                 default: set_value = qv[((idx - 16) / 16) * 9 + (idx % 16)];
             endcase
         end
@@ -731,32 +739,33 @@ module ln_tb;
                     ln_set(q_idx(j), bad_value(f));
                 end
             end
-            for (i = 0; i < 8; i = i + 1)
+            for (i = 0; i < 16; i = i + 1)
                 set_idx[i] = i;
             for (i = 0; i < 63; i = i + 1)
-                set_idx[8 + i] = q_idx(i);
-            for (i = 70; i > 0; i = i - 1) begin
+                set_idx[16 + i] = q_idx(i);
+            for (i = 78; i > 0; i = i - 1) begin
                 j          = $unsigned($random(seed)) % (i + 1);
                 t          = set_idx[i];
                 set_idx[i] = set_idx[j];
                 set_idx[j] = t;
             end
-            for (i = 0; i < 71; i = i + 1)
+            for (i = 0; i < 79; i = i + 1)
                 ln_set(set_idx[i], set_value(set_idx[i]));
-            // 不認得的 idx：只差高位、field 9–15、8–15、≥ 128，都不能改到任何參數
+            // 不認得的 idx：只差高位、field 9–15、≥ 128，都不能改到任何參數（idx 8–15 是 v3 Opt I 的 k、b）
             for (i = 0; i < 6; i = i + 1) begin
-                j = $unsigned($random(seed)) % 71;
-                case ($unsigned($random(seed)) % 5)
+                j = $unsigned($random(seed)) % 79;
+                case ($unsigned($random(seed)) % 4)
                     0: ln_set(set_idx[j] + 32'd128 * (1 + ($unsigned($random(seed)) % 8)), $random(seed));
                     1: ln_set(set_idx[j] | 32'h8000_0000, $random(seed));
                     2: ln_set(16 + 16 * ($unsigned($random(seed)) % 7) + 9 + ($unsigned($random(seed)) % 7), $random(seed));
-                    3: ln_set(8 + ($unsigned($random(seed)) % 8), $random(seed));
                     default: ln_set(128 + ($unsigned($random(seed)) % 1000), $random(seed));
                 endcase
             end
-            // funct3 = 5、6 不做事
-            cpu_raw(1'b1, 4'd5, $random(seed), $random(seed), t);
-            expect_eq("LN funct3 = 5 rd", t, 32'd0);
+            // LN_RD_Q 的 row ≥ 128 讀回 0；funct3 = 6 不做事
+            cpu_raw(1'b1, F3_LN_RD_Q, 128 + ($unsigned($random(seed)) % 128), $random(seed), t);
+            expect_eq("LN_RD_Q row >= 128", t, 32'd0);
+            cpu_raw(1'b1, F3_LN_RD_Q, 32'hFFFF_FF80 | ($random(seed) & 127), $random(seed), t);
+            expect_eq("LN_RD_Q row 2^32 - k", t, 32'd0);
             cpu_raw(1'b1, 4'd6, $random(seed), $random(seed), t);
             expect_eq("LN funct3 = 6 rd", t, 32'd0);
         end
@@ -799,6 +808,38 @@ module ln_tb;
                 cpu_raw(1'b1, is_rs ? F3_LN_SET_RS : F3_LN_SET_MEAN,
                         (128 << ($unsigned($random(seed)) % 24)) | ($unsigned($random(seed)) % cur_rows), $random(seed), t);
                 expect_eq("LN_SET_MEAN/RS row >= 128 rd", t, 32'd0);
+            end
+        end
+    endtask
+
+    // v3 Opt I：每一列的 LN_RD_Q
+    task check_q;
+        input integer which;    // 1 或 2
+        integer r;
+        reg [31:0] v;
+        begin
+            for (r = 0; r < cur_rows; r = r + 1) begin
+                cpu_raw(1'b1, F3_LN_RD_Q, r, $random(seed), v);
+                if (v !== {23'd0, (which == 1 ? e_q1[r] : e_q2[r])}) begin
+                    $display("FAIL pass %0d LN_RD_Q[%0d]: got %h, expected %h (R=%0d C=%0d)", which, r, v,
+                             which == 1 ? e_q1[r] : e_q2[r], cur_rows, cur_cols);
+                    failures = failures + 1;
+                end
+            end
+            n_q_rows = n_q_rows + cur_rows;
+        end
+    endtask
+
+    // v3 Opt I：pass 1 的 OK = 0 的列才送 LN_SET_MEAN（其他列 NPU 寫好了）
+    task set_means_not_ok;
+        integer r;
+        reg [31:0] t;
+        begin
+            for (r = 0; r < cur_rows; r = r + 1) begin
+                if (!e_q1[r][8]) begin
+                    cpu_raw(1'b1, F3_LN_SET_MEAN, r, {$random(seed), e_mean[r]}, t);
+                    n_q_cpu = n_q_cpu + 1;
+                end
             end
         end
     endtask
@@ -910,6 +951,10 @@ module ln_tb;
     reg  [31:0] v_status;
     reg  [31:0] v_m;
     reg  [31:0] v_r;
+    reg  [31:0] v_q1;
+    reg  [31:0] v_q2;
+    integer     n_q_rows;       // v3 Opt I：比過 LN_RD_Q 的列
+    integer     n_q_cpu;        //            OK = 0、tb 送 LN_SET_MEAN 的列
     integer     fd;
     integer     code;
     integer     n_ok;
@@ -942,6 +987,9 @@ module ln_tb;
             code = $fscanf(fd, "%s", v_tag);
             for (i = 0; i < 63; i = i + 1)
                 code = $fscanf(fd, "%h", qv[i]);
+            code = $fscanf(fd, "%s", v_tag);            // MQ
+            for (i = 0; i < 8; i = i + 1)
+                code = $fscanf(fd, "%h", mqv[i]);
 
             cur_rows = v_rows;
             cur_cols = v_cols;
@@ -964,9 +1012,11 @@ module ln_tb;
                 n_bad = n_bad + 1;
             end else begin
                 for (i = 0; i < cur_rows; i = i + 1) begin
-                    code     = $fscanf(fd, "%h %h\n", v_m, v_r);
+                    code     = $fscanf(fd, "%h %h %h %h\n", v_m, v_r, v_q1, v_q2);
                     e_mean[i] = v_m[7:0];
                     e_rs[i]   = v_r[7:0];
+                    e_q1[i]   = v_q1[8:0];
+                    e_q2[i]   = v_q2[8:0];
                 end
                 for (i = 0; i < cur_rows; i = i + 1)
                     code = $fscanf(fd, "%h\n", e_s1[i]);
@@ -994,13 +1044,20 @@ module ln_tb;
                 ln_run(1, 32'd0, rd1, 0);
                 lat1 = run_lat;
                 check_sums(1);
-                set_rows(1'b0);
+                if (v_flags[1]) begin
+                    check_q(1);
+                    set_means_not_ok;
+                end else begin
+                    set_rows(1'b0);
+                end
                 if (($unsigned($random(seed)) % 4) == 0)
                     gemm_run;
 
                 ln_run(2, 32'd0, 0, 0);
                 lat2 = run_lat;
                 check_sums(2);
+                if (v_flags[2])
+                    check_q(2);
                 set_rows(1'b1);
                 if (($unsigned($random(seed)) % 4) == 0)
                     gemm_run;
@@ -1099,6 +1156,8 @@ module ln_tb;
         n_bad          = 0;
         n_fault        = 0;
         n_gold         = 0;
+        n_q_rows       = 0;
+        n_q_cpu        = 0;
         v_gold         = 1'b0;
         case_no        = 0;
 
@@ -1142,13 +1201,14 @@ module ln_tb;
             $fclose(fd);
         end
 
-        if (n_ok == 0 || n_bad == 0 || n_fault == 0 || gemm_runs == 0) begin
-            $display("FAIL: ok %0d, rejected %0d, faults %0d, gemm %0d", n_ok, n_bad, n_fault, gemm_runs);
+        if (n_ok == 0 || n_bad == 0 || n_fault == 0 || gemm_runs == 0 || n_q_rows == 0 || n_q_cpu == 0) begin
+            $display("FAIL: ok %0d, rejected %0d, faults %0d, gemm %0d, LN_RD_Q rows %0d, CPU MEAN rows %0d",
+                     n_ok, n_bad, n_fault, gemm_runs, n_q_rows, n_q_cpu);
             failures = failures + 1;
         end
         if (failures == 0)
-            $display("PASS: %0d LN cases (%0d rejected, %0d host model), %0d AXI faults, %0d gemm RUNs between passes, %0d instructions",
-                     n_ok + n_bad, n_bad, n_gold, n_fault, gemm_runs, ops);
+            $display("PASS: %0d LN cases (%0d rejected, %0d host model), %0d AXI faults, %0d gemm RUNs between passes, %0d instructions, %0d LN_RD_Q rows (%0d MEAN rows left to the CPU)",
+                     n_ok + n_bad, n_bad, n_gold, n_fault, gemm_runs, ops, n_q_rows, n_q_cpu);
         else
             $display("FAILED: %0d failures", failures);
         $finish;
