@@ -35,7 +35,7 @@ Bias 和 requantize 還是 software 做。
 
 ## 2. CFU 指令
 
-呼叫方式不變：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`。這一節的指令 funct7 送 0；funct7 = 1 是 Opt 3 的指令，見第 12 節；funct7 = 2 是 Opt 5 的 LayerNorm 指令，見第 14 節。
+呼叫方式不變：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`。這一節的指令 funct7 送 0；funct7 = 1 是 Opt 3 的指令，見第 12 節；funct7 = 2 是 Opt 5 的 LayerNorm 指令，見第 14 節；funct7 = 4 是 v3 Opt E 的 softmax 指令，見第 21 節。
 
 | funct3 | 名稱 | rs1 | rs2 | rd |
 |---|---|---|---|---|
@@ -1289,3 +1289,76 @@ BERT 大小的 tile（RUN_Q8，N = 125，和 19.5 一樣的 memory model）：
 - 資源：A buffer 還是 32 個 RAMB36，整個 SoC 83 個 BRAM tile 不變。LUT 41,778 → 41,831，DSP 178 → 177。
 - 上板（2026-12-17，firmware 是 `integration-v3` `709b237`）：5 筆都 PASS。每一筆 57.73M、56.40M、56.51M、56.65M、56.83M，sample 1–4 平均 61.28M → 56.60M（−4.68M，−7.6%），0.943 s。
 - FC：RUN 389 → 243 次，LOAD_B 5.62M → 1.28M，COMPUTE 10.35M → 10.08M，LOAD_A 6.68M → 6.67M，NPU RUN 22.70M → 18.07M。事先估約少 4.5M。
+
+## 21. v3 Opt E：attention 的 softmax 在 NPU 做（funct7 = 4，`softmax_engine.v`）
+
+ATTN group（第 13 節：MUL、mask 的 ADD、ADD、SOFTMAX）整個搬進 NPU。前面三個 int8 op 本來就在 `run_attn` 疊成一張 256 entry 的 table（LUT），NPU 讀進 QK^T 的分數，查 LUT、算 softmax，結果直接寫到 `g_staged`（下一個 BATCH_MATMUL 讀的 K4 排列）。
+
+### 21.1 為什麼
+
+Opt D 上板的 profile（sample 0）：一筆 inference 56.5M cycles，ATTN 20.3M，全部在 CPU。
+
+| 層 | 每層 | 內容 |
+|---|---|---|
+| 2 層完整算（2c 不成立） | 8.31M | 8 個 head × 125 列 × 125，CPU 一個元素約 66 cycles |
+| 5 層 2c const_row | 0.70M | 算第 0 列，再 memcpy 999 次 |
+| 最後一層（第 15 節，只算 token 0） | 0.13M | |
+
+### 21.2 算法（和 `fast_softmax_rows` bit-exact）
+
+一列 C 個 int8 x（C ≤ 128）：
+
+1. v[c] = LUT[x[c] + 128]，m = max v，d = m − v[c]（0–255）。
+2. sum = Σ acc(EXP0[d])，acc(e) = e < 0 ? 0 : (e + 2^11) >> 12。EXP0 就是 `softmax_table` 的 `exp0`，`acc` 是它的 `Rescale<12>`，所以 NPU 只要 EXP0 一張 table。
+3. TFLM 的 `GetReciprocal(sum, 12)` 拆成整數運算：h = clz(sum)，hd = (sum << h) >> 1（= gemmlowp 的 `RoundingHalfSum(sum·2^h − 2^31, One)`），x = 48/17 + SRDHM(hd, −32/17)，三次 x += SAT_SHL2(SRDHM(x, 2^29 − SRDHM(hd, x)))，ss = SAT_SHL1(x)，e = 35 − h（= num_bits_over_unit + 31 − 8）。
+4. out[c] = EXP0[d] < 0 ? −128 : clamp(RDBPOT(SRDHM(ss, EXP0[d]), e) − 128)。
+
+SRDHM(a, b) = floor((a·b + 2^30) / 2^31)，RDBPOT 是 gemmlowp 的 `RoundingDivideByPOT`，SAT_SHL 是 `SaturatingRoundingMultiplyByPOT`。sum 至少是 acc(EXP0[0]) = 2^19、最多 128 · 2^19 = 2^26，所以 h 是 5–12，e 是 23–30。C model（`npu_emu.cc` 的 `sm_row`）一步一步照這個寫，`gen_sm_vectors.cc` 每個 case 都拿它和 TFLM 的 `reference_ops::Softmax` 比。
+
+### 21.3 指令（funct7 bit 2 = 1，不看 bit 0、1）
+
+| funct3 | 名稱 | rs1 | rs2 | rd |
+|---|---|---|---|---|
+| 0 | `SM_SET` | 參數編號 | 值 | 0 |
+| 1 | `SM_LOAD` | table 的 byte address（word aligned） | | status，blocking |
+| 2 | `SM_RUN` | | | status，blocking |
+| 3–6 | 不做事 | | | 0 |
+| 7 | `READ_CNT`（不管 funct7） | | | counter，SM 不會動到 |
+
+| `SM_SET` 編號 | 名稱 | 限制 |
+|---|---|---|
+| 0 | `NPU_SM_SRC`：input，rows_in × C 個 int8 連續放 | word aligned |
+| 1 | `NPU_SM_DST`：第 0 列輸出的 address | word aligned |
+| 2 | `NPU_SM_STRIDE`：輸出一列的 bytes | 4 的倍數，< 65536 |
+| 3 | `NPU_SM_COLS`：C | 1–128 |
+| 4 | `NPU_SM_ROWS` | 1–1024 |
+| 5 | `NPU_SM_MODE`：bit 0 = repeat | 其他 bits 不檢查 |
+
+- table（`NPU_SM_TAB_BYTES` = 1280）：LUT[256] int8，接著 EXP0[256] int32（little endian）。`SM_LOAD` 之後一直留著，下一次 `SM_LOAD` 才換。
+- repeat：只讀、只算第 0 列，寫到全部 rows 列，給 2c 的 const_row 用。rows_in = repeat ? 1 : rows。
+- 第 r 列寫到 DST + r × STRIDE 的前 C 個 bytes，最後一個 word 用 WSTRB，列和列之間的 bytes hardware 不會碰。
+- 參數用完整 32 bits 檢查，不合法回 status 2，不發 AXI request。AXI 出錯回 status 1，輸出可能寫了一部分。
+- input 和輸出的範圍不能重疊：hardware 讀 input 會比寫輸出領先幾列。
+
+### 21.4 Hardware
+
+`softmax_engine.v` 裡三件事同時跑，共用 NPU 的 AXI master（`NPU.v` 依最後接收的指令切到 gemm、LN 或 softmax）：
+
+- reader：整段 input 用一次 `axi_read_engine` 讀（BERT 是 1000 × 125 = 125,000 bytes），每個 beat 的 4 個 byte 各查一份 LUT（4 份 64 × 32 的 LUTRAM），寫進 512 bytes 的環形 buffer（IB，4 個 byte lane 各 128 entries）。IB 裡還沒算完的列不會被蓋掉：RREADY 跟著剩下的空間。
+- compute：一列分四段。MAX、SUM、OUT 一個 cycle 處理一個 word（4 個元素）；IB 的列從 r × C 開始，不一定對齊，4 個 lane 各自算 address 再轉回 lane 0–3。EXP0 有 4 份（256 × 32 的 LUTRAM）。RECIP 用一個 signed 32 × 32 乘法器依序做 7 次 SRDHM。OUT 是 4 個 32 × 32 乘法器，結果寫進 output buffer（OB，兩個 slot，各 32 words）。
+- writer：OB 的 slot 滿了就用 `axi_write_engine` 寫一列（ceil(C / 4) 個 beat）。compute 寫另一個 slot，所以寫回藏在下一列的計算後面。
+
+一列的 cycles（C = 125，32 個 word）：MAX 34、SUM 37、RECIP 30、OUT 39，加上幾個 cycle 的狀態切換，約 142。
+
+### 21.5 驗證和 simulation 的 cycle 數
+
+- `gen_sm_vectors`：132 個 case，C model 和 TFLM 的 softmax 每個 byte 都一樣。包含 BERT 的 1000 × 125（stride 128）、repeat、C = 1–8、31、64、125、127、128 配 5 種 LUT（亂數、identity、常數、只有幾個值、單調），scale 從 0.001 到 100，最大的 1024 × 128（128 KB 的 input）。
+- `sm_tb.v`（NPU top）：132 個 case 都 PASS（9 個參數不合法、17 個 repeat）。每一列的前 C 個 bytes 和 C model 一樣；dst 前後、列和列之間、最後一個 word 超過 C 的 bytes 都沒被動到。另外檢查 beats 數、AXI protocol（含 WSTRB 的位置）、17 次 AXI 錯誤注入之後重跑、35 次在 `SM_LOAD` 和 `SM_RUN` 之間插 gemm 的 RUN、`SM_SET` 不認得的編號、`SM_LOAD` 沒對齊、funct3 = 3–6、`READ_CNT` 不變。一半的 case 開 AXI stall。
+- BERT 大小，沒有 AXI stall：1000 × 125 一次 `SM_RUN` 142,085 cycles（一列 142），repeat 40,187 cycles。CPU 一層是 8.31M 和 0.70M。
+- `NPU_tb`、`ln_tb` 只改了 funct7 的 bit 2 一定給 0（bit 2 = 1 現在是 softmax 的指令）。`run_v2_sim.sh` 全部 PASS：`NPU_tb` 561 次 RUN（33 次 pack）、`ln_tb` 的 cycle 數和 Opt D 一樣，整個 NPU 的 Verilator lint 沒有 warning。多了 `softmax_engine` 之後 iverilog 跑 `NPU_tb` 慢了約 1.5 倍（約 1 小時 45 分）。
+
+### 21.6 Driver（`integration-v3`）
+
+- `npu_softmax_rows`（`npu_api.cc`）：檢查形狀和對齊、把 LUT 和 EXP0 放進 `g_smtab` 再 clean、clean input、對輸出做 `out_prepare`，送 `SM_SET` × 6、`SM_LOAD`、`SM_RUN`，最後 `out_finish`。不合法或 NPU 回錯就回 false。`npu_use_sm = false` 可以關掉做 A/B。統計在 `npu_stats.sm`。
+- `fast_softmax_exp0`（`fast_ops.cc`）：回傳 `softmax_table` 的 `exp0`，和 CPU 用的是同一張。
+- `run_attn`（`fusion.cc`）：交給 BATCH_MATMUL 的路徑（`g_staged`）裡，每個 column 的 LUT 內容都一樣時呼叫 `npu_softmax_rows`，const_row 用 repeat。BERT 的 int8 model 裡不同的 mask 值建出來的 LUT 都一樣，host model 的 6 種隨機 mask（含 padding、mask 全 0、值 1 和 2）都走 NPU，沒有 fallback。其他情況或 NPU 回錯就走原本的 CPU 迴圈，每一列重寫一次。

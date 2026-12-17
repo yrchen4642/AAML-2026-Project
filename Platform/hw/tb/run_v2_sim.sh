@@ -6,12 +6,14 @@
 #   4. ln_tb（Opt 5 的 LayerNorm，C model 測資由 gen_ln_vectors 產生）
 #      LN_GOLDEN=<陳彥儒的 ln_vectors 目錄> 時另外加上 host model 匯出的真實資料（不在 repo 裡，15 組約多 30 分鐘）：
 #      C model 先和 TFLM 比，ln_tb 再拿 RTL 和 TFLM 的結果比
+#   5. sm_tb（v3 Opt E 的 softmax，gen_sm_vectors 先拿 C model 和 TFLM 的 softmax 比，再產生測資）
 # 產生的檔案放在 $OUT（預設 /tmp/npu_v2_sim），不會留在 repo 裡。
 set -e
 OUT=${OUT:-/tmp/npu_v2_sim}
 SW=../sw/project
+TFLM=../../tflite-micro
 V2="srcs/NPU.v srcs/gemm_engine.v srcs/dot_array.v srcs/tile_buffer.v srcs/axi_read_engine.v srcs/axi_write_engine.v srcs/requant_unit.v \
-    srcs/ln_engine.v srcs/ln_mbqm.v srcs/ln_mul.v srcs/ln_addsub.v srcs/ln_sqd.v srcs/ln_tail.v"
+    srcs/ln_engine.v srcs/ln_mbqm.v srcs/ln_mul.v srcs/ln_addsub.v srcs/ln_sqd.v srcs/ln_tail.v srcs/softmax_engine.v"
 mkdir -p "$OUT"
 
 g++ -std=c++11 -O2 -Wall -Wextra -DNPU_SW_EMU -I$SW tb/gen_v2_vectors.cc $SW/npu_emu.cc -o "$OUT/gen_v2_vectors"
@@ -62,6 +64,15 @@ iverilog -g2005 -o "$OUT/ln_tb.vvp" tb/ln_tb.v $V2
 vvp -n "$OUT/ln_tb.vvp" +vectors="$OUT/ln_vectors.txt" > "$OUT/ln_tb.log"
 grep "^NOTE" "$OUT/ln_tb.log" || true
 check ln_tb "$OUT/ln_tb.log"
+
+g++ -std=c++11 -O2 -Wall -Wextra -DNPU_SW_EMU -I$SW -isystem $TFLM -isystem $TFLM/third_party/gemmlowp \
+    -isystem $TFLM/third_party/flatbuffers/include -isystem $TFLM/third_party/ruy \
+    tb/gen_sm_vectors.cc $SW/npu_emu.cc $TFLM/tensorflow/lite/kernels/internal/quantization_util.cc -o "$OUT/gen_sm_vectors"
+"$OUT/gen_sm_vectors" "$OUT/sm_vectors.txt" | grep -v "^\[NPU EMU\]"
+iverilog -g2005 -o "$OUT/sm_tb.vvp" tb/sm_tb.v $V2
+vvp -n "$OUT/sm_tb.vvp" +vectors="$OUT/sm_vectors.txt" > "$OUT/sm_tb.log"
+grep "^NOTE" "$OUT/sm_tb.log" || true
+check sm_tb "$OUT/sm_tb.log"
 
 verilator --lint-only -Wall --top-module NPU $V2
 echo "verilator lint: clean"

@@ -452,7 +452,7 @@ module ln_tb;
         end
     end
 
-    // 一條 CUSTOM-0。ln = 1 時 funct7[1] = 1（其他 bits 亂數，LN 不看 bit 0）；
+    // 一條 CUSTOM-0。ln = 1 時 funct7[1] = 1、funct7[2] = 0（其他 bits 亂數，LN 不看 bit 0；bit 2 = 1 是 softmax）；
     // ln = 0 時 funct7[1] = 0，funct3 = 0、1、2、4 再給 funct7[0] = 0（只用 int32 的 RUN）。funct3 = 7 的 funct7 全部亂數。
     // start 只拉一個 cycle，之後 rs1/rs2/funct 改成亂數。呼叫和回來時都在 negedge 之後。
     task cpu_raw;
@@ -469,6 +469,7 @@ module ln_tb;
             funct7_i = $random(seed);
             if (f3[2:0] != 3'd7) begin
                 funct7_i[1] = ln;
+                funct7_i[2] = 1'b0;            // v3 Opt E：bit 2 = 1 是 softmax 的指令
                 if (!ln && (f3[2:0] == 3'd0 || f3[2:0] == 3'd1 || f3[2:0] == 3'd2 || f3[2:0] == 3'd4))
                     funct7_i[0] = 1'b0;
             end

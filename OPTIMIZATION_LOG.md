@@ -21,6 +21,7 @@
 | v3 Opt A + Opt B + 2c | 合併：team/main（`v2`，含 2c）加上 v3 Opt A、Opt B，clock 60 MHz | 0.084G | 0.040G | 0.043G | 上板 5/5 PASS（`hw-v3` `fec7329`），完整 SoC post-route（60 MHz）WNS +0.103 ns |
 | v3 Opt C | FC 一個 DSP 同時算兩列：a_off = 0 時兩列權重放進同一個 A port，由 hardware 判斷，driver 不變 | 0.061G | 0.032G | 0.029G | 上板 5/5 PASS（`hw-v3` `e2ff4ce`，firmware 是 `integration-v3`），完整 SoC post-route（60 MHz）WNS +0.537 ns |
 | v3 Opt D | A buffer 用到 128 KB：M × ceil(K/128) ≤ 1024，FFN down 一個 tile 從 32 列變 64 列，driver 的 tiling 跟著改 | 0.057G | 0.028G | 0.029G | 上板 5/5 PASS（`hw-v3` `75fdbcc`，firmware 是 `integration-v3` `709b237`），完整 SoC post-route（60 MHz）WNS +0.246 ns |
+| v3 Opt E | attention 的 softmax 搬進 NPU（funct7 = 4）：MUL、mask ADD、ADD 疊成的 LUT 和 softmax 一起算，結果直接寫成下一個 BMM 的排列 | 尚待上板 | – | – | simulation 和 host model 通過，尚待合成 |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -749,6 +750,31 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 
 ---
 
+## v3 Opt E：attention 的 softmax 搬進 NPU
+
+**改了什麼：** 第 13 節的 ATTN group（MUL、mask 的 ADD、ADD、SOFTMAX）整個在 NPU 做。`run_attn` 本來就把前三個 op 疊成一張 256 entry 的 LUT，NPU 讀 QKᵀ 的分數，查 LUT、算 softmax，結果直接寫到 `g_staged`（下一個 BATCH_MATMUL 讀的 K4 排列）。
+
+- hardware：新的 `softmax_engine.v`，`NPU.v` 接 funct7 bit 2 的指令（`SM_SET`、`SM_LOAD`、`SM_RUN`），AXI master 在 gemm、LN、softmax 三個之間切換。一個 cycle 處理 4 個元素；GetReciprocal 用一個 32 × 32 乘法器依序算。
+- software：`npu_cmd.h`、C model（`npu_emu.cc`）加 softmax 指令。`integration-v3` 的 `npu_api.cc` 加 `npu_softmax_rows`，`fast_ops.cc` 匯出 EXP0 table，`fusion.cc` 的 `run_attn` 在每個 column 的 LUT 都一樣時呼叫 NPU，2c 的 const_row 用 repeat mode（只算一列，寫到每一列）。
+- NPU 回錯或形狀不合就走原本的 CPU 迴圈，結果一樣。
+- 規格在 `Platform/sw/project/NPU_README.md` 第 21 節。
+
+**為什麼：** Opt D 的 profile 裡 ATTN（MUL）20.32M，佔 36%，全部在 CPU：2 層完整算的各 8.31M（一個元素約 66 cycles），5 層 const_row 各約 0.70M，最後一層 0.13M。
+
+**驗證（2026-12-17）：**
+
+- `gen_sm_vectors`：132 個 case，C model 和 TFLM 的 `reference_ops::Softmax` 每個 byte 都一樣（C = 1–128、5 種 LUT、scale 0.001–100、1024 × 128）。
+- `sm_tb`（NPU top）：132 個 case 都 PASS，其中 9 個參數不合法、17 個 repeat、17 次 AXI 錯誤注入、35 次中間插 gemm 的 RUN。輸出每個 byte 和 C model 一樣，輸出範圍以外和列與列之間的 bytes 沒被動到。
+- `run_v2_sim.sh` 全部 PASS：`NPU_tb` 561 次 RUN（33 次 pack）、`ln_tb`、Verilator lint 沒有 warning。
+- `NPU_EMU_P=128 bash project_tests/run_host_test.sh`（`hw-v3`）：model test 1,141、host test 783、fast ops 5,280、q8 example 371 全部通過，15 個 mutant 全部抓到。
+- host model（`integration-v3` 加上 Opt E）：golden 5/5，logits 和 Opt E 之前每個 bit 都一樣；400 筆隨機輸入（seed 1、7）每個 bit 都一樣。每筆 inference 8 次 `npu_softmax_rows`，0 次 fallback，6 種 mask（含 padding）都一樣。
+
+**Simulation 的 cycle 數（沒有 AXI stall）：** 1000 × 125 一次 `SM_RUN` 142,085 cycles（一列 142），repeat 40,187 cycles。
+
+**預估：** 目前推測 ATTN 從 20.3M 降到 2M 以下（2 × 約 0.2M + 5 × 約 0.05M，加上 cbo 和 `SM_SET`），每筆 inference 約 37M，60 MHz 約 0.62 s。DDR 的延遲和 cbo 的實際 cycle 數尚待上板確認。
+
+---
+
 ## 怎麼重現
 
 ```bash
@@ -760,6 +786,7 @@ cd Platform/sw && NPU_EMU_P=64 bash project_tests/run_host_test.sh   # 同上，
 cd Platform/sw && NPU_EMU_P=128 bash project_tests/run_host_test.sh  # 同上，P = 128（v3 Opt B）
 # Opt 3：run_v2_sim.sh 已經包含 requant_unit_tb 和 RUN_Q8 的測資；host test 的 npu_model_test 和 q8_example_test 包含 RUN_Q8
 # Opt 5：run_v2_sim.sh 已經包含 ln_tb 和 gen_ln_vectors 的測資；host test 的 npu_model_test 包含 LayerNorm
+# v3 Opt E：run_v2_sim.sh 已經包含 sm_tb 和 gen_sm_vectors 的測資（gen_sm_vectors 要 tflite-micro 的 header）
 cd Platform && make sw_build -j12                                    # 先產生 host model 要用的 TFLM tree（套好 tflm_patches）
 cd Platform/sw && make -C project_tests/host_model -j12 HOST_DEFINES=-DNPU_SW_EMU=1 && ../build/sw/host/host_model --golden
 cd Platform/sw && bash project_tests/host_model/compare_random.sh REF_BIN NEW_BIN 200   # 兩個 build 的 logits 每個 bit 都要一樣
