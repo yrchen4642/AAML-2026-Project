@@ -470,6 +470,7 @@ module ln_tb;
             if (f3[2:0] != 3'd7) begin
                 funct7_i[1] = ln;
                 funct7_i[2] = 1'b0;            // v3 Opt E：bit 2 = 1 是 softmax 的指令
+                funct7_i[3] = 1'b0;            // v3 Opt G：bit 3 = 1 是 SET_PF
                 if (!ln && (f3[2:0] == 3'd0 || f3[2:0] == 3'd1 || f3[2:0] == 3'd2 || f3[2:0] == 3'd4))
                     funct7_i[0] = 1'b0;
             end

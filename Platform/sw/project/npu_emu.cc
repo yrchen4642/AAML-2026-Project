@@ -31,6 +31,13 @@
 // left_shift 7, activation [-128, 127]), written from the definitions.
 // LN_RUN does not change the READ_CNT counters.
 //
+// v3 Opt G A prefetch (funct7 = 8, NPU_README.md section 23): an OK RUN with
+// SET_PF rs1 != 0 copies that tile (rs2 rows of K4 bytes) into the other bank
+// (emu_bank), and the next OK RUN whose A address, M and K match reads A from
+// that copy instead of memory, so a tile changed in between gives the old
+// values, as on the hardware. A hit adds nothing to LOAD_A; the prefetch reads
+// are not counted (the RTL overlaps them with LOAD_B and COMPUTE).
+//
 // v3 Opt E softmax (funct7 = 4, NPU_README.md section 21): SM_LOAD copies the
 // LUT and EXP0 tables in, SM_RUN computes rows (sm_row below). Neither changes
 // the READ_CNT counters.
@@ -49,6 +56,7 @@
 #ifdef NPU_SW_EMU
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 static uintptr_t emu_a, emu_b, emu_c;
 static uint32_t  emu_m, emu_k, emu_n, emu_ldc;
@@ -57,6 +65,15 @@ static uint32_t  emu_cnt[NPU_NUM_CNT];
 static uintptr_t emu_bias;
 static uint32_t  emu_bias_mode;                                        // raw rs2 of SET_BIAS
 static uint32_t  emu_qm_mult, emu_qm_shift, emu_qo_ofs, emu_qo_act;   // raw rs1/rs2
+// v3 Opt G: SET_PF (cleared by every RUN) and the tile in the other A bank
+static uintptr_t emu_pf_addr;
+static uint32_t  emu_pf_m;
+static int8_t    emu_bank[2][NPU_A_BUF_BYTES];
+static int       emu_bank_sel;                                         // bank being computed
+static bool      emu_have;
+static uintptr_t emu_have_addr;
+static uint32_t  emu_have_m, emu_have_k;
+static bool      emu_hit;                                              // this RUN uses the copy
 
 void npu_emu_set_a(const void* p) { emu_a = (uintptr_t)p; }
 void npu_emu_set_b(const void* p) { emu_b = (uintptr_t)p; }
@@ -65,6 +82,7 @@ void npu_emu_set_mk(uint32_t M, uint32_t K)   { emu_m = M; emu_k = K; }
 void npu_emu_set_nl(uint32_t N, uint32_t ldc) { emu_n = N; emu_ldc = ldc; }
 void npu_emu_set_ofs(int32_t ao, int32_t bo)  { emu_ao = ao; emu_bo = bo; }
 void npu_emu_set_bias(const void* p, uint32_t mode) { emu_bias = (uintptr_t)p; emu_bias_mode = mode; }
+void npu_emu_set_pf(const void* p, uint32_t m) { emu_pf_addr = (uintptr_t)p; emu_pf_m = m; }
 void npu_emu_set_qm(uint32_t mult, uint32_t sh) { emu_qm_mult = mult; emu_qm_shift = sh; }
 void npu_emu_set_qo(uint32_t ofs, uint32_t act) { emu_qo_ofs = ofs; emu_qo_act = act; }
 
@@ -80,7 +98,7 @@ static void count_run(void) {
   const uint32_t M = emu_m, N = emu_n;
   const uint32_t words = ((emu_k + 3u) & ~3u) / 4u;            // K4 / 4
   const uint32_t E     = (emu_k + NPU_EMU_P - 1u) / NPU_EMU_P;  // ceil(K / P)
-  emu_cnt[NPU_CNT_LOAD_A]  += M * words;
+  emu_cnt[NPU_CNT_LOAD_A]  += emu_hit ? 0u : M * words;
   emu_cnt[NPU_CNT_LOAD_B]  += N * words;
   emu_cnt[NPU_CNT_COMPUTE] += N * M * E;
   emu_cnt[NPU_CNT_WRITE_C] += N * M;
@@ -92,7 +110,7 @@ static void count_run_q8(void) {
   const uint32_t M = emu_m, N = emu_n;
   const uint32_t words = ((emu_k + 3u) & ~3u) / 4u;
   const uint32_t E     = (emu_k + NPU_EMU_P - 1u) / NPU_EMU_P;
-  emu_cnt[NPU_CNT_LOAD_A]  += M * words + (emu_bias ? (emu_bias_mode ? N : M) : 0u);
+  emu_cnt[NPU_CNT_LOAD_A]  += (emu_hit ? 0u : M * words) + (emu_bias ? (emu_bias_mode ? N : M) : 0u);
   emu_cnt[NPU_CNT_LOAD_B]  += N * words;
   emu_cnt[NPU_CNT_COMPUTE] += N * M * E;
   for (uint32_t n = 0; n < N; ++n) {
@@ -120,7 +138,47 @@ static bool params_ok_common(void) {
   if (emu_bo < NPU_OFS_MIN || emu_bo > NPU_OFS_MAX) return false;
 #endif
   if ((emu_a | emu_b) & 3u) return false;
+  if (emu_pf_addr) {                                          // v3 Opt G: the prefetched tile
+    if (emu_pf_addr & 3u) return false;
+    if (emu_pf_m < 1 || emu_pf_m > NPU_MAX_M) return false;
+#ifndef MUT_PF_NO_LIMIT
+    if (emu_pf_m * ((K + 127u) / 128u) > NPU_A_BUF_CHUNKS) return false;
+#endif
+  }
   return true;
+}
+
+// v3 Opt G, at the start of a RUN that passed its checks: decide hit or miss,
+// drop the old copy, and copy the new prefetch tile into the other bank.
+// Returns where A is read from. pf_take() at the end keeps the new copy.
+static const int8_t* pf_start(uint32_t K4) {
+#ifdef MUT_PF_NO_K_CHECK
+  emu_hit = emu_have && emu_have_addr == emu_a && emu_have_m == emu_m;          // bug: K ignored
+#else
+  emu_hit = emu_have && emu_have_addr == emu_a && emu_have_m == emu_m && emu_have_k == emu_k;
+#endif
+#ifdef MUT_PF_STALE
+  if (emu_hit) emu_have = false;                     // bug: a miss keeps the old copy
+#else
+  emu_have = false;
+#endif
+  if (emu_hit) emu_bank_sel ^= 1;
+  if (emu_pf_addr) {
+    size_t bytes = (size_t)emu_pf_m * K4;
+    if (bytes > NPU_A_BUF_BYTES) bytes = NPU_A_BUF_BYTES;      // only with MUT_PF_NO_LIMIT
+    memcpy(emu_bank[emu_bank_sel ^ 1], (const void*)emu_pf_addr, bytes);
+  }
+  return emu_hit ? emu_bank[emu_bank_sel] : (const int8_t*)emu_a;
+}
+
+static void pf_take(void) {
+  if (emu_pf_addr) {
+    emu_have      = true;
+    emu_have_addr = emu_pf_addr;
+    emu_have_m    = emu_pf_m;
+    emu_have_k    = emu_k;
+  }
+  emu_pf_addr = 0;
 }
 
 static bool params_ok(void) { return params_ok_common() && (emu_c & 3u) == 0; }
@@ -157,16 +215,19 @@ uint32_t npu_emu_run(void) {
   count_run();                    // bug: a rejected RUN also counts
 #endif
   if (!params_ok()) {
-    printf("[NPU EMU] limit violated M=%lu K=%lu N=%lu ldc=%lu ao=%ld bo=%ld\n",
+    printf("[NPU EMU] limit violated M=%lu K=%lu N=%lu ldc=%lu ao=%ld bo=%ld pf=%p,%lu\n",
            (unsigned long)emu_m, (unsigned long)emu_k, (unsigned long)emu_n,
-           (unsigned long)emu_ldc, (long)emu_ao, (long)emu_bo);
+           (unsigned long)emu_ldc, (long)emu_ao, (long)emu_bo, (void*)emu_pf_addr,
+           (unsigned long)emu_pf_m);
+    emu_pf_addr = 0;              // SET_PF used up; the copy in the other bank stays
     return NPU_STATUS_PARAM_ERR;  // no memory access, C untouched, counters unchanged
   }
+  const int M = (int)emu_m, K = (int)emu_k, N = (int)emu_n;
+  const int K4 = npu_k4(K);
+  const int8_t* A = pf_start((uint32_t)K4);
 #ifndef MUT_CNT_ON_ERR
   count_run();
 #endif
-  const int M = (int)emu_m, K = (int)emu_k, N = (int)emu_n;
-  const int K4 = npu_k4(K);
 #ifdef MUT_NO_MASK
   const int Kuse = K4;            // bug: pad bytes are summed
 #else
@@ -182,7 +243,6 @@ uint32_t npu_emu_run(void) {
 #else
   const int32_t ao = emu_ao, bo = emu_bo;
 #endif
-  const int8_t* A = (const int8_t*)emu_a;
   const int8_t* B = (const int8_t*)emu_b;
   int32_t*      C = (int32_t*)emu_c;
 
@@ -197,6 +257,7 @@ uint32_t npu_emu_run(void) {
       C[(size_t)n * ldc + m] = acc;
     }
   }
+  pf_take();
   return NPU_STATUS_OK;
 }
 
@@ -227,17 +288,18 @@ uint32_t npu_emu_run_q8(void) {
            (unsigned long)emu_ldc, (unsigned long)emu_qm_mult, (long)(int32_t)emu_qm_shift,
            (long)(int32_t)emu_qo_ofs, (unsigned long)emu_qo_act, (void*)emu_bias,
            (unsigned long)emu_bias_mode);
+    emu_pf_addr = 0;              // SET_PF used up; the copy in the other bank stays
     return NPU_STATUS_PARAM_ERR;  // no memory access, C untouched, counters unchanged
   }
-  count_run_q8();
   const int M = (int)emu_m, K = (int)emu_k, N = (int)emu_n;
   const int K4 = npu_k4(K);
+  const int8_t* A = pf_start((uint32_t)K4);
+  count_run_q8();
 #ifdef MUT_Q8_LDC_WORDS
   const size_t ldc = (size_t)emu_ldc * 4;   // bug: ldc in words like RUN
 #else
   const size_t ldc = emu_ldc;
 #endif
-  const int8_t*  A    = (const int8_t*)emu_a;
   const int8_t*  B    = (const int8_t*)emu_b;
   const int32_t* bias = (const int32_t*)emu_bias;
   int8_t*        C    = (int8_t*)emu_c;
@@ -273,6 +335,7 @@ uint32_t npu_emu_run_q8(void) {
       C[(size_t)n * ldc + m] = (int8_t)y;   // MUT_Q8_NO_CLAMP: wraps like a plain cast
     }
   }
+  pf_take();
   return NPU_STATUS_OK;
 }
 // ---------------------------------------------------------------------------

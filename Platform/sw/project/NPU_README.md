@@ -29,13 +29,13 @@ Bias 和 requantize 還是 software 做。
 | `project_tests/host_test.cc` | host 端測 patch 後的 TFLM kernel → `npu_api.cc` → C model，對照原本的 reference 迴圈 |
 | `project_tests/fast_ops_test.cc` | host 端測 `fast_ops.cc`，對照沒改過的 TFLM reference kernel |
 | `project_tests/q8_example_test.cc` | FC/BMM 用 RUN_Q8 的範例流程，對照 TFLM reference 迴圈 |
-| `project_tests/run_host_test.sh` | 編譯並執行上面四個測試，另外跑 ASan/UBSan 和 15 個故意放錯的 mutant |
+| `project_tests/run_host_test.sh` | 編譯並執行上面四個測試，另外跑 ASan/UBSan 和 20 個故意放錯的 mutant |
 
 ---
 
 ## 2. CFU 指令
 
-呼叫方式不變：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`。這一節的指令 funct7 送 0；funct7 = 1 是 Opt 3 的指令，見第 12 節；funct7 = 2 是 Opt 5 的 LayerNorm 指令，見第 14 節；funct7 = 4 是 v3 Opt E 的 softmax 指令，見第 21 節。
+呼叫方式不變：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`。這一節的指令 funct7 送 0；funct7 = 1 是 Opt 3 的指令，見第 12 節；funct7 = 2 是 Opt 5 的 LayerNorm 指令，見第 14 節；funct7 = 4 是 v3 Opt E 的 softmax 指令，見第 21 節；funct7 = 8 是 v3 Opt G 的 `SET_PF`，見第 23 節。
 
 | funct3 | 名稱 | rs1 | rs2 | rd |
 |---|---|---|---|---|
@@ -1410,3 +1410,56 @@ V FC：`V[t][f] = requant(Σ_k (x[t][k] + in_off)(W[f][k] + w_off) + bias[f])`�
 - a_off 不是 0 就不能 pack（第 19 節）。把 in_off 併進 bias：`Σ_k (x + in_off)(W + w_off) = Σ_k x (W + w_off) + in_off · (Σ_k W[f][k] + K · w_off)`，後面那項只和 f 有關，所以 `bias'[f] = bias[f] + in_off · (rowsum(W[f]) + K · w_off)`，a_off = 0、b_off = w_off。int32 的加減在 mod 2^32 下一樣，結果和 TFLM bit-exact。
 - `rowsum(W[f]) + K · w_off` 用 NPU 算：RUN（int32）的 A = W、B = 一個全 0 的 vector、a_off = w_off、b_off = 1，C[f] 就是這個值。每個權重只算一次，存起來給之後的 inference 用。
 
+### 22.5 Driver（`integration-v3`）
+
+- `npu_fc_int8_vt`（`npu_api.cc`）：檢查形狀（batches ≤ 256、M ≤ 512、K % 4 = 0、batches ≤ `NPU_A_MAX_ROWS(K)`、輸出放得進 64 KB 的 `g_vt`），算好 `bias'`（cache 16 個權重），送一次 `RUN_Q8`（`npu_set_bias_vec`）。輸出留在 `g_vt`，列距 128 bytes。
+- `plan_vt`（`fusion.cc`）：FC_HEADS 的輸出只給一個 BATCH_MATMUL 當 rhs、而且沒有 adj_x / adj_y 時，這個 FC 走 `npu_fc_int8_vt`。BERT 的 8 個 V FC 都是。BATCH_MATMUL 拿 `g_vt` 直接當 A，不用 `build_yt`；NPU 不能跑時把 `g_vt` 轉回原本的排列（`npu_fc_vt_unpack`），走原本的路徑。
+- `kn_batch`：輸出是合併的（`[R][batches · C]`）或疊起來的（`[batches][R][C]`）時，整個 BATCH_MATMUL 只做一次 `out_prepare` / `out_finish`，每個 head 不再各做一次。`g_staged` 是 NPU softmax 寫的時候不 clean。
+- `g_vt` 和 `g_staged` 平常不留 cache line：第一次用的時候整塊 drop 一次，之後 CPU 讀完就 drop，所以 NPU 寫之前不用 `out_prepare`。
+- host model：golden 5/5，logits 和 Opt E 一樣；`compare_random.sh` 400 筆隨機輸入（seed 1、7）每個 bit 都一樣。一筆 inference 的 RUN 323 → 267 次，BATCH_MATMUL 的 A 複製 64 → 0 次。
+
+## 23. v3 Opt G：A prefetch（funct7 = 8，`gemm_engine.v`、`NPU.v`）
+
+`SET_PF` 告訴 NPU 下一個 A tile 的位址和列數。下一筆 RUN 讀 B、算、寫回的同時，把這個 tile 讀進另一個 A bank；再下一筆 RUN 的 A 是這個 tile 時就不讀 A，LOAD_A 只剩 bias。
+
+### 23.1 為什麼
+
+Opt E 上板的 profile（sample 0）：FC 的 NPU RUN 18.07M，其中 LOAD_A 6.67M。讀 A 的時候 dot array 沒事做。以 FFN up 的 tile（256 × 512，N = 125）來看，pack 之後每個 token 算 128 × 4 = 512 cycles，讀 B 只要 128 個 beat，AXI 每個 token 約有 380 cycles 空著，125 個 token 加起來約 47K cycles，讀下一個 tile 的 32,768 個 beat 夠用。
+
+- 藏得住的：O FC 的第二個 tile、FFN up 的第 2–8 個 tile。目前推測 FC 的 LOAD_A 約少 2M。
+- 藏不住的：Q/K 的 head tile（64 × 512）和 FFN down（64 × 2048）每個 token 讀 B 和算差不多久，AXI 沒有空，prefetch 只是把 LOAD_A 從下一筆 RUN 的開頭移到這一筆 RUN 的最後。N = 1 的 RUN（const_row 的層、最後一層）也一樣。
+- 每個 FC 的第一個 tile 還是要讀（`SET_PF` 只看同一個 FC 裡的下一個 tile）。
+
+### 23.2 指令（funct7 bit 3 = 1，不看 bit 0–2）
+
+| funct3 | 名稱 | rs1 | rs2 | rd |
+|---|---|---|---|---|
+| 0 | `SET_PF` | 下一個 A tile 第 0 列的 byte address，0 = 不 prefetch | 那個 tile 的 M | 0 |
+| 1–6 | 不做事 | – | – | 0 |
+| 7 | `READ_CNT`（不管 funct7） | counter 編號 | – | counter 的值 |
+
+- `SET_PF` 只給下一筆 `RUN` / `RUN_Q8` 用：RUN 收到時就清掉，回 status 2 也一樣。
+- rs1 ≠ 0 時 RUN 多檢查三件事：rs1 word aligned、1 ≤ rs2 ≤ 256、rs2 · ceil(K / 128) ≤ 1024。K 是這筆 RUN 的 K，下一個 tile 的 K 一定和它一樣。不符合就回 status 2，不發 AXI request。
+- 讀完之後 NPU 記下 (address, M, K)。下一筆參數合法的 RUN 收到時，A 的 address、M、K 都一樣就用另一個 bank（hit），不讀 A；有一個不一樣就照原本讀 A（miss）。不管 hit 或 miss，記錄都清掉。
+- 有 AXI 錯誤（status 1）的 RUN 不留記錄。回 status 2 的 RUN、LN、softmax 的指令都不動記錄。
+- software 要保證兩件事：兩筆 RUN 之間 tile 的內容不變（hit 時算的是上一筆 RUN 讀進來的值），以及 tile 和讀它的那筆 RUN 的 C 不重疊。
+- 舊的 firmware 不送 `SET_PF`，每筆 RUN 都 miss，行為和 Opt F 一樣。`npu_cmd.h`：`npu_set_pf(p, M)`，`NPU_IF_VERSION` = 7。
+- `READ_CNT`：hit 的 RUN 的 LOAD_A 只有 bias 的 words。prefetch 的 beats 夾在 LOAD_B、COMPUTE、WRITE_C 中間，不另外算；token 都寫回了、prefetch 還沒讀完的 cycles 算 LOAD_A。C model 的理想值不算 prefetch 的 beats。
+
+### 23.3 Hardware
+
+- `gemm_engine.v`：A buffer 從一個 128 KB 變成兩個 bank，各 128 KB（各 32 個 RAMB36）。`bank_r` 是正在算的 bank，它的兩個 port 都拿來讀（Opt C 的 pack 一次讀兩列）；另一個 bank 的寫入 port 給 prefetch 用。LOAD_A 寫 `bank_r`。兩個 bank 的輸出用 `bank_r` 選。
+- prefetch 和讀 B 共用 `axi_read_engine`，每次讀 512 bytes（128 個 beat）。讀 B 優先：下一個要用的 B 還沒讀而且 B buffer 有空位時不開始 prefetch；prefetch 正在讀時，B 等這 512 bytes 讀完。
+- prefetch 有自己的寫入 counters，排法和 LOAD_A 一樣（每列從新的 entry 開始，第 20 節），跨過每次 512 bytes 一直往下算。
+- token 都寫回、prefetch 也讀完才回 response。prefetch 讀到錯誤和讀 B 讀到錯誤一樣，回 status 1。
+- hit 時 IDLE 直接進 TOKENS（有 bias 時先讀 bias），不經過 A_START、A_RUN。
+- `NPU.v`：`SET_PF` 的兩個 32-bit register、參數檢查。RUN 回 status 2 時馬上把 rs1 清成 0；參數合法時等 `gemm_engine` 收下這筆 command（下一個 cycle）才清。
+
+
+### 23.4 Driver（`integration-v3`）
+
+- `matrix_times_vectors`（`npu_api.cc`）：每筆 RUN 前送 `SET_PF`，指向同一個 chunk 的下一個 tile，或下一個 chunk 的第 0 個 tile。A 在呼叫一開始就 clean 過，呼叫期間不會改。`copy_a` 時不送（`g_Apad` 每個 tile 都會重寫）。最後一筆 RUN 不送，所以呼叫結束之後 NPU 不會留記錄。
+- `kn_batch`：每個 batch 的 A 都事先放好（`all_y`）時，每筆 RUN 讀下一個 batch 的 A。`run_op` 沒有送 RUN 就回來時補送 `SET_PF(0, 0)`，不讓它留給之後的 RUN。
+- `npu_use_pf = false` 可以關掉做 A/B，`npu_stats.*.prefetches` 是送了幾次。
+- host model（C model，P = 128）：一筆 inference 送 205 次 `SET_PF`（FC 149、BATCH_MATMUL 56）。LOAD_A 的理想 beats（C model 不算 prefetch 讀的部分）FC 5,205,760 → 1,011,456，BATCH_MATMUL 163,072 → 48,384。golden 5/5，`compare_random.sh` 400 筆隨機輸入（seed 1、7）和 Opt F 每個 bit 都一樣。
+- `host_test`：多個 tile 的 FC（FFN up、FFN down、Q/K heads、N = 1、最後一個 tile 比較短）只有第 0 個 tile 讀 A；權重改掉再呼叫一次，結果是新的權重算的（C model hit 時用的是 prefetch 當下的內容，所以留下的記錄會被抓到）；BERT 的 probs × V^T 8 個 head 送 7 次。

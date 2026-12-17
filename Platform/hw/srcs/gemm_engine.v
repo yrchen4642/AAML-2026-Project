@@ -45,6 +45,13 @@
 //   P = 128 時 A buffer 剛好 1024 個 entries，RAMB36 的深度本來就是 1K，BRAM 數量不變。
 //   K = 2048 的 FC 一個 tile 可以有 64 列（原本 32），每個 token 的 B 只讀一半的次數。
 //
+// v3 Opt G：A buffer 分兩個 bank（各 128 KB），算的時候用 bank_r。cmd_pf_en_i = 1 時，這次 RUN 讀 B、算、寫的同時，
+//   把下一個 tile 的 A（cmd_pf_addr_i 開始、cmd_pf_m_i 列，K 和這次一樣）讀進另一個 bank：
+//   每次讀 512 bytes，axi_read_engine 空著、而且現在不用讀 B 時才讀（B 優先）。token 都寫回完、prefetch 也讀完才回 response。
+//   讀完之後記下 (address, M, K)。下一筆 command 的 A 和它一樣時不讀 A，直接換 bank（hit）；不一樣就照原本讀進 bank_r。
+//   不管 hit 與否，下一筆 command 收到時記錄就清掉。software 要保證 prefetch 的 A 在用到之前沒被改過。
+//   prefetch 還在讀、token 都已經寫回的 cycle 算 LOAD_A。
+//
 // 前提：參數已經由 NPU.v 檢查過（M 1–256、K 1–2048、M·ceil(K/128) ≤ 1024、N 1–4096、
 // M ≤ ldc ≤ 4096、offset 在 [-128, 128]、A、B word aligned，int32 模式 C 也 word aligned；
 // int8 模式 bias word aligned、shift 在 [-31, 0]、act_min ≤ act_max）。
@@ -71,6 +78,9 @@ module gemm_engine #(
     input      [31:0]           cmd_bias_addr_i,
     input                       cmd_bias_en_i,  // int8 模式才有意義
     input                       cmd_bias_vec_i, // v3 Opt F：1 = bias[n]（N ≤ 512），0 = bias[m]
+    input                       cmd_pf_en_i,    // v3 Opt G：這次 RUN 要 prefetch 下一個 A
+    input      [31:0]           cmd_pf_addr_i,
+    input      [ 8:0]           cmd_pf_m_i,     // 1–256，pf_m·ceil(K/128) ≤ 1024
     input      [30:0]           cmd_mult_i,
     input      [ 4:0]           cmd_rshift_i,   // -shift，0–31
     input      signed [7:0]     cmd_out_off_i,
@@ -164,6 +174,23 @@ module gemm_engine #(
 
     reg                 eng_done_seen_r;    // 這次讀的 axi_read_engine 已經成功結束
 
+    // v3 Opt G：A buffer 的 bank 和 prefetch
+    reg [11:0]          k_r;                // 這次的 K（hit 的比較用）
+    reg                 bank_r;             // 算的時候讀的 bank
+    reg                 hit_r;              // 這次 RUN 的 A 已經在另一個 bank（不讀 A）
+    reg                 pf_en_r;            // 這次 RUN 要 prefetch
+    reg [31:0]          pf_addr_r;          // 下一次 prefetch 讀的 address
+    reg [17:0]          pf_left_r;          // 還沒發出去的 bytes
+    reg                 pf_busy_r;          // 一次 prefetch（最多 512 bytes）正在讀
+    reg [ 7:0]          pf_beats_r;         // 這次讀的 beats
+    reg [ 7:0]          pf_cnt_r;           // 這次已寫進 buffer 的 beats
+    reg [31:0]          pf_req_addr_r;      // 這次 RUN prefetch 的 tile
+    reg [ 8:0]          pf_req_m_r;
+    reg                 pf_valid_r;         // 另一個 bank 放著 (pf_have_addr_r, pf_have_m_r, pf_have_k_r) 的 A
+    reg [31:0]          pf_have_addr_r;
+    reg [ 8:0]          pf_have_m_r;
+    reg [11:0]          pf_have_k_r;
+
     // 讀、算、寫各自的進度：已經完成幾個 token，也是正在做（或下一個要做）的 token
     reg [12:0]          ld_n_r;
     reg [12:0]          cp_n_r;
@@ -182,6 +209,12 @@ module gemm_engine #(
     wire              k_partial  = (k_mod != {LOG_P{1'b0}});
     wire [E_W-1:0]    e_calc     = cmd_k_i[11:LOG_P] + {{(E_W-1){1'b0}}, k_partial};
     wire [LANE_W-1:0] lanes_calc = k_partial ? {1'b0, k_mod} : P_LANES;
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [20:0] pf_bytes_calc = cmd_pf_m_i * {k_plus3[11:2], 2'b00};   // ≤ 131072（NPU.v 檢查過）
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire        hit_calc      = pf_valid_r && (cmd_a_addr_i == pf_have_addr_r) &&
+                                (cmd_m_i == pf_have_m_r) && (cmd_k_i == pf_have_k_r);
 
     wire in_idle       = (state_r == STATE_IDLE);
     wire in_bias_start = (state_r == STATE_BIAS_START);
@@ -207,17 +240,23 @@ module gemm_engine #(
 
     // 讀 B：token ld_n_r 的 bank 是 ld_n_r % 2，要等 token ld_n_r - 2 算完（cp_n_r ≥ ld_n_r - 1）
     wire        ld_fail = ld_busy_r && eng_failed;
+    wire        pf_fail = pf_busy_r && eng_failed;
     wire        wr_done;
     wire        wr_err;
     wire        wr_fail = wr_busy_r && wr_done && wr_err;
-    wire        abort   = abort_r || ld_fail || wr_fail;
+    wire        abort   = abort_r || ld_fail || wr_fail || pf_fail;
 
-    wire        ld_go   = in_tok && !abort && !ld_busy_r && (ld_n_r != n_r) && (ld_n_r <= cp_n_r + 13'd1);
+    // B 優先：要讀 B 的時候不開始 prefetch；prefetch 正在讀時 B 等它讀完
+    wire        ld_want = (ld_n_r != n_r) && (ld_n_r <= cp_n_r + 13'd1);
+    wire        ld_go   = in_tok && !abort && !ld_busy_r && !pf_busy_r && ld_want;
+    wire        pf_go   = in_tok && !abort && pf_en_r && (pf_left_r != 18'd0) && !pf_busy_r && !ld_busy_r && !ld_want;
+    wire [ 9:0] pf_chunk = (pf_left_r > 18'd512) ? 10'd512 : pf_left_r[9:0];
 
-    wire        rd_start = in_a_start || in_bias_start || ld_go;
-    wire [31:0] rd_addr  = in_bias_start ? bias_addr_r : (in_a_start ? a_addr_r : b_addr_r);
+    wire        rd_start = in_a_start || in_bias_start || ld_go || pf_go;
+    wire [31:0] rd_addr  = in_bias_start ? bias_addr_r : (in_a_start ? a_addr_r : (pf_go ? pf_addr_r : b_addr_r));
     wire [ 9:0] bias_n   = bias_vec_r ? n_r[9:0] : {1'b0, m_r};          // bias 的 words：N 或 M
-    wire [17:0] rd_bytes = in_bias_start ? {6'd0, bias_n, 2'b00} : (in_a_start ? a_bytes_r : {6'd0, k4_r});
+    wire [17:0] rd_bytes = in_bias_start ? {6'd0, bias_n, 2'b00} :
+                           (in_a_start ? a_bytes_r : (pf_go ? {8'd0, pf_chunk} : {6'd0, k4_r}));
 
     // 下游每個 cycle 都能收（寫進 buffer），所以 beat_ready 接 1。
     /* verilator lint_off PINCONNECTEMPTY */
@@ -310,10 +349,47 @@ module gemm_engine #(
         end
     end
 
+    // v3 Opt G：prefetch 寫進另一個 bank，排法和 LOAD_A 一樣，counters 跨過每次 512 bytes 的讀一直往下算
+    reg [ 9:0]          pw_word_r;
+    reg [SLOT_W-1:0]    pw_slot_r;
+    reg [A_AW-1:0]      pw_entry_r;
+
+    wire pf_wr_en   = pf_busy_r && beat_v_r;
+    wire pw_row_end = (pw_word_r == w_last_r);
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            pw_word_r  <= 10'd0;
+            pw_slot_r  <= {SLOT_W{1'b0}};
+            pw_entry_r <= {A_AW{1'b0}};
+        end else if (cmd_fire) begin
+            pw_word_r  <= 10'd0;
+            pw_slot_r  <= {SLOT_W{1'b0}};
+            pw_entry_r <= {A_AW{1'b0}};
+        end else if (pf_wr_en) begin
+            if (pw_row_end) begin
+                pw_word_r  <= 10'd0;
+                pw_slot_r  <= {SLOT_W{1'b0}};
+                pw_entry_r <= pw_entry_r + 1'b1;
+            end else begin
+                pw_word_r <= pw_word_r + 10'd1;
+                if (WORDS == 1) begin
+                    pw_entry_r <= pw_entry_r + 1'b1;
+                end else begin
+                    pw_slot_r <= pw_slot_r + 1'b1;
+                    if (&pw_slot_r)
+                        pw_entry_r <= pw_entry_r + 1'b1;
+                end
+            end
+        end
+    end
+
     // 每次讀要等兩件事：axi_read_engine 成功結束，以及最後一筆資料真的寫進 buffer。
     wire bias_complete;
     wire a_complete = eng_ok_seen && (w_row_r == m_r);
     wire ld_ok      = ld_busy_r && eng_ok_seen && (w_row_r == 9'd1);
+    wire pf_ok      = pf_busy_r && eng_ok_seen && (pf_cnt_r == pf_beats_r);
+    wire pf_pending = pf_en_r && ((pf_left_r != 18'd0) || pf_busy_r);
 
     // ---------------- 算：依序讀 A entry 0..M·E-1，B entry 0..E-1 循環 ----------------
     reg [A_AW-1:0]      r_entry_r;
@@ -387,21 +463,48 @@ module gemm_engine #(
 
     // 第二個讀 port 讀下一列的同一個 entry。沒有下一列時（M 是奇數）地址可能超出寫過的範圍，
     // dot_array 收到 pair = 0 會把它當 0。
+    // v3 Opt G：兩個 bank 各自一組 RAM。算的 bank（bank_r）兩個 port 都拿來讀（Opt C），
+    // 另一個 bank 的寫入 port 給 prefetch 寫；LOAD_A 寫 bank_r。兩個 bank 的輸出用 bank_r 選。
+    wire [8*P-1:0] a_entry0;
+    wire [8*P-1:0] a2_entry0;
+    wire [8*P-1:0] a_entry1;
+    wire [8*P-1:0] a2_entry1;
+    wire [A_AW-1:0] a_rd2_addr = r_entry_r + e_num_r;
+
     tile_buffer #(
         .P     (P),
         .DEPTH (A_DEPTH),
         .RD2   (1)
-    ) u_a_buffer (
+    ) u_a_buffer0 (
         .clk        (clk),
-        .wr_en_i    (a_wr_en),
-        .wr_addr_i  (w_entry_r),
-        .wr_slot_i  (w_slot_r),
+        .wr_en_i    (bank_r ? pf_wr_en : a_wr_en),
+        .wr_addr_i  (bank_r ? pw_entry_r : w_entry_r),
+        .wr_slot_i  (bank_r ? pw_slot_r : w_slot_r),
         .wr_data_i  (beat_d_r),
         .rd_addr_i  (r_entry_r),
-        .rd_data_o  (a_entry),
-        .rd2_addr_i (r_entry_r + e_num_r),
-        .rd2_data_o (a2_entry)
+        .rd_data_o  (a_entry0),
+        .rd2_addr_i (a_rd2_addr),
+        .rd2_data_o (a2_entry0)
     );
+
+    tile_buffer #(
+        .P     (P),
+        .DEPTH (A_DEPTH),
+        .RD2   (1)
+    ) u_a_buffer1 (
+        .clk        (clk),
+        .wr_en_i    (bank_r ? a_wr_en : pf_wr_en),
+        .wr_addr_i  (bank_r ? w_entry_r : pw_entry_r),
+        .wr_slot_i  (bank_r ? w_slot_r : pw_slot_r),
+        .wr_data_i  (beat_d_r),
+        .rd_addr_i  (r_entry_r),
+        .rd_data_o  (a_entry1),
+        .rd2_addr_i (a_rd2_addr),
+        .rd2_data_o (a2_entry1)
+    );
+
+    assign a_entry  = bank_r ? a_entry1  : a_entry0;
+    assign a2_entry = bank_r ? a2_entry1 : a2_entry0;
 
     // B buffer 兩個 bank：讀 B 寫 bank ld_n_r % 2，算的時候讀 bank cp_n_r % 2
     /* verilator lint_off PINCONNECTEMPTY */
@@ -623,7 +726,9 @@ module gemm_engine #(
 
     // ---------------- 讀、算、寫的進度 ----------------
     // 出錯之後不再開始新的，全部停下來才回 response；正常時最後一個 token 寫回完就結束
-    wire tok_done = in_tok && (abort_r ? (!ld_busy_r && !cp_busy_r && !wr_busy_r) : (wr_n_r == n_r));
+    // v3 Opt G：prefetch 也要讀完（出錯時等正在讀的那次結束）
+    wire tok_done = in_tok && (abort_r ? (!ld_busy_r && !cp_busy_r && !wr_busy_r && !pf_busy_r) :
+                                         ((wr_n_r == n_r) && !pf_pending));
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -637,6 +742,12 @@ module gemm_engine #(
             b_addr_r  <= 32'd0;
             wr_addr_r <= 32'd0;
             cp_coff_r <= 2'd0;
+            pf_en_r   <= 1'b0;
+            pf_addr_r <= 32'd0;
+            pf_left_r <= 18'd0;
+            pf_busy_r <= 1'b0;
+            pf_beats_r <= 8'd0;
+            pf_cnt_r  <= 8'd0;
         end else if (cmd_fire) begin
             ld_n_r    <= 13'd0;
             cp_n_r    <= 13'd0;
@@ -648,9 +759,27 @@ module gemm_engine #(
             b_addr_r  <= cmd_b_addr_i;
             wr_addr_r <= cmd_c_addr_i;
             cp_coff_r <= cmd_c_addr_i[1:0];
+            pf_en_r   <= cmd_pf_en_i;
+            pf_addr_r <= cmd_pf_addr_i;
+            pf_left_r <= cmd_pf_en_i ? pf_bytes_calc[17:0] : 18'd0;
+            pf_busy_r <= 1'b0;
+            pf_cnt_r  <= 8'd0;
         end else begin
-            if (ld_fail || wr_fail)
+            if (ld_fail || wr_fail || pf_fail)
                 abort_r <= 1'b1;
+
+            if (pf_go) begin
+                pf_busy_r  <= 1'b1;
+                pf_beats_r <= pf_chunk[9:2];
+                pf_cnt_r   <= 8'd0;
+                pf_left_r  <= pf_left_r - {8'd0, pf_chunk};
+                pf_addr_r  <= pf_addr_r + {22'd0, pf_chunk};
+            end else begin
+                if (pf_wr_en)
+                    pf_cnt_r <= pf_cnt_r + 8'd1;
+                if (pf_fail || pf_ok)
+                    pf_busy_r <= 1'b0;
+            end
 
             if (ld_go) begin
                 ld_busy_r <= 1'b1;
@@ -687,10 +816,12 @@ module gemm_engine #(
     // 沒在算時：全部算完、或 B 讀完了但 C bank 還沒空 → WRITE_C；其他（等 B、決定開始的那個 cycle）→ LOAD_B
     wire b_wait     = (ld_n_r <= cp_n_r);
     wire c_wait     = (cp_n_r > wr_n_r + 13'd1);
-    wire ph_load_a  = in_bias_start || in_bias_run || in_a_start || in_a_run;
+    // v3 Opt G：token 都寫回了、prefetch 還在讀 → LOAD_A
+    wire pf_tail    = in_tok && (wr_n_r == n_r) && pf_pending;
+    wire ph_load_a  = in_bias_start || in_bias_run || in_a_start || in_a_run || pf_tail;
     wire ph_compute = in_tok && cp_busy_r;
-    wire ph_write_c = in_tok && !cp_busy_r && ((cp_n_r == n_r) || (!b_wait && c_wait));
-    wire ph_load_b  = in_tok && !cp_busy_r && !ph_write_c;
+    wire ph_write_c = in_tok && !cp_busy_r && !pf_tail && ((cp_n_r == n_r) || (!b_wait && c_wait));
+    wire ph_load_b  = in_tok && !cp_busy_r && !pf_tail && !ph_write_c;
 
     assign phase_o = {ph_write_c, ph_compute, ph_load_b, ph_load_a};
 
@@ -722,6 +853,15 @@ module gemm_engine #(
             rq_act_min_r    <= 8'sd0;
             rq_act_max_r    <= 8'sd0;
             rsp_err_o       <= ERR_OK;
+            k_r             <= 12'd0;
+            bank_r          <= 1'b0;
+            hit_r           <= 1'b0;
+            pf_req_addr_r   <= 32'd0;
+            pf_req_m_r      <= 9'd0;
+            pf_valid_r      <= 1'b0;
+            pf_have_addr_r  <= 32'd0;
+            pf_have_m_r     <= 9'd0;
+            pf_have_k_r     <= 12'd0;
         end else begin
             case (state_r)
                 STATE_IDLE: begin
@@ -753,7 +893,15 @@ module gemm_engine #(
                         rq_act_min_r <= cmd_act_min_i;
                         rq_act_max_r <= cmd_act_max_i;
                         rsp_err_o    <= ERR_OK;
-                        state_r      <= (cmd_q8_i && cmd_bias_en_i) ? STATE_BIAS_START : STATE_A_START;
+                        // v3 Opt G：A 已經在另一個 bank 就換 bank、不讀 A；記錄用掉或作廢
+                        k_r           <= cmd_k_i;
+                        hit_r         <= hit_calc;
+                        bank_r        <= bank_r ^ hit_calc;
+                        pf_valid_r    <= 1'b0;
+                        pf_req_addr_r <= cmd_pf_addr_i;
+                        pf_req_m_r    <= cmd_pf_m_i;
+                        state_r       <= (cmd_q8_i && cmd_bias_en_i) ? STATE_BIAS_START :
+                                         (hit_calc ? STATE_TOKENS : STATE_A_START);
                     end
                 end
 
@@ -766,7 +914,7 @@ module gemm_engine #(
                         rsp_err_o <= ERR_READ;
                         state_r   <= STATE_RESP;
                     end else if (bias_complete) begin
-                        state_r <= STATE_A_START;
+                        state_r <= hit_r ? STATE_TOKENS : STATE_A_START;
                     end
                 end
 
@@ -784,13 +932,21 @@ module gemm_engine #(
                 end
 
                 STATE_TOKENS: begin
-                    if (!abort_r && ld_fail)
+                    if (!abort_r && (ld_fail || pf_fail))
                         rsp_err_o <= ERR_READ;
                     else if (!abort_r && wr_fail)
                         rsp_err_o <= ERR_WRITE;
 
-                    if (tok_done)
+                    if (tok_done) begin
                         state_r <= STATE_RESP;
+                        // 沒出錯、prefetch 讀完：記下另一個 bank 放的是哪個 tile
+                        if (!abort && pf_en_r) begin
+                            pf_valid_r     <= 1'b1;
+                            pf_have_addr_r <= pf_req_addr_r;
+                            pf_have_m_r    <= pf_req_m_r;
+                            pf_have_k_r    <= k_r;
+                        end
+                    end
                 end
 
                 STATE_RESP: begin
