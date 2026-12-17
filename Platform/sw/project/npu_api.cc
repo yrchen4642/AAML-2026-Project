@@ -31,6 +31,7 @@
 
 NpuStats npu_stats;
 bool npu_use_q8 = true;
+bool npu_use_sm = true;
 
 void npu_reset_stats(void) {
   npu_stats = NpuStats();
@@ -77,6 +78,7 @@ void npu_print_stats(void) {
   print_op_stats("fc", npu_stats.fc);
   print_op_stats("bmm", npu_stats.bmm);
   print_op_stats("ln", npu_stats.ln);
+  print_op_stats("sm", npu_stats.sm);
 }
 
 // -----------------------------------------------------------------------------
@@ -672,6 +674,64 @@ static int layernorm_body(const NpuLnJob& j, NpuOpStats& st) {
   st.cnt[NPU_CNT_WRITE_C] += perf_get_mcycle64() - t0;
   if (status != 0) { st.run_errors++; return NPU_LN_OUT_BAD; }
   return NPU_LN_OK;
+}
+
+// -----------------------------------------------------------------------------
+// v3 Opt E: softmax rows (NPU_README.md section 21)
+// -----------------------------------------------------------------------------
+static uint32_t g_smtab[NPU_SM_TAB_BYTES / 4] __attribute__((aligned(NPU_CACHE_LINE)));
+
+static bool softmax_body(const int8_t* x, int8_t* out, int rows, int cols, int stride, bool repeat,
+                         const int8_t lut[256], const int32_t exp0[256], NpuOpStats& st) {
+  if (!npu_use_sm || rows < 1 || rows > NPU_SM_MAX_ROWS || cols < 1 || cols > NPU_SM_MAX_COLS ||
+      stride < cols || stride >= 65536 || (stride & 3) || (((uintptr_t)x | (uintptr_t)out) & 3))
+    return false;
+  const uint32_t in_bytes = (uint32_t)(repeat ? 1 : rows) * (uint32_t)cols;
+  const uint32_t out_bytes = (uint32_t)(rows - 1) * (uint32_t)stride + (uint32_t)cols;
+  if (ranges_overlap(x, in_bytes, out, out_bytes)) return false;
+
+  const uint64_t t_setup = perf_get_mcycle64();
+  memcpy(g_smtab, lut, 256);
+  memcpy((uint8_t*)g_smtab + 256, exp0, 1024);   // int32 little endian, as SM_LOAD reads it
+  st.clean_lines += cache_clean(g_smtab, NPU_SM_TAB_BYTES);
+  st.clean_lines += clean_operand(x, in_bytes);
+  out_prepare(out, out_bytes, st);
+  npu_sm_set_ptr(NPU_SM_SRC, x);
+  npu_sm_set_ptr(NPU_SM_DST, out);
+  npu_sm_set(NPU_SM_STRIDE, stride);
+  npu_sm_set(NPU_SM_COLS, cols);
+  npu_sm_set(NPU_SM_ROWS, rows);
+  npu_sm_set(NPU_SM_MODE, repeat ? 1 : 0);
+  st.cnt[NPU_CNT_LOAD_A] += perf_get_mcycle64() - t_setup;
+
+  const uint64_t t0 = perf_get_mcycle64();
+  uint32_t status = npu_sm_load(g_smtab);
+  st.runs++;
+  if (status == NPU_STATUS_OK) {
+    status = npu_sm_run();
+    st.runs++;
+  }
+  st.run_cycles += perf_get_mcycle64() - t0;
+  const uint64_t t1 = perf_get_mcycle64();
+  // the CPU did not touch out during SM_RUN (only an error needs every line)
+  st.inval_lines += out_finish(out, out_bytes, status != NPU_STATUS_OK);
+  st.cnt[NPU_CNT_WRITE_C] += perf_get_mcycle64() - t1;
+  if (status != NPU_STATUS_OK) {
+    st.run_errors++;
+    return false;
+  }
+  return true;
+}
+
+bool npu_softmax_rows(const int8_t* x, int8_t* out, int rows, int cols, int stride, bool repeat,
+                      const int8_t lut[256], const int32_t exp0[256]) {
+  NpuOpStats& st = npu_stats.sm;
+  const uint64_t t0 = perf_get_mcycle64();
+  st.calls++;
+  const bool ok = softmax_body(x, out, rows, cols, stride, repeat, lut, exp0, st);
+  if (!ok) st.fallbacks++;
+  st.cycles += perf_get_mcycle64() - t0;
+  return ok;
 }
 
 int npu_layernorm(const NpuLnJob& job) {

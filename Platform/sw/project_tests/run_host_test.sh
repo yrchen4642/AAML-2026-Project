@@ -4,7 +4,8 @@
 #   1. npu_model_test: the C model itself (project/npu_emu.cc), RUN, RUN_Q8 and
 #      the Opt 5 LayerNorm commands
 #   2. host_test: patched TFLM kernels -> npu_api.cc -> C model, byte-exact
-#      against the original reference loops
+#      against the original reference loops; npu_softmax_rows (v3 Opt E)
+#      against fast_softmax_rows
 #   3. fast_ops_test: project/fast_ops.cc (ADD, SUB, MUL, SQUARED_DIFFERENCE,
 #      SOFTMAX, MEAN) against the unmodified TFLM reference kernels
 #   4. q8_example_test: example FC/BMM flow with RUN_Q8 (Opt 3) against the
@@ -20,7 +21,8 @@ FLAGS="-std=c++11 -O2 -Wall -Wextra -DNPU_SW_EMU -DNPU_EMU_P=${NPU_EMU_P:-32} \
   -isystem $TFLM/third_party/gemmlowp -isystem $TFLM/third_party/flatbuffers/include \
   -isystem $TFLM/third_party/ruy"
 MODEL_SRCS="project_tests/npu_model_test.cc project/npu_emu.cc"
-HOST_SRCS="project_tests/host_test.cc project/npu_api.cc project/npu_emu.cc"
+HOST_SRCS="project_tests/host_test.cc project/npu_api.cc project/npu_emu.cc project/fast_ops.cc \
+  $TFLM/tensorflow/lite/kernels/internal/quantization_util.cc"
 Q8_SRCS="project_tests/q8_example_test.cc project/npu_emu.cc"
 # Golden for fast_ops: the pristine tree only (no tflm_patches on the path).
 FAST_FLAGS="-std=c++11 -O2 -Wall -Wextra -Iproject -isystem $TFLM \

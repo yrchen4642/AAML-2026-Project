@@ -15,6 +15,8 @@
 #include "tensorflow/lite/kernels/internal/reference/batch_matmul.h"            // patched
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/fully_connected.h"  // patched
 #include "npu_api.h"
+#include "fast_ops.h"
+#include "tensorflow/lite/kernels/internal/quantization_util.h"
 
 using namespace tflite;
 
@@ -485,6 +487,51 @@ static void test_requant() {
   report(bad == 0, true, msg);
 }
 
+// v3 Opt E: npu_softmax_rows (NPU_README.md section 21) on the C model against
+// fast_softmax_rows on the LUT-mapped rows (fast_ops_test checks that one
+// against TFLM). Bytes between rows and around the output must not change;
+// rejected shapes must return false without writing anything.
+static void test_softmax(int rows, int C, int stride, bool repeat, float scale, bool want_used,
+                         int x_off = 0, int out_off = 0, bool overlap = false) {
+  SoftmaxParams sp = {};
+  int left_shift;
+  PreprocessSoftmaxScaling(1.0, (double)scale, 5, &sp.input_multiplier, &left_shift);
+  sp.input_left_shift = left_shift;
+  sp.diff_min = -1.0 * CalculateInputRadius(5, left_shift);
+  int8_t lut[256];
+  fill_i8(lut, 256);
+  const int rows_in = repeat ? 1 : rows;
+  const size_t out_n = rows > 0 && C > 0 ? (size_t)(rows - 1) * stride + C : 0;
+  const size_t guard = 64;
+  std::vector<int8_t> buf(guard + out_n + guard + (size_t)rows_in * C + 8 + guard);
+  fill_i8(buf.data(), buf.size());
+  std::vector<int32_t> xw((rows_in * (C > 0 ? C : 1) + 8) / 4 + 2);
+  int8_t* const out = buf.data() + guard + out_off;
+  int8_t* const x = overlap ? out : (int8_t*)xw.data() + x_off;
+  if (!overlap) fill_i8(x, (size_t)rows_in * C);
+  const std::vector<int8_t> before = buf;
+  const NpuOpStats s0 = npu_stats.sm;
+  const bool used = npu_softmax_rows(x, out, rows, C, stride, repeat, lut, fast_softmax_exp0(sp));
+  const NpuOpStats d = op_delta(s0, npu_stats.sm);
+  bool ok = used == want_used && d.calls == 1 && d.fallbacks == (used ? 0u : 1u) && d.run_errors == 0;
+  if (used) {
+    std::vector<int8_t> want = before, v(C);
+    for (int r = 0; r < rows; ++r) {
+      const int8_t* xr = x + (size_t)(repeat ? 0 : r) * C;
+      for (int c = 0; c < C; ++c) v[c] = lut[xr[c] + 128];
+      fast_softmax_rows(sp, v.data(), want.data() + (out - buf.data()) + (size_t)r * stride, 1, C);
+    }
+    ok = ok && buf == want && d.runs == 2;
+  } else {
+    ok = ok && buf == before && d.runs == 0;
+  }
+  char msg[160];
+  snprintf(msg, sizeof msg, "SM  rows %d C %d stride %d %s scale %g x+%d out+%d%s (%s)", rows, C,
+           stride, repeat ? "repeat" : "rows", scale, x_off, out_off, overlap ? " overlap" : "",
+           used ? "npu" : "cpu");
+  report(ok, rows == 1000 || !want_used, msg);
+}
+
 static void print_u64_table(const char* name, uint64_t fc, uint64_t bmm) {
   printf("   %-8s %12llu %12llu\n", name, (unsigned long long)fc, (unsigned long long)bmm);
 }
@@ -493,6 +540,29 @@ int main(int argc, char** argv) {
   g_verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
   npu_reset_stats();
   test_requant();
+
+  // ---- v3 Opt E softmax: BERT shapes, edges, rejected shapes ----------------
+  test_softmax(1000, 125, 128, false, 0.0625f, true);   // QK^T of 8 heads into g_staged
+  test_softmax(1000, 125, 128, true, 0.0625f, true);    // 2c const_row
+  test_softmax(8, 125, 128, false, 0.0625f, true);      // last layer, token 0 only
+  for (int i = 0; i < 40; ++i) {
+    const int C = rnd(1, 128), rows = rnd(1, 40);
+    test_softmax(rows, C, ((C + 3) & ~3) + 4 * rnd(0, 3), rnd(0, 1) == 1,
+                 0.002f * (float)rnd(1, 20000), true);
+  }
+  test_softmax(1024, 128, 128, false, 1.0f, true);
+  test_softmax(4, 0, 128, false, 1.0f, false);          // cols 0
+  test_softmax(4, 129, 132, false, 1.0f, false);        // cols > 128
+  test_softmax(1025, 4, 4, false, 1.0f, false);         // rows > 1024
+  test_softmax(4, 8, 6, false, 1.0f, false);            // stride not a multiple of 4
+  test_softmax(4, 8, 4, false, 1.0f, false);            // stride < cols
+  test_softmax(2, 8, 65536, false, 1.0f, false);        // stride too large
+  test_softmax(4, 8, 8, false, 1.0f, false, 1, 0);      // x not word aligned
+  test_softmax(4, 8, 8, false, 1.0f, false, 0, 2);      // out not word aligned
+  test_softmax(4, 8, 8, false, 1.0f, false, 0, 0, true);   // x and out overlap
+  npu_use_sm = false;
+  test_softmax(4, 8, 8, false, 1.0f, false);            // switched off
+  npu_use_sm = true;
 
   // ---- BERT-Medium (seq 125, hidden 512, 8 heads x 64, FFN 2048) ----------
   // RUNs per call from NPU_README.md section 7.1, first with RUN_Q8 (Opt 3),

@@ -1194,7 +1194,16 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
   const int K4 = npu_k4(C);
   g_st.staged = false;
   if (g.to_bmm && (long)K4 * rows <= kStagedBytes) {
-    for (long r = 0; r < rows; ++r) {
+    // v3 Opt E: when every column uses the same table the NPU runs the table
+    // and the softmax on all rows (2c: row 0, written to every row). In BERT's
+    // int8 model every mask value gives the same table (the host model's six
+    // random mask shapes, padding included, all run here). Anything else, or
+    // an NPU error, takes the CPU loop, which writes every row again.
+    bool one_table = true;
+    for (int j = 1; j < nvals && one_table; ++j) one_table = memcmp(luts[j], luts[0], 256) == 0;
+    const bool on_npu = one_table && npu_softmax_rows(x, g_staged, (int)rows, C, K4, g.const_row,
+                                                      luts[0], fast_softmax_exp0(sp));
+    for (long r = 0; r < rows && !on_npu; ++r) {
       if (g.const_row && r > 0) {    // 2c: every row equals row 0
         memcpy(g_staged + r * K4, g_staged, (size_t)C);
         continue;

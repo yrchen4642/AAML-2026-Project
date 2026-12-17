@@ -108,6 +108,19 @@ struct NpuLnJob {
 enum { NPU_LN_OK = 0, NPU_LN_NOT_RUN = 1, NPU_LN_OUT_BAD = 2 };
 int npu_layernorm(const NpuLnJob& job);
 
+// v3 Opt E (NPU_README.md section 21): softmax rows on the NPU, with the int8
+// chain in front folded into lut (lut[x + 128]) and exp0 from
+// fast_softmax_exp0. x: rows_in * cols int8 packed (rows_in = repeat ? 1 :
+// rows), word aligned; row r of the result goes to out + r * stride (stride a
+// multiple of 4, >= cols). repeat: only row 0 of x is read and computed, and
+// written to all rows. The bytes between rows (stride - cols) are not written
+// by the NPU but may lose dirty CPU data (out_prepare drops whole lines): the
+// caller must not keep anything there. x and the rows must not overlap.
+// false: nothing run (outside the limits or npu_use_sm is off), or the NPU
+// reported an error (out possibly partly written): run the CPU path.
+bool npu_softmax_rows(const int8_t* x, int8_t* out, int rows, int cols, int stride, bool repeat,
+                      const int8_t lut[256], const int32_t exp0[256]);
+
 // Statistics for the report / debugging, one set per op type.
 // runs counts every RUN and RUN_Q8; q8_runs only the RUN_Q8 ones.
 // cycles is mcycle over the whole call; run_cycles and requant_cycles are the
@@ -127,12 +140,16 @@ struct NpuOpStats {
 };
 struct NpuStats {
   NpuOpStats fc, bmm, ln;   // ln: runs = LN_RUN passes, calls = LayerNorms
+  NpuOpStats sm;            // runs = SM_LOAD + SM_RUN, calls = npu_softmax_rows
 };
 extern NpuStats npu_stats;
 
 // true (default): use RUN_Q8 whenever section 12.3 allows it. false: always
 // RUN + CPU requantize (the v2 flow), for A/B measurements and the host test.
 extern bool npu_use_q8;
+// true (default): npu_softmax_rows uses the NPU. false: it always returns
+// false, so the attention softmax stays on the CPU (A/B measurements).
+extern bool npu_use_sm;
 void npu_reset_stats(void);
 void npu_print_stats(void);
 

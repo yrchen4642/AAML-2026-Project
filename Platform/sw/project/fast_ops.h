@@ -62,6 +62,10 @@ bool fast_softmax_int8(const tflite::SoftmaxParams& params,
 // output must not overlap.
 bool fast_softmax_rows(const tflite::SoftmaxParams& params, const int8_t* input_data,
                        int8_t* output_data, int outer_size, int depth);
+// The EXP0 table fast_softmax_rows uses for these parameters, indexed by
+// d = max - x (0..255), < 0 when -d < diff_min. v3 Opt E sends it to the NPU
+// (npu_cmd.h NPU_SM_TAB_BYTES). Valid until the next call with other params.
+const int32_t* fast_softmax_exp0(const tflite::SoftmaxParams& params);
 
 // reference_ops::Transpose for int8 when the last dimensions keep their
 // place (perm[i] == i at the end) and span at least 8 bytes: whole blocks

@@ -441,6 +441,10 @@ bool fast_softmax_int8(const tflite::SoftmaxParams& params, const RuntimeShape& 
   return fast_softmax_rows(params, input_data, output_data, outer_size, depth);
 }
 
+const int32_t* fast_softmax_exp0(const tflite::SoftmaxParams& params) {
+  return softmax_table(params.input_multiplier, params.input_left_shift, params.diff_min).exp0;
+}
+
 bool fast_softmax_rows(const tflite::SoftmaxParams& params, const int8_t* input_data,
                        int8_t* output_data, int outer_size, int depth) {
   if (!kFastOpsEnabled) return false;

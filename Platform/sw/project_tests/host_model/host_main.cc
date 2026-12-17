@@ -206,6 +206,8 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
           npu_stats.fc.b_copies, npu_stats.bmm.a_copies, npu_stats.bmm.b_copies);
   fprintf(stderr, "invoke %u npu ln: %u calls %u fallbacks, %u passes, %u errors\n", id,
           npu_stats.ln.calls, npu_stats.ln.fallbacks, npu_stats.ln.runs, npu_stats.ln.run_errors);
+  fprintf(stderr, "invoke %u npu sm: %u calls %u fallbacks, %u runs, %u errors\n", id,
+          npu_stats.sm.calls, npu_stats.sm.fallbacks, npu_stats.sm.runs, npu_stats.sm.run_errors);
 #ifdef HOST_HAS_FUSION
   fprintf(stderr, "invoke %u ln out overlaps input %u, lost %u\n", id,
           aaml_fusion_stats.ln_overlap, aaml_fusion_stats.ln_lost);
