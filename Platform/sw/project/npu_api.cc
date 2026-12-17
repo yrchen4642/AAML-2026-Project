@@ -99,12 +99,40 @@ static uint32_t g_Bpad[NPU_BPAD_BYTES / 4] __attribute__((aligned(NPU_CACHE_LINE
 // Cache maintenance (no-ops when HW does it or on the host). Both return the
 // number of lines touched, for npu_stats.
 // -----------------------------------------------------------------------------
+// v3 Opt H (NPU_README.md section 24): one CPU instruction (custom-1, rs1 = a0,
+// rs2 = a1) cleans or invalidates every line of [s, e). The D-cache walks at
+// most 512 sets, one per cycle, instead of ~10 cycles per cbo. The lw after it
+// cannot start before the walk is done and nothing after the lw starts before
+// the lw, so the next NPU command sees memory after the write-backs.
+bool npu_use_cbo_range = true;
+#if defined(__riscv)
+#define NPU_CBO_RANGE(word, s, e)                                                       \
+  do {                                                                                  \
+    register uintptr_t a0_ asm("a0") = (uintptr_t)(s);                                  \
+    register uintptr_t a1_ asm("a1") = (uintptr_t)(e);                                  \
+    __asm__ volatile(".word " #word "\n\tlw zero, 0(sp)" : : "r"(a0_), "r"(a1_) : "memory"); \
+  } while (0)
+#else
+#define NPU_CBO_RANGE(word, s, e) \
+  do {                            \
+    (void)(s);                    \
+    (void)(e);                    \
+  } while (0)
+#endif
+static inline void cbo_range_clean(uintptr_t s, uintptr_t e) { NPU_CBO_RANGE(0x00B5002B, s, e); }
+static inline void cbo_range_inval(uintptr_t s, uintptr_t e) { NPU_CBO_RANGE(0x00B5202B, s, e); }
+
 // clean only writes dirty lines back, so the range need not be line aligned.
 static inline uint32_t cache_clean(const void* p, uint32_t bytes) {
 #ifndef NPU_HW_COHERENCE
   const uintptr_t line = NPU_CACHE_LINE;
   uintptr_t a = (uintptr_t)p & ~(line - 1);
   const uintptr_t end = (uintptr_t)p + bytes;
+  if (npu_use_cbo_range) {
+    if (a >= end) return 0;
+    cbo_range_clean(a, end);
+    return (uint32_t)((end - a + line - 1) / line);
+  }
   uint32_t n = 0;
   for (; a < end; a += line, ++n) cbo_clean((const volatile void*)a);
   return n;
@@ -121,6 +149,11 @@ static inline uint32_t cache_inval(const void* p, uint32_t bytes) {
   const uintptr_t line = NPU_CACHE_LINE;
   uintptr_t a = (uintptr_t)p & ~(line - 1);
   const uintptr_t end = (uintptr_t)p + bytes;
+  if (npu_use_cbo_range) {
+    if (a >= end) return 0;
+    cbo_range_inval(a, end);
+    return (uint32_t)((end - a + line - 1) / line);
+  }
   uint32_t n = 0;
   for (; a < end; a += line, ++n) cbo_invalidate((const volatile void*)a);
   return n;
@@ -169,7 +202,11 @@ static inline void out_prepare(void* p, uint32_t bytes, NpuOpStats& st) {
   }
   if (a != lo)   { cbo_clean((const volatile void*)(lo - line)); st.clean_lines++; }
   if (end != hi) { cbo_clean((const volatile void*)hi);        st.clean_lines++; }
-  for (uintptr_t l = lo; l < hi; l += line) cbo_invalidate((const volatile void*)l);
+  if (npu_use_cbo_range) {
+    if (lo < hi) cbo_range_inval(lo, hi);
+  } else {
+    for (uintptr_t l = lo; l < hi; l += line) cbo_invalidate((const volatile void*)l);
+  }
   st.inval_lines += (hi - lo) / line;
 #else
   (void)p; (void)bytes; (void)st;

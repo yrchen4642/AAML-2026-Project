@@ -182,6 +182,10 @@ extern bool npu_use_vt;
 // names the next A tile with SET_PF (v3 Opt G) so the NPU reads it while it
 // computes. false: no SET_PF (A/B measurements).
 extern bool npu_use_pf;
+// v3 Opt H: cache_clean / cache_inval / out_prepare use the cbo range
+// instruction (one per range) instead of one cbo per line. Needs the Opt H
+// bitstream; false = one cbo per line (any bitstream).
+extern bool npu_use_cbo_range;
 void npu_reset_stats(void);
 void npu_print_stats(void);
 
