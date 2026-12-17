@@ -503,10 +503,11 @@ int main(int argc, char** argv) {
   for (int pass = 0; pass < 2; ++pass) {
     npu_use_q8 = pass == 0;
     printf("== BERT-Medium shapes, %s\n", npu_use_q8 ? "RUN_Q8" : "RUN + CPU requantize");
-    Expect qkvo_e; qkvo_e.runs = 4;  qkvo_e.copies_a = 0; qkvo_e.copies_b = 0;
-    Expect up_e;   up_e.runs = 16;   up_e.copies_a = 0;   up_e.copies_b = 0;
-    Expect down_e; down_e.runs = 16; down_e.copies_a = 0; down_e.copies_b = 0;
-    Expect pool_e; pool_e.runs = 4;
+    // v3 Opt D: one tile is 256 rows at K = 512 and 64 rows at K = 2048
+    Expect qkvo_e; qkvo_e.runs = 2;  qkvo_e.copies_a = 0; qkvo_e.copies_b = 0;
+    Expect up_e;   up_e.runs = 8;    up_e.copies_a = 0;   up_e.copies_b = 0;
+    Expect down_e; down_e.runs = 8;  down_e.copies_a = 0; down_e.copies_b = 0;
+    Expect pool_e; pool_e.runs = 2;
     Expect cls_e;  cls_e.runs = 1;
     const NpuOpStats qkvo = test_fc(125, 512, 512, true, true, qkvo_e, 0, 0, true);
     const NpuOpStats up   = test_fc(125, 512, 2048, true, true, up_e, 0, 0, true);
@@ -528,7 +529,7 @@ int main(int argc, char** argv) {
     const uint64_t bmm_runs = 8ull * (sc.runs + ctx.runs);
     printf("== RUNs per inference: FC %llu + BMM %llu = %llu\n", (unsigned long long)fc_runs,
            (unsigned long long)bmm_runs, (unsigned long long)(fc_runs + bmm_runs));
-    report(fc_runs + bmm_runs == 517, false, "RUNs per inference == 517");
+    report(fc_runs + bmm_runs == 323, false, "RUNs per inference == 323");
     static const char* name[NPU_NUM_CNT] = {"LOAD_A", "LOAD_B", "COMPUTE", "WRITE_C"};
     uint64_t fc_sum = 0, bmm_sum = 0;
     printf("== Ideal NPU cycles per inference (C model, P = %d, RUN time only):\n", NPU_EMU_P);
@@ -558,7 +559,7 @@ int main(int argc, char** argv) {
   test_bmm({1, 125, 64}, {8, 64, 125});          // broadcast lhs
   test_bmm({2, 1, 30, 70}, {1, 3, 70, 9});       // broadcast both
 
-  // ---- edges: K % 4, Mc boundaries (Mc = min(256, 65536 / K4)), M > 256 ----
+  // ---- edges: K % 4, Mc boundaries (Mc = min(256, 1024 / ceil(K / 128))), M > 256 ----
   printf("== tile edges (K x M grid, failures only; -v for all)\n");
   const int Ks[] = {1, 2, 3, 4, 5, 7, 64, 125, 127, 128, 255, 256, 257, 509, 512, 513,
                     1023, 1024, 1025, 2047, 2048};
@@ -567,7 +568,7 @@ int main(int argc, char** argv) {
     for (int M : Ms) {
       npu_use_q8 = rnd(0, 3) != 0;   // mostly RUN_Q8, some RUN
       const int K4 = (K + 3) & ~3;
-      const int Mc = std::min(std::min(M, 256), 65536 / K4);
+      const int Mc = std::min(std::min(M, 256), 1024 / ((K + 127) / 128));
       Expect e;
       e.runs = (M + Mc - 1) / Mc;
       e.copies_a = e.copies_b = K4 != K;
@@ -587,7 +588,7 @@ int main(int argc, char** argv) {
     e.copies_a = 0; e.copies_b = 1; test_fc(3, 512, 40, false, true, e, 1, 0, true);
     e.copies_a = 1; e.copies_b = 0; test_fc(3, 512, 40, false, true, e, 0, 2, true);
     e.copies_a = 1; e.copies_b = 1; test_fc(3, 512, 40, false, true, e, 3, 3, true);
-    e.runs = 16;  // FFN down shape, filter misaligned: copied one A tile at a time
+    e.runs = 8;   // FFN down shape, filter misaligned: copied one A tile at a time
     e.copies_a = 1; e.copies_b = 0; test_fc(5, 2048, 512, false, true, e, 0, 1, true);
   }
 

@@ -106,8 +106,7 @@ static bool params_ok_common(void) {
   const uint32_t M = emu_m, K = emu_k, N = emu_n, ldc = emu_ldc;
   if (M < 1 || M > EMU_MAX_M) return false;
   if (K < 1 || K > NPU_MAX_K) return false;
-  const uint64_t a_bytes = (uint64_t)M * (uint64_t)((K + 3u) & ~3u);
-  if (a_bytes > NPU_A_BUF_BYTES) return false;
+  if (M * ((K + 127u) / 128u) > NPU_A_BUF_CHUNKS) return false;   // A buffer: 1024 chunks of 128 bytes
   if (N < 1 || N > NPU_MAX_N) return false;
   if (ldc < M || ldc > NPU_MAX_LDC) return false;
 #ifndef MUT_NO_OFS_CHECK

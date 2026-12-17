@@ -153,11 +153,14 @@ static void test_model() {
   limit_case("K=2048", 32, 2048, 1, 32, 0, 0, true);
   limit_case("K=2049", 1, 2049, 1, 1, 0, 0, false);
   limit_case("K=0x80000004", 1, 0x80000004u, 1, 1, 0, 0, false);
-  limit_case("M*K4=65536 (32x2048)", 32, 2048, 1, 32, 0, 0, true);
-  limit_case("M*K4>65536 (33x2048)", 33, 2048, 1, 33, 0, 0, false);
-  limit_case("M*K4=65536 (128x509)", 128, 509, 1, 128, 0, 0, true);
-  limit_case("M*K4>65536 (128x513)", 128, 513, 1, 128, 0, 0, false);
-  limit_case("M*K4>65536 (256x257)", 256, 257, 1, 256, 0, 0, false);
+  limit_case("chunks=1024 (64x2048)", 64, 2048, 1, 64, 0, 0, true);
+  limit_case("chunks=1040 (65x2048)", 65, 2048, 1, 65, 0, 0, false);
+  limit_case("chunks=1024 (256x512)", 256, 512, 1, 256, 0, 0, true);
+  limit_case("chunks=1280 (256x513)", 256, 513, 1, 256, 0, 0, false);
+  limit_case("chunks=1020 (204x640)", 204, 640, 1, 204, 0, 0, true);
+  limit_case("chunks=1025, M*K4<128K (205x513)", 205, 513, 1, 205, 0, 0, false);
+  limit_case("chunks=1024 (128x1024)", 128, 1024, 1, 128, 0, 0, true);
+  limit_case("chunks=1032 (129x1024)", 129, 1024, 1, 129, 0, 0, false);
   limit_case("N=0", 1, 4, 0, 1, 0, 0, false);
   limit_case("N=4096", 1, 4, 4096, 1, 0, 0, true);
   limit_case("N=4097", 1, 4, 4097, 1, 0, 0, false);
@@ -417,7 +420,7 @@ static void test_q8() {
   // random shapes and parameters
   for (int i = 0; i < 300; ++i) {
     const int M = rnd(1, 256);
-    const int kmax = std::min(NPU_MAX_K, NPU_A_BUF_BYTES / M / 4 * 4);
+    const int kmax = std::min(NPU_MAX_K, NPU_A_BUF_CHUNKS / M * 128);
     const int K = rnd(1, std::min(kmax, 300));
     q8_case(M, K, rnd(1, 4), M + rnd(0, 9), rnd(-128, 128), rnd(-128, 128), rnd(0, 3),
             rnd(0, 1), rand_q8(K));
@@ -436,7 +439,8 @@ static void test_q8() {
   q8_limit("ldc=4096", 5, 4, 2, 4096, ok_q, true);
   q8_limit("ldc=4097", 5, 4, 2, 4097, ok_q, false);
   q8_limit("M=257", 257, 4, 1, 257, ok_q, false);
-  q8_limit("M*K4>65536", 33, 2048, 1, 33, ok_q, false);
+  q8_limit("chunks=1024", 64, 2048, 1, 64, ok_q, true);
+  q8_limit("chunks>1024", 65, 2048, 1, 65, ok_q, false);
   q8_limit("no bias", 5, 4, 2, 5, ok_q, true, 0);
   q8_limit("bias misaligned", 5, 4, 2, 5, ok_q, false, 2);
   q8_limit("A misaligned", 5, 4, 2, 5, ok_q, false, 1, 1);
