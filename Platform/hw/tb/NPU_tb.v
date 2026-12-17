@@ -458,7 +458,8 @@ module NPU_tb;
     // start 只拉一個 cycle，之後把 rs1/rs2/funct 改成亂數，確認 NPU 自己存下需要的值。
     // gap = done 之後多等幾個 cycle 再回來；gap >= 2 時順便確認沒有第二個 NPU_done。
     // funct7 只有 bit 0 有意義：funct3 = 0、1、2、4 用 f7，funct3 = 3、5、6、7 兩種都一樣，所以 bit 0 也給亂數。
-    // funct7[1] = 1 是 Opt 5 的 LN 指令（tb/ln_tb.v 測），這裡 funct3 = 0–6 一律給 0；funct3 = 7 不管 funct7 都是 READ_CNT。
+    // funct7[1] = 1 是 Opt 5 的 LN 指令（tb/ln_tb.v 測），funct7[2] = 1 是 v3 Opt E 的 softmax 指令（tb/sm_tb.v 測），
+    // 這裡 funct3 = 0–6 兩個 bit 都給 0；funct3 = 7 不管 funct7 都是 READ_CNT。
     task cpu_op7;
         input         f7;
         input  [ 3:0] f3;
@@ -473,8 +474,10 @@ module NPU_tb;
             funct7_i   = $random(seed);
             if (f3[2:0] == 3'd0 || f3[2:0] == 3'd1 || f3[2:0] == 3'd2 || f3[2:0] == 3'd4)
                 funct7_i[0] = f7;
-            if (f3[2:0] != 3'd7)
+            if (f3[2:0] != 3'd7) begin
                 funct7_i[1] = 1'b0;
+                funct7_i[2] = 1'b0;            // v3 Opt E：bit 2 = 1 是 softmax 的指令
+            end
             rs1_i      = a;
             rs2_i      = b;
             NPU_start  = 1'b1;

@@ -30,6 +30,10 @@
 // left_shift 7, activation [-128, 127]), written from the definitions.
 // LN_RUN does not change the READ_CNT counters.
 //
+// v3 Opt E softmax (funct7 = 4, NPU_README.md section 21): SM_LOAD copies the
+// LUT and EXP0 tables in, SM_RUN computes rows (sm_row below). Neither changes
+// the READ_CNT counters.
+//
 // READ_CNT: the C model has no clock, so every OK RUN adds the ideal cycle
 // counts of the RTL: one 32-bit AXI beat per cycle for A, B and C, and one
 // step of the P-lane dot product per cycle. The RTL adds AXI latency and a
@@ -418,6 +422,129 @@ uint32_t npu_emu_ln_run(uint32_t pass) {
       }
     }
     for (int e = 0; e < R * C; ++e) out[e] = emu_ln_x[e];
+  }
+  return NPU_STATUS_OK;
+}
+// ---------------------------------------------------------------------------
+// v3 Opt E: softmax
+// ---------------------------------------------------------------------------
+static uintptr_t emu_sm_src, emu_sm_dst;
+static uint32_t  emu_sm_stride, emu_sm_cols, emu_sm_rows, emu_sm_mode;
+static uint8_t   emu_sm_lut[256];
+static int32_t   emu_sm_exp0[256];
+
+static void sm_store(uint32_t idx, uintptr_t addr, uint32_t val) {
+  switch (idx) {
+    case NPU_SM_SRC:    emu_sm_src = addr; break;
+    case NPU_SM_DST:    emu_sm_dst = addr; break;
+    case NPU_SM_STRIDE: emu_sm_stride = val; break;
+    case NPU_SM_COLS:   emu_sm_cols = val; break;
+    case NPU_SM_ROWS:   emu_sm_rows = val; break;
+    case NPU_SM_MODE:   emu_sm_mode = val; break;
+    default: break;     // other indices: ignored
+  }
+}
+
+void npu_emu_sm_set(uint32_t idx, uint32_t val) { sm_store(idx, (uintptr_t)val, val); }
+void npu_emu_sm_set_ptr(uint32_t idx, const void* p) {
+  sm_store(idx, (uintptr_t)p, (uint32_t)(uintptr_t)p);
+}
+
+uint32_t npu_emu_sm_load(const void* tab) {
+  if ((uintptr_t)tab & 3u) {
+    printf("[NPU EMU] SM_LOAD rejected: table not word aligned\n");
+    return NPU_STATUS_PARAM_ERR;
+  }
+  const uint8_t* t = (const uint8_t*)tab;
+  for (int i = 0; i < 256; ++i) emu_sm_lut[i] = t[i];
+  for (int i = 0; i < 256; ++i) {
+    const uint8_t* b = t + 256 + 4 * i;
+    emu_sm_exp0[i] = (int32_t)((uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 |
+                               (uint32_t)b[3] << 24);
+  }
+  return NPU_STATUS_OK;
+}
+
+static int32_t sm_srdhm(int32_t a, int32_t b) {   // floor((a*b + 2^30) / 2^31), low 32 bits
+  return (int32_t)(uint32_t)(((int64_t)a * b + (1ll << 30)) >> 31);
+}
+static int32_t sm_add(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
+static int32_t sm_sat_shl(int32_t x, int k) {   // gemmlowp SaturatingRoundingMultiplyByPOT<k>, k > 0
+  const int32_t thr = (int32_t)((1u << (31 - k)) - 1u);
+  if (x > thr) return INT32_MAX;
+  if (x < -thr) return INT32_MIN;
+  return (int32_t)((uint32_t)x << k);
+}
+static int32_t sm_rdbpot(int32_t x, int e) {   // gemmlowp RoundingDivideByPOT, 0 <= e <= 31
+  const int32_t mask = (int32_t)((1ll << e) - 1), thr = (mask >> 1) + (x < 0 ? 1 : 0);
+  return (x >> e) + ((x & mask) > thr ? 1 : 0);
+}
+
+// One row, the way the RTL computes it:
+//   v[c] = LUT[x[c] + 128], m = max v, d = m - v[c] (0..255)
+//   sum  = sum over c of acc(EXP0[d]), acc(e) = e < 0 ? 0 : (e + 2^11) >> 12   (Rescale<12>)
+//   h = clz(sum) (31 when sum = 0), hd = (sum << h) >> 1 as uint32
+//   y = 48/17 + srdhm(hd, -32/17); three times: y += sat_shl2(srdhm(y, 2^29 - srdhm(hd, y)))
+//   ss = sat_shl1(y), e = 35 - h
+//   out = EXP0[d] < 0 ? -128 : clamp(rdbpot(srdhm(ss, EXP0[d]), e) - 128)
+// int32 adds wrap. With sum > 0 this is TFLM's GetReciprocal(sum, 12) and
+// e = num_bits_over_unit + 31 - 8 step by step (hd is gemmlowp's
+// RoundingHalfSum(sum << h - 2^31, One)); sum > 0 whenever EXP0[0] >= 2048,
+// which softmax_table always gives (EXP0[0] = 2^31 - 1).
+static void sm_row(const int8_t* x, int C, int8_t* out) {
+  int32_t v[NPU_SM_MAX_COLS];
+  int32_t m = -128;
+  for (int c = 0; c < C; ++c) {
+    v[c] = (int8_t)emu_sm_lut[(uint8_t)x[c] ^ 0x80u];
+    if (v[c] > m) m = v[c];
+  }
+  uint32_t sum = 0;
+  for (int c = 0; c < C; ++c) {
+    const int32_t e = emu_sm_exp0[m - v[c]];
+    if (e >= 0) sum += ((uint32_t)e + 2048u) >> 12;
+  }
+  int h = 31;
+  for (int b = 31; b >= 0; --b)
+    if (sum >> b & 1u) { h = 31 - b; break; }
+  const int32_t hd = (int32_t)((sum << h) >> 1);
+  int32_t y = sm_add(1515870810, sm_srdhm(hd, -1010580540));
+  for (int i = 0; i < 3; ++i) {
+    const int32_t om = sm_add(1 << 29, -sm_srdhm(hd, y));
+    y = sm_add(y, sm_sat_shl(sm_srdhm(y, om), 2));
+  }
+  const int32_t ss = sm_sat_shl(y, 1);
+  const int e = 35 - h;
+  for (int c = 0; c < C; ++c) {
+    const int32_t ex = emu_sm_exp0[m - v[c]];
+    int32_t o = -128;
+    if (ex >= 0) {
+      o = sm_add(sm_rdbpot(sm_srdhm(ss, ex), e), -128);
+      o = o < -128 ? -128 : (o > 127 ? 127 : o);
+    }
+    out[c] = (int8_t)o;
+  }
+}
+
+static bool sm_params_ok(void) {
+  if (emu_sm_cols < 1 || emu_sm_cols > NPU_SM_MAX_COLS) return false;
+  if (emu_sm_rows < 1 || emu_sm_rows > NPU_SM_MAX_ROWS) return false;
+  if ((emu_sm_stride & 3u) || emu_sm_stride >= 65536u) return false;
+  return ((emu_sm_src | emu_sm_dst) & 3u) == 0;
+}
+
+uint32_t npu_emu_sm_run(void) {
+  if (!sm_params_ok()) {
+    printf("[NPU EMU] SM_RUN rejected rows=%lu cols=%lu stride=%lu\n", (unsigned long)emu_sm_rows,
+           (unsigned long)emu_sm_cols, (unsigned long)emu_sm_stride);
+    return NPU_STATUS_PARAM_ERR;  // no memory access
+  }
+  const int C = (int)emu_sm_cols, R = (int)emu_sm_rows;
+  const int8_t* src = (const int8_t*)emu_sm_src;
+  int8_t* dst = (int8_t*)emu_sm_dst;
+  int8_t row[NPU_SM_MAX_COLS];
+  for (int r = 0; r < R; ++r) {
+    if (r == 0 || !(emu_sm_mode & 1u)) sm_row(src + (size_t)r * C, C, row);
+    for (int c = 0; c < C; ++c) dst[(size_t)r * emu_sm_stride + c] = row[c];
   }
   return NPU_STATUS_OK;
 }

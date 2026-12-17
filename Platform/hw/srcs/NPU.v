@@ -41,7 +41,14 @@
 //   funct3 = 4  LN_SET_RS   rs1 = row（< 128，其他值忽略），rs2[7:0] = rs       rd = 0
 //   funct3 = 5、6 不做事，rd = 0；funct3 = 7 不管 funct7 都是 READ_CNT。
 // LN_RUN 的檢查在 ln_engine（params_ok_o），不符合或 pass 不是 1–3 就回 status 2，不發 AXI request。
-// AXI master 由 gemm_engine 和 ln_engine 共用，最後一次接收的 RUN 是哪一種就接哪一個（兩個都 idle 時才切換）。
+//
+// v3 Opt E（sw/project/NPU_README.md 第 21 節）：funct7 的 bit 2 = 1 時是 softmax 的指令（不看 bit 0、1）：
+//   funct3 = 0  SM_SET   rs1 = 參數編號，rs2 = 值                                   rd = 0
+//   funct3 = 1  SM_LOAD  rs1 = table 的 byte address（word aligned），blocking         rd = status
+//   funct3 = 2  SM_RUN   blocking                                                    rd = status
+//   funct3 = 3–6 不做事，rd = 0；funct3 = 7 不管 funct7 都是 READ_CNT。
+// SM_RUN 的檢查在 softmax_engine（params_ok_o），SM_LOAD 只檢查 address 對齊，不符合回 status 2，不發 AXI request。
+// AXI master 由 gemm_engine、ln_engine、softmax_engine 共用，最後一次接收的 RUN 是哪一種就接哪一個（都 idle 時才切換）。
 //
 // 每條 CUSTOM-0 都會讓 CPU 停住直到 NPU_done，所以每個 NPU_start 都要剛好回一次 NPU_done。
 // CPU 的 EX stage 不檢查 NPU_done 屬於哪條 instruction，多出來的 NPU_done 會讓別的 instruction 提早完成。
@@ -126,13 +133,14 @@ module NPU (
     assign M_AXI_ARQOS   = 4'b0000;
     assign M_AXI_ARUSER  = 16'h0000;
 
-    // 沒用到的 inputs：funct3 只看低 3 bits（CPU 也只送 inst[14:12]），funct7 只看 bit 0、1，RID 不使用。
+    // 沒用到的 inputs：funct3 只看低 3 bits（CPU 也只送 inst[14:12]），funct7 只看 bit 0–2，RID 不使用。
     /* verilator lint_off UNUSEDSIGNAL */
-    wire unused_inputs = &{1'b0, funct3_i[3], funct7_i[31:2], M_AXI_RID};
+    wire unused_inputs = &{1'b0, funct3_i[3], funct7_i[31:3], M_AXI_RID};
     /* verilator lint_on UNUSEDSIGNAL */
 
     wire f7_q8 = funct7_i[0];
     wire f7_ln = funct7_i[1];
+    wire f7_sm = funct7_i[2];
 
     localparam FUNCT3_SET_A   = 3'd0;
     localparam FUNCT3_SET_B   = 3'd1;
@@ -149,6 +157,10 @@ module NPU (
     localparam FUNCT3_LN_SET_MEAN = 3'd3;
     localparam FUNCT3_LN_SET_RS   = 3'd4;
 
+    localparam FUNCT3_SM_SET  = 3'd0;     // funct7[2] = 1
+    localparam FUNCT3_SM_LOAD = 3'd1;
+    localparam FUNCT3_SM_RUN  = 3'd2;
+
     localparam STATUS_OK        = 32'd0;
     localparam STATUS_AXI_ERR   = 32'd1;
     localparam STATUS_PARAM_ERR = 32'd2;
@@ -156,6 +168,7 @@ module NPU (
     localparam STATE_IDLE   = 2'd0;
     localparam STATE_RUN    = 2'd1;   // 等 gemm_engine 的 response
     localparam STATE_LN_RUN = 2'd2;   // 等 ln_engine 的 response
+    localparam STATE_SM_RUN = 2'd3;   // 等 softmax_engine 的 response
 
     reg [1:0] state_r;
 
@@ -180,6 +193,10 @@ module NPU (
     reg        ln_valid_r;
     reg [ 1:0] ln_pass_r;
     reg        ln_sel_r;        // 1：AXI 接 ln_engine
+    reg        sm_valid_r;
+    reg        sm_load_r;       // 這次是 SM_LOAD
+    reg [31:0] sm_tab_r;
+    reg        sm_sel_r;        // 1：AXI 接 softmax_engine（ln_sel_r 這時是 0）
 
     // ---------------- 參數檢查（和 C model 一樣） ----------------
     wire        m_ok       = (m_r != 32'd0) && (m_r <= 32'd256);
@@ -231,11 +248,12 @@ module NPU (
     wire        g_wlast;
     wire        g_wvalid;
     wire        g_bready;
-    wire        g_arready = M_AXI_ARREADY && !ln_sel_r;
-    wire        g_rvalid  = M_AXI_RVALID  && !ln_sel_r;
-    wire        g_awready = M_AXI_AWREADY && !ln_sel_r;
-    wire        g_wready  = M_AXI_WREADY  && !ln_sel_r;
-    wire        g_bvalid  = M_AXI_BVALID  && !ln_sel_r;
+    wire        g_sel     = !ln_sel_r && !sm_sel_r;
+    wire        g_arready = M_AXI_ARREADY && g_sel;
+    wire        g_rvalid  = M_AXI_RVALID  && g_sel;
+    wire        g_awready = M_AXI_AWREADY && g_sel;
+    wire        g_wready  = M_AXI_WREADY  && g_sel;
+    wire        g_bvalid  = M_AXI_BVALID  && g_sel;
 
     /* verilator lint_off PINCONNECTEMPTY */
     gemm_engine #(
@@ -308,7 +326,7 @@ module NPU (
     wire        l_wready  = M_AXI_WREADY  && ln_sel_r;
     wire        l_bvalid  = M_AXI_BVALID  && ln_sel_r;
 
-    wire        ln_idle_cmd  = (state_r == STATE_IDLE) && NPU_start && f7_ln;
+    wire        ln_idle_cmd  = (state_r == STATE_IDLE) && NPU_start && f7_ln && !f7_sm;
     wire        ln_row_ok    = (rs1_i[31:7] == 25'd0);
     wire        ln_set       = ln_idle_cmd && (funct3_i[2:0] == FUNCT3_LN_SET);
     wire        ln_mean_we   = ln_idle_cmd && (funct3_i[2:0] == FUNCT3_LN_SET_MEAN) && ln_row_ok;
@@ -360,19 +378,79 @@ module NPU (
     );
     /* verilator lint_on PINCONNECTEMPTY */
 
-    // AXI master：ln_sel_r 只在兩個 engine 都 idle 時（接收 RUN 的那個 cycle）改變
-    assign M_AXI_ARADDR  = ln_sel_r ? l_araddr  : g_araddr;
-    assign M_AXI_ARLEN   = ln_sel_r ? l_arlen   : g_arlen;
-    assign M_AXI_ARVALID = ln_sel_r ? l_arvalid : g_arvalid;
-    assign M_AXI_RREADY  = ln_sel_r ? l_rready  : g_rready;
-    assign M_AXI_AWADDR  = ln_sel_r ? l_awaddr  : g_awaddr;
-    assign M_AXI_AWLEN   = ln_sel_r ? l_awlen   : g_awlen;
-    assign M_AXI_AWVALID = ln_sel_r ? l_awvalid : g_awvalid;
-    assign M_AXI_WDATA   = ln_sel_r ? l_wdata   : g_wdata;
-    assign M_AXI_WSTRB   = ln_sel_r ? 4'b1111   : g_wstrb;
-    assign M_AXI_WLAST   = ln_sel_r ? l_wlast   : g_wlast;
-    assign M_AXI_WVALID  = ln_sel_r ? l_wvalid  : g_wvalid;
-    assign M_AXI_BREADY  = ln_sel_r ? l_bready  : g_bready;
+    // ---------------- softmax_engine（v3 Opt E） ----------------
+    wire [31:0] s_araddr;
+    wire [ 7:0] s_arlen;
+    wire        s_arvalid;
+    wire        s_rready;
+    wire [31:0] s_awaddr;
+    wire [ 7:0] s_awlen;
+    wire        s_awvalid;
+    wire [31:0] s_wdata;
+    wire [ 3:0] s_wstrb;
+    wire        s_wlast;
+    wire        s_wvalid;
+    wire        s_bready;
+    wire        s_arready = M_AXI_ARREADY && sm_sel_r;
+    wire        s_rvalid  = M_AXI_RVALID  && sm_sel_r;
+    wire        s_awready = M_AXI_AWREADY && sm_sel_r;
+    wire        s_wready  = M_AXI_WREADY  && sm_sel_r;
+    wire        s_bvalid  = M_AXI_BVALID  && sm_sel_r;
+
+    wire        sm_idle_cmd  = (state_r == STATE_IDLE) && NPU_start && f7_sm && (funct3_i[2:0] != FUNCT3_READ_CNT);
+    wire        sm_set       = sm_idle_cmd && (funct3_i[2:0] == FUNCT3_SM_SET);
+    wire        sm_params_ok;
+    wire        sm_rsp_valid;
+    wire [ 1:0] sm_rsp_err;
+
+    softmax_engine u_softmax_engine (
+        .clk           (clk),
+        .rst_n         (rst_n),
+        .set_valid_i   (sm_set),
+        .set_idx_i     (rs1_i),
+        .set_val_i     (rs2_i),
+        .params_ok_o   (sm_params_ok),
+        .cmd_valid_i   (sm_valid_r),
+        .cmd_load_i    (sm_load_r),
+        .cmd_tab_i     (sm_tab_r),
+        .rsp_valid_o   (sm_rsp_valid),
+        .rsp_err_o     (sm_rsp_err),
+        .M_AXI_ARADDR  (s_araddr),
+        .M_AXI_ARLEN   (s_arlen),
+        .M_AXI_ARVALID (s_arvalid),
+        .M_AXI_ARREADY (s_arready),
+        .M_AXI_RDATA   (M_AXI_RDATA),
+        .M_AXI_RRESP   (M_AXI_RRESP),
+        .M_AXI_RLAST   (M_AXI_RLAST),
+        .M_AXI_RVALID  (s_rvalid),
+        .M_AXI_RREADY  (s_rready),
+        .M_AXI_AWADDR  (s_awaddr),
+        .M_AXI_AWLEN   (s_awlen),
+        .M_AXI_AWVALID (s_awvalid),
+        .M_AXI_AWREADY (s_awready),
+        .M_AXI_WDATA   (s_wdata),
+        .M_AXI_WSTRB   (s_wstrb),
+        .M_AXI_WLAST   (s_wlast),
+        .M_AXI_WVALID  (s_wvalid),
+        .M_AXI_WREADY  (s_wready),
+        .M_AXI_BRESP   (M_AXI_BRESP),
+        .M_AXI_BVALID  (s_bvalid),
+        .M_AXI_BREADY  (s_bready)
+    );
+
+    // AXI master：ln_sel_r、sm_sel_r 只在三個 engine 都 idle 時（接收 RUN 的那個 cycle）改變，最多一個是 1
+    assign M_AXI_ARADDR  = sm_sel_r ? s_araddr  : ln_sel_r ? l_araddr  : g_araddr;
+    assign M_AXI_ARLEN   = sm_sel_r ? s_arlen   : ln_sel_r ? l_arlen   : g_arlen;
+    assign M_AXI_ARVALID = sm_sel_r ? s_arvalid : ln_sel_r ? l_arvalid : g_arvalid;
+    assign M_AXI_RREADY  = sm_sel_r ? s_rready  : ln_sel_r ? l_rready  : g_rready;
+    assign M_AXI_AWADDR  = sm_sel_r ? s_awaddr  : ln_sel_r ? l_awaddr  : g_awaddr;
+    assign M_AXI_AWLEN   = sm_sel_r ? s_awlen   : ln_sel_r ? l_awlen   : g_awlen;
+    assign M_AXI_AWVALID = sm_sel_r ? s_awvalid : ln_sel_r ? l_awvalid : g_awvalid;
+    assign M_AXI_WDATA   = sm_sel_r ? s_wdata   : ln_sel_r ? l_wdata   : g_wdata;
+    assign M_AXI_WSTRB   = sm_sel_r ? s_wstrb   : ln_sel_r ? 4'b1111   : g_wstrb;
+    assign M_AXI_WLAST   = sm_sel_r ? s_wlast   : ln_sel_r ? l_wlast   : g_wlast;
+    assign M_AXI_WVALID  = sm_sel_r ? s_wvalid  : ln_sel_r ? l_wvalid  : g_wvalid;
+    assign M_AXI_BREADY  = sm_sel_r ? s_bready  : ln_sel_r ? l_bready  : g_bready;
 
     // ---------------- phase cycle counters ----------------
     reg [31:0] cnt_load_a_r;
@@ -432,14 +510,19 @@ module NPU (
             ln_valid_r  <= 1'b0;
             ln_pass_r   <= 2'd0;
             ln_sel_r    <= 1'b0;
+            sm_valid_r  <= 1'b0;
+            sm_load_r   <= 1'b0;
+            sm_tab_r    <= 32'd0;
+            sm_sel_r    <= 1'b0;
         end else begin
             NPU_done <= 1'b0;
 
             if (cmd_valid_r && cmd_ready)
                 cmd_valid_r <= 1'b0;
 
-            // ln_engine 在 IDLE 時一定接收，所以只拉一個 cycle
+            // ln_engine、softmax_engine 在 IDLE 時一定接收，所以只拉一個 cycle
             ln_valid_r <= 1'b0;
+            sm_valid_r <= 1'b0;
 
             case (state_r)
                 STATE_IDLE: begin
@@ -450,6 +533,36 @@ module NPU (
 
                         if (funct3_i[2:0] == FUNCT3_READ_CNT) begin
                             NPU_out <= cnt_rd;
+                        end else if (f7_sm) begin
+                            // SM_SET 由 softmax_engine 在同一個 edge 寫入
+                            case (funct3_i[2:0])
+                                FUNCT3_SM_LOAD: begin
+                                    if (rs1_i[1:0] == 2'b00) begin
+                                        NPU_done   <= 1'b0;
+                                        sm_valid_r <= 1'b1;
+                                        sm_load_r  <= 1'b1;
+                                        sm_tab_r   <= rs1_i;
+                                        ln_sel_r   <= 1'b0;
+                                        sm_sel_r   <= 1'b1;
+                                        state_r    <= STATE_SM_RUN;
+                                    end else begin
+                                        NPU_out <= STATUS_PARAM_ERR;
+                                    end
+                                end
+                                FUNCT3_SM_RUN: begin
+                                    if (sm_params_ok) begin
+                                        NPU_done   <= 1'b0;
+                                        sm_valid_r <= 1'b1;
+                                        sm_load_r  <= 1'b0;
+                                        ln_sel_r   <= 1'b0;
+                                        sm_sel_r   <= 1'b1;
+                                        state_r    <= STATE_SM_RUN;
+                                    end else begin
+                                        NPU_out <= STATUS_PARAM_ERR;
+                                    end
+                                end
+                                default: ;
+                            endcase
                         end else if (f7_ln) begin
                             // LN_SET、LN_SET_MEAN、LN_SET_RS 由 ln_engine 在同一個 edge 寫入
                             case (funct3_i[2:0])
@@ -459,6 +572,7 @@ module NPU (
                                         ln_valid_r <= 1'b1;
                                         ln_pass_r  <= rs1_i[1:0];
                                         ln_sel_r   <= 1'b1;
+                                        sm_sel_r   <= 1'b0;
                                         state_r    <= STATE_LN_RUN;
                                     end else begin
                                         NPU_out <= STATUS_PARAM_ERR;
@@ -510,6 +624,7 @@ module NPU (
                                     cmd_valid_r <= 1'b1;
                                     cmd_q8_r    <= f7_q8;
                                     ln_sel_r    <= 1'b0;
+                                    sm_sel_r    <= 1'b0;
                                     state_r     <= STATE_RUN;
                                 end else begin
                                     NPU_out <= STATUS_PARAM_ERR;
@@ -538,7 +653,14 @@ module NPU (
                     end
                 end
 
-                default: state_r <= STATE_IDLE;
+                // softmax_engine 回 response 的下一個 cycle 就回到它的 IDLE
+                default: begin                              // STATE_SM_RUN
+                    if (sm_rsp_valid) begin
+                        NPU_out  <= (sm_rsp_err == 2'b00) ? STATUS_OK : STATUS_AXI_ERR;
+                        NPU_done <= 1'b1;
+                        state_r  <= STATE_IDLE;
+                    end
+                end
             endcase
         end
     end
