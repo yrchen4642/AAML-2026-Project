@@ -13,6 +13,7 @@
 //
 // RUN_Q8 (Opt 3, funct7 = 1, NPU_README.md section 12): same acc, then
 //   x = acc + bias[m] (0 without bias), int32 wrap
+//   (v3 Opt F: bias[n] when SET_BIAS rs2 = NPU_BIAS_VEC)
 //   y = MultiplyByQuantizedMultiplier(x, mult, shift) + output_offset, int32 wrap
 //   C8[n*ldc + m] = clamp(y, act_min, act_max)     (int8, ldc in bytes)
 // MultiplyByQuantizedMultiplier is TFLM's double rounding version, written
@@ -54,6 +55,7 @@ static uint32_t  emu_m, emu_k, emu_n, emu_ldc;
 static int32_t   emu_ao, emu_bo;
 static uint32_t  emu_cnt[NPU_NUM_CNT];
 static uintptr_t emu_bias;
+static uint32_t  emu_bias_mode;                                        // raw rs2 of SET_BIAS
 static uint32_t  emu_qm_mult, emu_qm_shift, emu_qo_ofs, emu_qo_act;   // raw rs1/rs2
 
 void npu_emu_set_a(const void* p) { emu_a = (uintptr_t)p; }
@@ -62,7 +64,7 @@ void npu_emu_set_c(void* p)       { emu_c = (uintptr_t)p; }
 void npu_emu_set_mk(uint32_t M, uint32_t K)   { emu_m = M; emu_k = K; }
 void npu_emu_set_nl(uint32_t N, uint32_t ldc) { emu_n = N; emu_ldc = ldc; }
 void npu_emu_set_ofs(int32_t ao, int32_t bo)  { emu_ao = ao; emu_bo = bo; }
-void npu_emu_set_bias(const void* p)            { emu_bias = (uintptr_t)p; }
+void npu_emu_set_bias(const void* p, uint32_t mode) { emu_bias = (uintptr_t)p; emu_bias_mode = mode; }
 void npu_emu_set_qm(uint32_t mult, uint32_t sh) { emu_qm_mult = mult; emu_qm_shift = sh; }
 void npu_emu_set_qo(uint32_t ofs, uint32_t act) { emu_qo_ofs = ofs; emu_qo_act = act; }
 
@@ -84,13 +86,13 @@ static void count_run(void) {
   emu_cnt[NPU_CNT_WRITE_C] += N * M;
 }
 
-// RUN_Q8: bias words are read with A; every token writes the words its row
-// touches (the row starts at C + n*ldc, any byte).
+// RUN_Q8: bias words (M, or N with NPU_BIAS_VEC) are read with A; every token
+// writes the words its row touches (the row starts at C + n*ldc, any byte).
 static void count_run_q8(void) {
   const uint32_t M = emu_m, N = emu_n;
   const uint32_t words = ((emu_k + 3u) & ~3u) / 4u;
   const uint32_t E     = (emu_k + NPU_EMU_P - 1u) / NPU_EMU_P;
-  emu_cnt[NPU_CNT_LOAD_A]  += M * words + (emu_bias ? M : 0u);
+  emu_cnt[NPU_CNT_LOAD_A]  += M * words + (emu_bias ? (emu_bias_mode ? N : M) : 0u);
   emu_cnt[NPU_CNT_LOAD_B]  += N * words;
   emu_cnt[NPU_CNT_COMPUTE] += N * M * E;
   for (uint32_t n = 0; n < N; ++n) {
@@ -129,6 +131,12 @@ static int32_t q_act_max(void) { return (int16_t)(emu_qo_act >> 16); }
 static bool params_ok_q8(void) {
   if (!params_ok_common()) return false;
   if (emu_bias & 3u) return false;
+#ifndef MUT_BIAS_VEC_NO_N_CHECK
+  if (emu_bias_mode > NPU_BIAS_VEC) return false;
+  if (emu_bias_mode == NPU_BIAS_VEC && emu_n > NPU_BIAS_VEC_MAX_N) return false;
+#else
+  if (emu_bias_mode > NPU_BIAS_VEC) return false;              // bug: N > 512 accepted
+#endif
   if (emu_qm_mult >> 31) return false;                       // multiplier >= 0
   const int32_t sh = (int32_t)emu_qm_shift;
 #ifdef MUT_Q8_SHIFT_POS
@@ -214,10 +222,11 @@ static int32_t emu_mbqm(int32_t x, int32_t mult, int shift) {
 uint32_t npu_emu_run_q8(void) {
   if (!params_ok_q8()) {
     printf("[NPU EMU] RUN_Q8 limit violated M=%lu K=%lu N=%lu ldc=%lu mult=0x%lx shift=%ld"
-           " ofs=%ld act=0x%lx bias=%p\n",
+           " ofs=%ld act=0x%lx bias=%p,%lu\n",
            (unsigned long)emu_m, (unsigned long)emu_k, (unsigned long)emu_n,
            (unsigned long)emu_ldc, (unsigned long)emu_qm_mult, (long)(int32_t)emu_qm_shift,
-           (long)(int32_t)emu_qo_ofs, (unsigned long)emu_qo_act, (void*)emu_bias);
+           (long)(int32_t)emu_qo_ofs, (unsigned long)emu_qo_act, (void*)emu_bias,
+           (unsigned long)emu_bias_mode);
     return NPU_STATUS_PARAM_ERR;  // no memory access, C untouched, counters unchanged
   }
   count_run_q8();
@@ -247,7 +256,11 @@ uint32_t npu_emu_run_q8(void) {
       const int32_t bm = 0;                 // bug: bias ignored
       (void)bias;
 #else
-      const int32_t bm = bias ? bias[m] : 0;
+#ifdef MUT_BIAS_VEC_AS_ROW
+      const int32_t bm = bias ? bias[m] : 0;            // bug: rs2 ignored
+#else
+      const int32_t bm = bias ? bias[emu_bias_mode ? n : m] : 0;
+#endif
 #endif
       const int32_t x = (int32_t)((uint32_t)acc + (uint32_t)bm);
       int32_t y = (int32_t)((uint32_t)emu_mbqm(x, mult, sh) + (uint32_t)ofs);

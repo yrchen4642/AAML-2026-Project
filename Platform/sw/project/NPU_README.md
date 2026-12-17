@@ -462,7 +462,7 @@ NPU 只看 funct7 的 bit 0，software 送 0 或 1。funct7 = 1 時，funct3 = 0
 
 | funct3 | 名稱（funct7 = 1） | rs1 | rs2 | rd |
 |---|---|---|---|---|
-| 0 | `SET_BIAS` | `bias[0]` 的 byte address（int32 陣列），0 表示沒有 bias | – | 0 |
+| 0 | `SET_BIAS` | `bias[0]` 的 byte address（int32 陣列），0 表示沒有 bias | bias 的索引（v3 Opt F，第 22 節）：0 = `bias[m]`，1 = `bias[n]` | 0 |
 | 1 | `SET_QM` | `output_multiplier` | `output_shift`（signed） | 0 |
 | 2 | `SET_QO` | `output_offset`（signed） | `[15:0]` = `act_min`、`[31:16]` = `act_max`，各是 16-bit signed | 0 |
 | 4 | `RUN_Q8` | – | – | status |
@@ -1473,3 +1473,44 @@ SRDHM(a, b) = floor((a·b + 2^30) / 2^31)，RDBPOT 是 gemmlowp 的 `RoundingDiv
 - 資源：`softmax_engine` 3,088 LUT（其中 780 個 LUTRAM）、1,561 FF、21 DSP，沒有用 BRAM。整個 SoC LUT 41,831 → 44,881（70.8%），FF 37,469 → 39,067，DSP 177 → 198（82.5%），BRAM 83 個 tile 不變。
 - 上板（2026-12-17，firmware 是 `integration-v3` `23c4c36`）：5 筆都 PASS，logits 和 Opt D 一樣。每一筆 39.38M、38.03M、38.13M、38.26M、38.41M，sample 1–4 平均 56.60M → 38.21M（−18.39M，−32.5%），0.637 s。五筆一共 3,203 ms（Opt D 4,735 ms）。
 - profile（sample 0，38.17M）：MUL（8 組 ATTN）20.32M → 2.04M。完整算的兩層各 8.31M → 0.34M，const_row 的五層各 0.70M → 0.23M，最後一層 0.126M → 0.125M。`npu_stats.sm`：8 次呼叫、0 次 fallback，一共 1.05M，其中 NPU 在跑 0.65M，複製 table、cbo、`SM_SET` 0.40M。MUL 剩下的約 1M 目前推測是 CPU 建 LUT（每層約 0.12M，最後一層只有 8 列，幾乎全是這部分）。
+
+## 22. v3 Opt F：bias 照 vector 索引，V FC 直接寫出 V^T（`gemm_engine.v`、`NPU.v`）
+
+`SET_BIAS` 的 rs2 選 bias 的索引。rs2 = 1 時 RUN_Q8 的每個結果加 `bias[n]`（第 n 個 vector），不是 `bias[m]`。這樣 FC 可以反過來跑：A = activation（token），B = 權重的列，C 的第 n 列是第 n 個輸出 feature 對所有 token 的結果，也就是轉置過的輸出。BERT 的 V FC 這樣跑，直接寫出 probs × V 那個 BATCH_MATMUL 要的 V^T（K4 排列），CPU 不用再轉置。
+
+### 22.1 為什麼
+
+Opt E 上板的 profile（sample 0，38.17M）：BATCH_MATMUL 7.28M，其中 NPU 在跑的只有 1.15M。8 層的 probs × V 每層約 0.88M，大部分在 CPU：
+
+- `build_yt`：把 V（每個 head 125 × 64）轉置成 64 × 128 放進 `g_Apad`，一層 64,000 bytes，再 clean 2,000 個 line。
+- 每個 head 一次 `run_op`，每次都對整個合併的輸出（`(125 − 1) × 512 + 64` bytes，約 1,986 個 line）做 `out_prepare`，8 個 head 約 16K 個 cbo。
+- `g_staged`（softmax 的輸出）clean 4,000 個 line。Opt E 之後 `g_staged` 是 NPU 寫的，沒有 dirty line，這個 clean 已經不需要。
+
+後兩項只要改 driver。第一項要讓 NPU 直接寫出 V^T。
+
+### 22.2 指令
+
+| `SET_BIAS` 的 rs2 | 意思 | 限制 |
+|---|---|---|
+| 0（`NPU_BIAS_ROW`） | `x = acc + bias[m]`，讀 M 個 int32，和 Opt 3 一樣 | – |
+| 1（`NPU_BIAS_VEC`） | `x = acc + bias[n]`，讀 N 個 int32 | N ≤ 512（`NPU_BIAS_VEC_MAX_N`） |
+| 其他 | `RUN_Q8` 回 status 2 | – |
+
+- rs2 用完整 32 bits 檢查，有沒有 bias（rs1 = 0）都檢查。RUN（funct7 = 0）不看 rs2。
+- 舊的 firmware 送 `SET_BIAS` 時 rs2 = 0，所以舊的 firmware 可以直接在 Opt F 的 bitstream 上跑。
+- `npu_cmd.h`：`npu_set_bias(p)` 送 rs2 = 0，新的 `npu_set_bias_vec(p)` 送 rs2 = 1。`NPU_IF_VERSION` = 6。
+- bias 的 words 算在 LOAD_A（第 12 節），`bias[n]` 時是 N 個。
+
+### 22.3 Hardware
+
+- `gemm_engine.v`：bias buffer 從 256 個 words 加深到 512 個（distributed RAM）。讀 bias 的長度是 N 或 M。requant 讀 bias 的位址在 `bias[n]` 時是目前在算的 token（`cp_n_r`）。一個 token 的 M 個結果在 `cp_fin` 之前都進了 `requant_unit`，這段時間 `cp_n_r` 不變。
+- `NPU.v`：多一個 32-bit register 存 `SET_BIAS` 的 rs2，參數檢查加上 rs2 的規則。
+
+### 22.4 V FC 反過來跑的算法
+
+V FC：`V[t][f] = requant(Σ_k (x[t][k] + in_off)(W[f][k] + w_off) + bias[f])`，t = token、f = 輸出 feature。反過來跑：
+
+- A = x（125 列 × 512），B = W 的 512 列，N = 512，C 的列距 128 bytes：C[f][t] 就是 V^T。head h 的 64 列（f = 64h … 64h + 63）剛好是 probs × V 的 A（64 × 128，K4 排列）。
+- a_off 不是 0 就不能 pack（第 19 節）。把 in_off 併進 bias：`Σ_k (x + in_off)(W + w_off) = Σ_k x (W + w_off) + in_off · (Σ_k W[f][k] + K · w_off)`，後面那項只和 f 有關，所以 `bias'[f] = bias[f] + in_off · (rowsum(W[f]) + K · w_off)`，a_off = 0、b_off = w_off。int32 的加減在 mod 2^32 下一樣，結果和 TFLM bit-exact。
+- `rowsum(W[f]) + K · w_off` 用 NPU 算：RUN（int32）的 A = W、B = 一個全 0 的 vector、a_off = w_off、b_off = 1，C[f] 就是這個值。每個權重只算一次，存起來給之後的 inference 用。
+

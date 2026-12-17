@@ -15,6 +15,7 @@
 //
 // Opt 3（sw/project/NPU_README.md 第 12 節）：只看 funct7 的 bit 0。funct7[0] = 1 時 funct3 = 0、1、2、4 換成
 //   funct3 = 0  SET_BIAS rs1 = bias[0]（int32）的 byte address，0 = 沒有 bias      rd = 0
+//               rs2 = bias 的索引（v3 Opt F）：0 = bias[m]，1 = bias[n]（N ≤ 512），其他值 RUN_Q8 回 status 2
 //   funct3 = 1  SET_QM   rs1 = output_multiplier，rs2 = output_shift（signed）     rd = 0
 //   funct3 = 2  SET_QO   rs1 = output_offset，rs2 = act_min[15:0]、act_max[31:16]  rd = 0
 //   funct3 = 4  RUN_Q8   acc 加 bias、requantize 成 int8，寫到 C + n·ldc + m（ldc 單位 byte）
@@ -28,7 +29,7 @@
 // RUN 先用完整 32 bits 檢查參數，規則和 npu_emu.cc 的 params_ok 一樣：
 //   1 ≤ M ≤ 256、1 ≤ K ≤ 2048、M·ceil(K/128) ≤ 1024（v3 Opt D，A 最多 128 KB）、1 ≤ N ≤ 4096、M ≤ ldc ≤ 4096、
 //   -128 ≤ a_off、b_off ≤ 128、A/B/C 都 word aligned。
-// RUN_Q8 的 ldc 單位是 byte、C 不用對齊，另外要 bias word aligned、0 ≤ multiplier < 2^31、
+// RUN_Q8 的 ldc 單位是 byte、C 不用對齊，另外要 bias word aligned、SET_BIAS 的 rs2 是 0 或 1（1 時 N ≤ 512）、0 ≤ multiplier < 2^31、
 //   -31 ≤ shift ≤ 0、-128 ≤ output_offset ≤ 127、-128 ≤ act_min ≤ act_max ≤ 127（都用完整的值檢查）。
 // 不符合就回 status 2，不發任何 AXI request，C 不會被改到。
 // 通過的話交給 gemm_engine，等最後一個 token 的 BRESP 收到才回 NPU_done；AXI 出錯回 status 1。
@@ -183,6 +184,7 @@ module NPU (
     reg [31:0] a_off_r;
     reg [31:0] b_off_r;
     reg [31:0] bias_addr_r;
+    reg [31:0] bias_mode_r;     // v3 Opt F：SET_BIAS 的 rs2
     reg [31:0] qm_mult_r;
     reg [31:0] qm_shift_r;
     reg [31:0] qo_off_r;
@@ -217,7 +219,8 @@ module NPU (
     // RUN_Q8 多出來的檢查
     wire signed [15:0] act_min = qo_act_r[15:0];
     wire signed [15:0] act_max = qo_act_r[31:16];
-    wire        bias_ok    = (bias_addr_r[1:0] == 2'b00);
+    wire        bias_ok    = (bias_addr_r[1:0] == 2'b00) &&
+                             ((bias_mode_r == 32'd0) || ((bias_mode_r == 32'd1) && (n_r <= 32'd512)));
     wire        mult_ok    = !qm_mult_r[31];
     wire        shift_ok   = ($signed(qm_shift_r) >= -32'sd31) && ($signed(qm_shift_r) <= 32'sd0);
     wire        out_off_ok = ($signed(qo_off_r) >= -32'sd128) && ($signed(qo_off_r) <= 32'sd127);
@@ -275,6 +278,7 @@ module NPU (
         .cmd_q8_i      (cmd_q8_r),
         .cmd_bias_addr_i (bias_addr_r),
         .cmd_bias_en_i (bias_addr_r != 32'd0),
+        .cmd_bias_vec_i (bias_mode_r[0]),
         .cmd_mult_i    (qm_mult_r[30:0]),
         .cmd_rshift_i  (rshift[4:0]),
         .cmd_out_off_i (qo_off_r[7:0]),
@@ -501,6 +505,7 @@ module NPU (
             a_off_r     <= 32'd0;
             b_off_r     <= 32'd0;
             bias_addr_r <= 32'd0;
+            bias_mode_r <= 32'd0;
             qm_mult_r   <= 32'd0;
             qm_shift_r  <= 32'd0;
             qo_off_r    <= 32'd0;
@@ -584,10 +589,12 @@ module NPU (
                         end else begin
                         case (funct3_i[2:0])
                             FUNCT3_SET_A: begin
-                                if (f7_q8)
-                                    bias_addr_r <= rs1_i;               // SET_BIAS
-                                else
+                                if (f7_q8) begin                        // SET_BIAS
+                                    bias_addr_r <= rs1_i;
+                                    bias_mode_r <= rs2_i;
+                                end else begin
                                     a_addr_r <= rs1_i;
+                                end
                             end
                             FUNCT3_SET_B: begin
                                 if (f7_q8) begin                        // SET_QM

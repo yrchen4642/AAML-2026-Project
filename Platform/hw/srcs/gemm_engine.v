@@ -20,6 +20,8 @@
 //   的第 (C + n·ldc) mod 4 + m 個 byte，M 個都寫完才算這個 token 算完。
 //   寫回 ceil(((C + n·ldc) mod 4 + M) / 4) 個 words，第一個和最後一個 beat 用 WSTRB 遮掉這列以外的 bytes。
 //   ldc 的單位是 byte，C 可以是任何 byte address。
+//   v3 Opt F：cmd_bias_vec_i = 1 時 bias 照 vector 索引：讀 N 個 int32（N ≤ 512），token n 的每個結果都加 bias[n]。
+//   給 A = activation、B = 權重的 FC 用（輸出是轉置的排列），bias buffer 從 256 加深到 512 個 words。
 //
 // AXI 出錯（R 或 B 不是 OKAY）之後不再開始新的讀、算、寫，等還在進行的都結束才回 response，
 // rsp_err_o 是第一個錯誤（同一個 cycle 都出錯時算 read）。
@@ -68,6 +70,7 @@ module gemm_engine #(
     input                       cmd_q8_i,       // 1：int8 模式（RUN_Q8）
     input      [31:0]           cmd_bias_addr_i,
     input                       cmd_bias_en_i,  // int8 模式才有意義
+    input                       cmd_bias_vec_i, // v3 Opt F：1 = bias[n]（N ≤ 512），0 = bias[m]
     input      [30:0]           cmd_mult_i,
     input      [ 4:0]           cmd_rshift_i,   // -shift，0–31
     input      signed [7:0]     cmd_out_off_i,
@@ -151,6 +154,7 @@ module gemm_engine #(
     reg                 q8_r;
     reg [31:0]          bias_addr_r;
     reg                 bias_en_r;
+    reg                 bias_vec_r;         // v3 Opt F：bias 照 token 索引
     reg [30:0]          rq_mult_r;
     reg [ 4:0]          rq_rshift_r;
     reg [30:0]          rq_mask_r;          // 2^e - 1
@@ -212,7 +216,8 @@ module gemm_engine #(
 
     wire        rd_start = in_a_start || in_bias_start || ld_go;
     wire [31:0] rd_addr  = in_bias_start ? bias_addr_r : (in_a_start ? a_addr_r : b_addr_r);
-    wire [17:0] rd_bytes = in_bias_start ? {7'd0, m_r, 2'b00} : (in_a_start ? a_bytes_r : {6'd0, k4_r});
+    wire [ 9:0] bias_n   = bias_vec_r ? n_r[9:0] : {1'b0, m_r};          // bias 的 words：N 或 M
+    wire [17:0] rd_bytes = in_bias_start ? {6'd0, bias_n, 2'b00} : (in_a_start ? a_bytes_r : {6'd0, k4_r});
 
     // 下游每個 cycle 都能收（寫進 buffer），所以 beat_ready 接 1。
     /* verilator lint_off PINCONNECTEMPTY */
@@ -462,32 +467,34 @@ module gemm_engine #(
     wire signed [31:0] res       = res2_v_r ? res2_r : dot_res;
     wire               res_valid = dot_valid || res2_v_r;
 
-    // ---------------- bias buffer（int8 模式）：M 個 int32，LOAD_A 之前讀進來 ----------------
-    reg [ 8:0] bias_w_r;        // 已寫進 bias buffer 的 words
+    // ---------------- bias buffer（int8 模式）：M（或 N）個 int32，LOAD_A 之前讀進來 ----------------
+    reg [ 9:0] bias_w_r;        // 已寫進 bias buffer 的 words
 
-    (* ram_style = "distributed" *) reg [31:0] bias_mem [0:255];
+    (* ram_style = "distributed" *) reg [31:0] bias_mem [0:511];
 
     wire bias_wr_en = in_bias_run && beat_v_r;
 
     always @(posedge clk) begin
         if (bias_wr_en)
-            bias_mem[bias_w_r[7:0]] <= beat_d_r;
+            bias_mem[bias_w_r[8:0]] <= beat_d_r;
     end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)
-            bias_w_r <= 9'd0;
+            bias_w_r <= 10'd0;
         else if (in_bias_start)
-            bias_w_r <= 9'd0;
+            bias_w_r <= 10'd0;
         else if (bias_wr_en)
-            bias_w_r <= bias_w_r + 9'd1;
+            bias_w_r <= bias_w_r + 10'd1;
     end
 
-    assign bias_complete = eng_ok_seen && (bias_w_r == m_r);
+    assign bias_complete = eng_ok_seen && (bias_w_r == bias_n);
 
     // ---------------- requant_unit（int8 模式） ----------------
+    // 一個 token 的結果都在 cp_fin 之前進 requant_unit，cp_n_r 在這段時間不變
     wire        res_take = cp_busy_r && res_valid;
-    wire [31:0] bias_rd  = bias_en_r ? bias_mem[res_cnt_r[7:0]] : 32'd0;
+    wire [ 8:0] bias_idx = bias_vec_r ? cp_n_r[8:0] : res_cnt_r;
+    wire [31:0] bias_rd  = bias_en_r ? bias_mem[bias_idx] : 32'd0;
     wire        rq_valid;
     wire [ 7:0] rq_q;
 
@@ -707,6 +714,7 @@ module gemm_engine #(
             q8_r            <= 1'b0;
             bias_addr_r     <= 32'd0;
             bias_en_r       <= 1'b0;
+            bias_vec_r      <= 1'b0;
             rq_mult_r       <= 31'd0;
             rq_rshift_r     <= 5'd0;
             rq_mask_r       <= 31'd0;
@@ -737,6 +745,7 @@ module gemm_engine #(
                         q8_r         <= cmd_q8_i;
                         bias_addr_r  <= cmd_bias_addr_i;
                         bias_en_r    <= cmd_q8_i && cmd_bias_en_i;
+                        bias_vec_r   <= cmd_bias_vec_i;
                         rq_mult_r    <= cmd_mult_i;
                         rq_rshift_r  <= cmd_rshift_i;
                         rq_mask_r    <= ~(31'h7FFF_FFFF << cmd_rshift_i);

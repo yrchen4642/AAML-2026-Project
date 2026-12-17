@@ -107,7 +107,7 @@ static void emit8(const Case& c, const Q8& q) {
   npu_set_mk((int)c.m, (int)c.k);
   npu_set_nl((int)c.n, (int)c.ldc);
   npu_set_ofs(c.ao, c.bo);
-  npu_emu_set_bias(q.bias_on ? (const uint8_t*)bias.data() + q.bias_lo : nullptr);
+  npu_emu_set_bias(q.bias_on ? (const uint8_t*)bias.data() + q.bias_lo : nullptr, 0);
   npu_emu_set_qm(q.mult, q.shift);
   npu_emu_set_qo(q.ofs, q.act);
   const uint32_t status = npu_run_q8();

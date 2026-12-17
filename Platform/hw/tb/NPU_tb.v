@@ -146,7 +146,7 @@ module NPU_tb;
     localparam [31:0] A_AREA    = BASE + 32'h0000_1000;
     localparam [31:0] B_AREA    = BASE + 32'h0002_8000;
     localparam [31:0] C_AREA    = BASE + 32'h0007_0000;
-    localparam [31:0] BIAS_AREA = BASE + 32'h0002_4000;   // RUN_Q8 的 bias，最多 1 KB
+    localparam [31:0] BIAS_AREA = BASE + 32'h0002_4000;   // RUN_Q8 的 bias，最多 2 KB（v3 Opt F 的 bias[n] 到 N = 512）
 
     integer seed;
     integer failures;
@@ -196,6 +196,7 @@ module NPU_tb;
     reg         cur_q8;
     reg  [31:0] cur_bias;       // bias 的 address，0 = 沒有 bias
     integer     cur_bias_sh;    // bias[m] = xorshift >>> cur_bias_sh
+    reg  [31:0] cur_bias_rs2;   // SET_BIAS 的 rs2（v3 Opt F）：0 = bias[m]，1 = bias[n]
     reg  [31:0] cur_mult;
     reg  [31:0] cur_shift;
     reg  [31:0] cur_qofs;
@@ -307,7 +308,7 @@ module NPU_tb;
                     ar_hi = ARADDR + 4 * (ARLEN + 1);
                     if (!((ar_lo >= cur_a && ar_hi <= cur_a + cur_m * cur_k4) ||
                           (ar_lo >= cur_b && ar_hi <= cur_b + cur_n * cur_k4) ||
-                          (cur_q8 && cur_bias != 32'd0 && ar_lo >= cur_bias && ar_hi <= cur_bias + 4 * cur_m)))
+                          (cur_q8 && cur_bias != 32'd0 && ar_lo >= cur_bias && ar_hi <= cur_bias + 4 * bias_words(0))))
                         proto_fail("read burst outside A, B and bias");
                 end
                 r_active  = 1'b1;
@@ -613,10 +614,18 @@ module NPU_tb;
     // status 0：COMPUTE 剛好 N·(M·E + dot_lat + 2)（RUN_Q8 再加 RQ_LAT）；LOAD_A 不能少於 beats 數；
     // v3 Opt C 的 pack（a_off = 0、b_off ≠ -128、K > P）：M 換成 ceil(M/2)，最後一組是兩列時第二個結果晚 1 個 cycle。
     // LOAD_B、WRITE_C 在 v3 會和 COMPUTE 重疊，只檢查藏不掉的部分：第一個 token 的 B、最後一個 token 的寫回。
+    // bias 的 words：bias[m] 是 M 個，bias[n] 是 N 個
+    function integer bias_words;
+        input integer dummy;
+        begin
+            bias_words = (cur_bias_rs2 == 32'd1) ? cur_n : cur_m;
+        end
+    endfunction
+
     function integer bias_beats;
         input integer dummy;
         begin
-            bias_beats = (cur_q8 && cur_bias != 32'd0) ? cur_m : 0;
+            bias_beats = (cur_q8 && cur_bias != 32'd0) ? bias_words(0) : 0;
         end
     endfunction
 
@@ -749,7 +758,7 @@ module NPU_tb;
         end
     endfunction
 
-    // A、B（RUN_Q8 有 bias 時再接 M 個 bias words），C 的範圍填 sentinel
+    // A、B（RUN_Q8 有 bias 時再接 M 或 N 個 bias words），C 的範圍填 sentinel
     task fill_operands;
         input [31:0] data_seed;
         integer i;
@@ -775,7 +784,7 @@ module NPU_tb;
                 mem[widx(cur_b) + i] = {b3, b2, b1, b0};
             end
             if (cur_q8 && cur_bias != 32'd0) begin
-                for (i = 0; i < cur_m; i = i + 1) begin
+                for (i = 0; i < bias_words(0); i = i + 1) begin
                     xs_word(wv);
                     mem[widx(cur_bias) + i] = $signed(wv) >>> cur_bias_sh;
                 end
@@ -847,9 +856,10 @@ module NPU_tb;
     endfunction
 
     function [31:0] bias_of;
+        input integer n;
         input integer m;
         begin
-            bias_of = (cur_bias != 32'd0) ? mem[widx(cur_bias) + m] : 32'd0;
+            bias_of = (cur_bias != 32'd0) ? mem[widx(cur_bias) + ((cur_bias_rs2 == 32'd1) ? n : m)] : 32'd0;
         end
     endfunction
 
@@ -891,7 +901,7 @@ module NPU_tb;
                     n = (o >= 0) ? o / cur_ldc : -1;
                     m = (o >= 0) ? o % cur_ldc : 0;
                     if (o >= 0 && o < c_bytes(0) && m < cur_m && n < rows_written) begin
-                        exp = from_file ? exp_c[n * cur_m + m][7:0] : ref_q8(ref_c(n, m), bias_of(m));
+                        exp = from_file ? exp_c[n * cur_m + m][7:0] : ref_q8(ref_c(n, m), bias_of(n, m));
                         if (got[8 * l +: 8] !== exp) begin
                             if (errs < 5)
                                 $display("FAIL q8 M=%0d K=%0d N=%0d ldc=%0d C=+%0d C[%0d][%0d]: got %0d expected %0d",
@@ -982,7 +992,7 @@ module NPU_tb;
                     4: begin cpu_op(F3_SET_NL,  n, ldc,                r); expect_eq("SET_NL rd",  r, 0); end
                     5: begin cpu_op(F3_SET_OFS, ao, bo,                r); expect_eq("SET_OFS rd", r, 0); end
                     6: begin
-                        cpu_op7(1'b1, F3_SET_BIAS, cur_q8 ? cur_bias : $random(seed), $random(seed), r);
+                        cpu_op7(1'b1, F3_SET_BIAS, cur_q8 ? cur_bias : $random(seed), cur_q8 ? cur_bias_rs2 : $random(seed), r);
                         expect_eq("SET_BIAS rd", r, 0);
                     end
                     7: begin
@@ -1086,9 +1096,10 @@ module NPU_tb;
         input [15:0] lo;
         input [15:0] hi;
         begin
-            cur_q8      = 1'b1;
-            cur_bias    = bias_on ? BIAS_AREA : 32'd0;
-            cur_bias_sh = $unsigned($random(seed)) % 32;
+            cur_q8       = 1'b1;
+            cur_bias     = bias_on ? BIAS_AREA : 32'd0;
+            cur_bias_sh  = $unsigned($random(seed)) % 32;
+            cur_bias_rs2 = 32'd0;
             cur_mult    = mult;
             cur_shift   = shift;
             cur_qofs    = ofs;
@@ -1267,8 +1278,9 @@ module NPU_tb;
                         code = $fscanf(fd, "%h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h\n",
                                        v_m, v_k, v_n, v_ldc, v_ao, v_bo, v_alo, v_blo, v_clo, v_seed, v_status,
                                        v_bon, v_bilo, v_bsh, v_mult, v_shift, v_qofs, v_act);
-                        cur_q8      = 1'b1;
-                        cur_bias_sh = v_bsh;
+                        cur_q8       = 1'b1;
+                        cur_bias_sh  = v_bsh;
+                        cur_bias_rs2 = 32'd0;
                         cur_mult    = v_mult;
                         cur_shift   = v_shift;
                         cur_qofs    = v_qofs;
@@ -1380,6 +1392,7 @@ module NPU_tb;
         cur_q8         = 1'b0;
         cur_bias       = 32'd0;
         cur_bias_sh    = 0;
+        cur_bias_rs2   = 32'd0;
         cur_mult       = 32'd0;
         cur_shift      = 32'd0;
         cur_qofs       = 32'd0;
@@ -1594,6 +1607,50 @@ module NPU_tb;
             cur_bias_sh = 0;
             good_q8(C_AREA + i, 17, 64, 2, 19, 128, 128);
         end
+
+        // 10b. v3 Opt F：bias[n]（SET_BIAS rs2 = 1）。BERT 的 V FC 換成 A = token、B = 權重列（輸出 V^T，
+        //      列和列差 128 bytes，pack），小尺寸、N = 512、bias 跨 4 KiB，全速與隨機 stall
+        stall_mode = 0;
+        q8_params(1'b1, 32'h5555_5555, -13, 3, -128, 127);
+        cur_bias_rs2 = 32'd1;
+        good_q8(C_AREA, 125, 512, 512, 128, 0, 0);
+        for (i = 0; i < 16; i = i + 1) begin
+            stall_mode = i % 2;
+            rk = ($unsigned($random(seed)) % 300) + 1;
+            rm = ($unsigned($random(seed)) % 20) + 1;
+            random_q8(rk);
+            q8_params(i % 4 != 3, cur_mult, cur_shift, cur_qofs, cur_act[15:0], cur_act[31:16]);
+            cur_bias_rs2 = 32'd1;
+            if (i % 2 == 1)
+                cur_bias = BIAS_AREA + 32'h0F00 + 4 * ($unsigned($random(seed)) % 64);
+            good_q8(C_AREA + (i % 4), rm, rk, (i % 5 == 0) ? 512 - i : ($unsigned($random(seed)) % 9) + 1,
+                    rm + ($unsigned($random(seed)) % 4), (i % 3 == 0) ? 0 : ($unsigned($random(seed)) % 7) - 3,
+                    ($unsigned($random(seed)) % 7) - 3);
+        end
+        stall_mode = 1;
+        q8_params(1'b1, 32'h7FFF_FFFF, -7, 0, -128, 127);
+        cur_bias_rs2 = 32'd1;
+        good_q8(C_AREA + 1, 1, 4, 512, 1, 0, 0);
+        stall_mode = 0;
+        // rs2 不是 0、1，或 bias[n] 時 N > 512：status 2（有沒有 bias 都檢查）
+        q8_params(1'b1, 32'h4000_0000, -8, 0, -128, 127);
+        cur_bias_rs2 = 32'd1;
+        bad_param_run(A_AREA, B_AREA, C_AREA + 1, 8, 4, 513, 9, 0, 0, 2);
+        q8_params(1'b0, 32'h4000_0000, -8, 0, -128, 127);
+        cur_bias_rs2 = 32'd1;
+        bad_param_run(A_AREA, B_AREA, C_AREA + 1, 8, 4, 513, 9, 0, 0, 2);
+        q8_params(1'b1, 32'h4000_0000, -8, 0, -128, 127);
+        cur_bias_rs2 = 32'd2;
+        bad_param_run(A_AREA, B_AREA, C_AREA + 1, 8, 4, 2, 9, 0, 0, 2);
+        cur_bias_rs2 = 32'h8000_0001;
+        bad_param_run(A_AREA, B_AREA, C_AREA + 1, 8, 4, 2, 9, 0, 0, 2);
+        q8_params(1'b0, 32'h4000_0000, -8, 0, -128, 127);
+        cur_bias_rs2 = 32'd3;
+        bad_param_run(A_AREA, B_AREA, C_AREA + 1, 8, 4, 2, 9, 0, 0, 2);
+        q8_params(1'b1, 32'h4000_0000, -8, 0, -128, 127);
+        cur_bias_rs2 = 32'd0;
+        good_q8(C_AREA + 2, 8, 4, 600, 9, 0, 0);                      // bias[m] 時 N 可以 > 512
+        q8_params(1'b0, 32'h4000_0000, -8, 0, -128, 127);
 
         // 11. 隨機尺寸、隨機位址（C 任何 byte、bias 常常跨 4 KiB），RUN_Q8 和 RUN 交錯
         for (i = 0; i < 60; i = i + 1) begin
