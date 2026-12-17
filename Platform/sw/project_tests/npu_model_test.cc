@@ -30,6 +30,9 @@
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/mul.h"
 #include "tensorflow/lite/kernels/internal/reference/sub.h"
+#include "tensorflow/lite/kernels/internal/cppmath.h"   // TfLiteRound
+#include "tensorflow/lite/kernels/internal/max.h"
+#include "tensorflow/lite/kernels/internal/min.h"
 #include "npu_cmd.h"
 
 static std::mt19937 rng(2026);
@@ -804,8 +807,8 @@ static void test_ln() {
       {NPU_LN_COLS, 512, true, "C = 512"},
       {NPU_LN_COLS, 516, false, "C = 516"},
       {NPU_LN_COLS, 0x80000008u, false, "C = 2^31 + 8"},
-      {8, 0, true, "index 8 ignored"},
-      {15, 0xFFFFFFFFu, true, "index 15 ignored"},
+      {8, 0, true, "index 8 (v3 Opt I K_LO) not checked"},
+      {15, 0xFFFFFFFFu, true, "index 15 (v3 Opt I B_HI) not checked"},
       {NPU_LN_Q(0, 9), 0xFFFFFFFFu, true, "field 9 ignored"},
       {NPU_LN_Q(0, 15), 0xFFFFFFFFu, true, "field 15 ignored"},
       {128, 0xFFFFFFFFu, true, "index 128 ignored"},
@@ -1034,12 +1037,226 @@ static void test_pf() {
   run(T[2].p(), B.p(), C.data(), Ms[2], K, N, Ms[2], 1, -3);     // leave no copy behind
 }
 
+// ---------------------------------------------------------------------------
+// v3 Opt I: LN row quantizer (MEAN / VAR at the end of pass 1 / 2)
+// ---------------------------------------------------------------------------
+// TFLM reference_ops::QuantizedMeanOrSum, compute_sum == false (reduce.h), one output.
+static int8_t tf_mean_q(int32_t sum, int n, int32_t in_zp, float in_scale, int32_t out_zp,
+                        float out_scale) {
+  const float scale = in_scale / out_scale;
+  const float bias = -in_zp * scale;
+  const float float_mean = static_cast<float>(sum) / static_cast<float>(n);
+  float result = tflite::TfLiteMin(tflite::TfLiteRound(float_mean * scale + bias) + out_zp,
+                                   static_cast<float>(127));
+  result = tflite::TfLiteMax(result, static_cast<float>(-128));
+  return static_cast<int8_t>(result);
+}
+
+// k, b the way the driver gets them (fast_ops.cc mean_quant_init, MeanQuant::fast).
+static bool mq_kb(int n, int32_t in_zp, float in_scale, float out_scale, int64_t* k, int64_t* b) {
+  const float scale = in_scale / out_scale;
+  const float bias = -in_zp * scale;
+  if (!(scale == scale) || !(bias == bias)) return false;
+  const double kq = (double)scale / (double)n * 4294967296.0;
+  const double bq = (double)bias * 4294967296.0;
+  if (!(kq < 4398046511104.0 && kq > -4398046511104.0) ||
+      !(bq < 4503599627370496.0 && bq > -4503599627370496.0))
+    return false;
+  *k = (int64_t)(kq + (kq >= 0 ? 0.5 : -0.5));
+  *b = (int64_t)(bq + (bq >= 0 ? 0.5 : -0.5));
+  return true;
+}
+
+static float rnd_log(float lo, float hi) {
+  return std::exp(std::uniform_real_distribution<float>(std::log(lo), std::log(hi))(rng));
+}
+
+static long g_mq_sums, g_mq_ok;
+static long g_mq_rnd, g_mq_rnd_ok;   // random / exhaustive sums only (no boundary hunting)
+
+// Every OK result must equal TFLM's. Sums: random, all of a small range, and
+// the ones next to each rounding boundary (where only the CPU can decide).
+static void mq_params(const char* name, int n, int32_t in_zp, float in_scale, int32_t out_zp,
+                      float out_scale, bool count = false) {
+  int64_t k, b;
+  if (!mq_kb(n, in_zp, in_scale, out_scale, &k, &b)) return;   // the driver leaves it to the CPU
+  const long lim = std::min(65536L, 128L * n);
+  const double scale = (double)(in_scale / out_scale), bias = (double)(-in_zp * (in_scale / out_scale));
+  // like real rows: every sum whose result (before the clamp) is in [-140, 140]
+  const double a = (-140.0 - out_zp - bias) * n / scale, c = (140.0 - out_zp - bias) * n / scale;
+  const long s_lo = std::max(-lim, (long)std::floor(std::min(a, c)));
+  const long s_hi = std::min(lim, (long)std::ceil(std::max(a, c)));
+  std::vector<int32_t> sums;
+  if (s_hi - s_lo <= 20000) {
+    for (long s = s_lo; s <= s_hi; ++s) sums.push_back((int32_t)s);
+  } else {
+    for (int i = 0; i < 20000; ++i) sums.push_back(rnd((int)s_lo, (int)s_hi));
+  }
+  const size_t n_plain = sums.size();
+  for (int i = 0; i < 1000; ++i) sums.push_back(rnd(-(int)lim, (int)lim));
+  for (int i = 0; i < 400; ++i) {          // r = sum * scale / n + bias crosses m + 1/2
+    const double m = rnd(-200, 200) + 0.5;
+    const double s0 = (m - bias) * n / scale;
+    if (!(s0 > -lim + 2 && s0 < lim - 2)) continue;
+    for (int d = -2; d <= 2; ++d) sums.push_back((int32_t)std::floor(s0) + d);
+  }
+  long ok = 0, bad = 0, ok_plain = 0;
+  for (size_t i = 0; i < sums.size(); ++i) {
+    const int32_t s = sums[i];
+    const uint32_t v = npu_emu_ln_mq(s, k, b, out_zp);
+    if (!(v & 0x100u)) {
+      if ((v & 0xFFu) != 0) ++bad;          // Q = 0 when OK = 0
+      continue;
+    }
+    ++ok;
+    if (i < n_plain) ++ok_plain;
+    if ((int8_t)(v & 0xFFu) != tf_mean_q(s, n, in_zp, in_scale, out_zp, out_scale)) {
+      if (bad < 3)
+        printf("  FAIL MQ %s: n=%d sum=%ld got %d, TFLM %d\n", name, n, (long)s, (int8_t)(v & 0xFFu),
+               tf_mean_q(s, n, in_zp, in_scale, out_zp, out_scale));
+      ++bad;
+    }
+  }
+  g_mq_sums += (long)sums.size();
+  g_mq_ok += ok;
+  if (count) {
+    g_mq_rnd += (long)n_plain;
+    g_mq_rnd_ok += ok_plain;
+    printf("   %s: %ld of %ld sums OK (every sum with a result in [-140, 140])\n", name, ok_plain, (long)n_plain);
+  }
+  char what[120];
+  snprintf(what, sizeof(what), "LN MQ %s: n=%d, %ld sums, %ld OK, all equal TFLM", name, n,
+           (long)sums.size(), ok);
+  check(bad == 0, what);
+}
+
+static void test_ln_mq() {
+  printf("== LN row quantizer (v3 Opt I)\n");
+  // BERT's LayerNorm MEANs (mean of x, mean of the squared differences)
+  mq_params("var model", 512, -35, 0.0066556856f, 95, 5.53403916e-05f, true);
+  mq_params("var model 2", 512, -95, 0.097715117f, -128, 6.52033195e-05f, true);
+  mq_params("var model 3", 512, -125, 1.40893912f, -128, 0.00257768761f, true);
+  const long ok0 = g_mq_rnd_ok, n0 = g_mq_rnd;
+  mq_params("identity", 512, 3, 0.05f, 3, 0.05f, true);
+  const long id_ok = g_mq_rnd_ok - ok0, id_n = g_mq_rnd - n0;
+  // exact halves: k = 2^31, every odd sum is a tie that the Q32 test cannot see
+  mq_params("halves n=2", 2, 0, 1.0f, 0, 1.0f);
+  mq_params("halves zp", 2, 1, 1.0f, -3, 1.0f);
+  mq_params("quarters", 4, -7, 0.5f, 5, 0.25f);
+  mq_params("n=125", 125, 3, 0.1f, -2, 0.3f);
+  for (int t = 0; t < 1500; ++t) {
+    const int n = rnd(0, 2) == 0 ? (1 << rnd(0, 9)) : rnd(1, 512);
+    const float in_s = rnd_log(1e-4f, 2.f);
+    const float out_s = in_s / rnd_log(1e-2f, 3e4f);
+    mq_params("rnd", n, rnd(-128, 127), in_s, rnd(-128, 127), out_s);
+  }
+  {
+    // MEAN of x (in scale = out scale): almost every row in the NPU. The VAR
+    // ones above leave more rows to the CPU (large bias, the float code's
+    // error is a few % of a step).
+    char what[160];
+    snprintf(what, sizeof(what), "LN MQ: MEAN of x OK for >= 99%% of rows (%ld / %ld); all cases %ld of %ld OK",
+             id_ok, id_n, g_mq_ok, g_mq_sums);
+    check(id_ok * 100 >= id_n * 99, what);
+    printf("   %s\n", what);
+  }
+  // fl out of [-2^16 + 1, 2^16 - 1] -> not OK; k at the 43-bit limits
+  check(npu_emu_ln_mq(65536, ((int64_t)1 << 42) - 1, 0, 0) == 0, "LN MQ |fl| >= 2^16 not OK");
+  check(npu_emu_ln_mq(-65536, ((int64_t)1 << 42) - 1, 0, 0) == 0, "LN MQ fl <= -2^16 not OK");
+  check(npu_emu_ln_mq(1, (int64_t)1 << 32, 0, 5) == (0x100u | 6u), "LN MQ k = 2^32, zp 5");
+  check(npu_emu_ln_mq(-300, (int64_t)1 << 32, 0, 0) == (0x100u | 0x80u), "LN MQ clamp -128");
+  check(npu_emu_ln_mq(300, (int64_t)1 << 32, 0, 0) == (0x100u | 0x7Fu), "LN MQ clamp 127");
+
+  // In LN_RUN: R rows, MEAN and VAR on, the rows that are not OK done like the CPU
+  for (int t = 0; t < 40; ++t) {
+    const int R = t < 2 ? 128 : (t < 4 ? 1 : rnd(1, 128));
+    const int C = t < 2 ? 512 : 4 * rnd(1, 128);
+    const bool add = rnd(0, 1);
+    const LnCfg cfg = t % 3 == 0 ? kBertLn : rand_cfg();
+    const int N = R * C;
+    Buf8 in1(N), in2(N), gamma(C), beta(C), out(N + 8);
+    fill_i8(in1.p(), N);
+    fill_i8(in2.p(), N);
+    fill_i8(gamma.p(), C);
+    fill_i8(beta.p(), C);
+    // MEAN of x: in scale = out scale; VAR: like BERT, or halves so that many rows are not OK
+    const int32_t zp0 = rnd(-128, 127), zp1 = rnd(-128, 127), izp1 = rnd(-128, 127);
+    const float s0 = rnd_log(1e-3f, 1.f);
+    const float in_s1 = rnd_log(1e-3f, 1.f);
+    const float out_s1 = t % 4 == 1 ? in_s1 * 2.f / (float)C : in_s1 / rnd_log(10.f, 3e4f);
+    int64_t k0, b0, k1, b1;
+    if (!mq_kb(C, zp0, s0, s0, &k0, &b0) || !mq_kb(C, izp1, in_s1, out_s1, &k1, &b1)) continue;
+    npu_ln_set_ptr(NPU_LN_IN1, in1.p());
+    npu_ln_set_ptr(NPU_LN_IN2, in2.p());
+    npu_ln_set_ptr(NPU_LN_OUT, out.p());
+    npu_ln_set_ptr(NPU_LN_GAMMA, gamma.p());
+    npu_ln_set_ptr(NPU_LN_BETA, beta.p());
+    npu_ln_set(NPU_LN_ROWS, R);
+    npu_ln_set(NPU_LN_COLS, C);
+    npu_ln_set(NPU_LN_FLAGS, (int32_t)((add ? NPU_LN_FLAG_ADD : 0u) | NPU_LN_FLAG_MQ_MEAN |
+                                       NPU_LN_FLAG_MQ_VAR | NPU_LN_FLAGS_ZP(zp0, zp1)));
+    // bits above 43 / 53 are not used: send garbage there
+    npu_ln_set(NPU_LN_MQ_K_LO(0), (int32_t)(uint32_t)k0);
+    npu_ln_set(NPU_LN_MQ_K_HI(0), (int32_t)(((uint32_t)(k0 >> 32) & 0x7FFu) | 0xA5A5A000u));
+    npu_ln_set(NPU_LN_MQ_B_LO(0), (int32_t)(uint32_t)b0);
+    npu_ln_set(NPU_LN_MQ_B_HI(0), (int32_t)(((uint32_t)(b0 >> 32) & 0x1FFFFFu) | 0x5A000000u));
+    npu_ln_set(NPU_LN_MQ_K_LO(1), (int32_t)(uint32_t)k1);
+    npu_ln_set(NPU_LN_MQ_K_HI(1), (int32_t)(uint32_t)(k1 >> 32));
+    npu_ln_set(NPU_LN_MQ_B_LO(1), (int32_t)(uint32_t)b1);
+    npu_ln_set(NPU_LN_MQ_B_HI(1), (int32_t)(uint32_t)(b1 >> 32));
+    ln_send_cfg(cfg);
+    std::vector<int8_t> mean(R), x(N);
+    for (int r = 0; r < R; ++r) npu_ln_set_mean(r, rnd(-128, 127));   // stale values
+    bool ok = npu_ln_run(1) == NPU_STATUS_OK;
+    int not_ok = 0;
+    for (int r = 0; r < R; ++r) {
+      int32_t sum = 0;
+      for (int c = 0; c < C; ++c) {
+        const int e = r * C + c;
+        x[e] = add ? tf_add(cfg.op[NPU_LN_OP_ADD], in1.p()[e], in2.p()[e]) : in1.p()[e];
+        sum += x[e];
+      }
+      const uint32_t q = npu_ln_rd_q(r);
+      ok = ok && npu_ln_rd_sum(r) == sum && q == npu_emu_ln_mq(sum, k0, b0, zp0);
+      if (q & 0x100u) {
+        mean[r] = (int8_t)q;
+        ok = ok && mean[r] == tf_mean_q(sum, C, zp0, s0, zp0, s0);
+      } else {
+        ++not_ok;
+        mean[r] = tf_mean_q(sum, C, zp0, s0, zp0, s0);
+        npu_ln_set_mean(r, mean[r]);
+      }
+    }
+    ok = ok && npu_ln_run(2) == NPU_STATUS_OK;
+    for (int r = 0; r < R; ++r) {
+      int32_t sum = 0;
+      for (int c = 0; c < C; ++c) sum += tf_sqd(cfg.op[NPU_LN_OP_SQD], x[r * C + c], mean[r]);
+      const uint32_t q = npu_ln_rd_q(r);
+      ok = ok && npu_ln_rd_sum(r) == sum && q == npu_emu_ln_mq(sum, k1, b1, zp1);
+      if (q & 0x100u) ok = ok && (int8_t)q == tf_mean_q(sum, C, izp1, in_s1, zp1, out_s1);
+      else ++not_ok;
+    }
+    char what[120];
+    snprintf(what, sizeof(what), "LN MQ in LN_RUN R=%d C=%d add=%d (%d rows not OK)", R, C, add, not_ok);
+    check(ok, what);
+  }
+  // MQ off: Q unchanged; rows >= 128 read 0
+  {
+    const uint32_t q0 = npu_ln_rd_q(0);
+    ln_good_cfg();
+    check(npu_ln_run(1) == NPU_STATUS_OK && npu_ln_run(2) == NPU_STATUS_OK && npu_ln_rd_q(0) == q0,
+          "LN MQ off: Q unchanged");
+    check(npu_emu_ln_rd_q(128) == 0 && npu_emu_ln_rd_q(0xFFFFFFFFu) == 0, "LN RD_Q row >= 128");
+  }
+}
+
 int main() {
   test_model();
   test_counters();
   test_q8();
   test_ln();
   test_pf();
+  test_ln_mq();
   printf("model test: %d / %d passed\n", tests - fails, tests);
   return fails ? 1 : 0;
 }

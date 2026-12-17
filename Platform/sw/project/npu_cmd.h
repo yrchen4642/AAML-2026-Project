@@ -22,14 +22,17 @@
 // v3 Opt G (funct7 = 8): SET_PF names the next A tile; the next RUN reads it
 // into the other A bank while it computes, and the RUN after that skips
 // LOAD_A when its A matches (NPU_README.md section 23).
+// v3 Opt I: at the end of LN pass 1 / 2 the NPU quantizes each row's S to
+// MEAN / VAR with mean_quant's Q32 test; rows it cannot decide are left to
+// the CPU (NPU_README.md section 25).
 // =============================================================================
 #ifndef NPU_CMD_H
 #define NPU_CMD_H
 
 #include <stdint.h>
 
-#define NPU_IF_VERSION 7   // 2 + funct7 = 1 (Opt 3) + funct7 = 2 (Opt 5) + funct7 = 4 (v3 Opt E)
-                           // + SET_BIAS rs2 (v3 Opt F) + funct7 = 8 (v3 Opt G)
+#define NPU_IF_VERSION 8   // 2 + funct7 = 1 (Opt 3) + funct7 = 2 (Opt 5) + funct7 = 4 (v3 Opt E)
+                           // + SET_BIAS rs2 (v3 Opt F) + funct7 = 8 (v3 Opt G) + LN_RD_Q (v3 Opt I)
 
 // ---- Commands: cfu_raw_op(funct3, funct7 = 0, rs1, rs2) -> rd ---------------
 #define NPU_F3_SET_A   0   // rs1 = byte address of A tile row 0         rd = 0
@@ -58,13 +61,15 @@
 
 // ---- Opt 5 commands (LayerNorm): cfu_raw_op(funct3, funct7 = 2, rs1, rs2) ----
 // funct7 bit 1 selects these (bit 0 is then ignored). funct3 = 7 stays
-// READ_CNT for any funct7; funct3 = 5 and 6 do nothing and return 0.
+// READ_CNT for any funct7; funct3 = 6 does nothing and returns 0.
 #define NPU_F7_LN          2
 #define NPU_F3_LN_SET      0  // rs1 = parameter index (below), rs2 = value       rd = 0
 #define NPU_F3_LN_RUN      1  // rs1 = pass 1, 2 or 3; BLOCKING                   rd = status
 #define NPU_F3_LN_RD_SUM   2  // rs1 = row (< 128, else rd = 0)                   rd = S[row]
 #define NPU_F3_LN_SET_MEAN 3  // rs1 = row (< 128, else ignored), rs2 = mean      rd = 0
 #define NPU_F3_LN_SET_RS   4  // rs1 = row (< 128, else ignored), rs2 = rs        rd = 0
+#define NPU_F3_LN_RD_Q     5  // rs1 = row (< 128, else rd = 0)  rd = OK[row] << 8 | (uint8_t)Q[row]
+                              // (v3 Opt I; Q = 0 when OK = 0)
 
 // LN_SET indices. Values are kept after LN_RUN. Other indices are ignored.
 // Send the addresses (0-4) with npu_ln_set_ptr: the C model keeps host pointers.
@@ -75,7 +80,22 @@
 #define NPU_LN_BETA     4   // C int8 (word aligned)
 #define NPU_LN_ROWS     5   // R in [1, 128]
 #define NPU_LN_COLS     6   // C in [4, 512], multiple of 4
-#define NPU_LN_FLAGS    7   // bit 0: pass 1 adds input 2; other bits not checked, send 0
+#define NPU_LN_FLAGS    7   // bit 0: pass 1 adds input 2; v3 Opt I: bits 1, 2, 8-23 below;
+                            // other bits not checked, send 0
+// v3 Opt I: per-row quantizer 0 (MEAN, end of pass 1) and 1 (VAR, end of
+// pass 2). v = S * k + b is (S * scale / n + bias) * 2^32, k and b from
+// mean_quant_init (MeanQuant::k, ::b, only when MeanQuant::fast). The NPU uses
+// k = sign-extended {K_HI[10:0], K_LO} (43 bits) and b = sign-extended
+// {B_HI[20:0], B_LO} (53 bits); mean_quant_init keeps |k| < 2^42, |b| < 2^52.
+#define NPU_LN_MQ_K_LO(i) (8 + 4 * (i))
+#define NPU_LN_MQ_K_HI(i) (9 + 4 * (i))
+#define NPU_LN_MQ_B_LO(i) (10 + 4 * (i))
+#define NPU_LN_MQ_B_HI(i) (11 + 4 * (i))
+#define NPU_LN_FLAG_ADD     1u
+#define NPU_LN_FLAG_MQ_MEAN 2u   // pass 1 ends with Q[r] = MEAN, written to MEAN[r] when OK
+#define NPU_LN_FLAG_MQ_VAR  4u   // pass 2 ends with Q[r] = VAR
+#define NPU_LN_FLAGS_ZP(zp_mean, zp_var) \
+  ((uint32_t)(uint8_t)(int8_t)(zp_mean) << 8 | (uint32_t)(uint8_t)(int8_t)(zp_var) << 16)
 #define NPU_LN_Q(op, field) (16 + 16 * (op) + (field))   // quantization parameter
 
 // Ops (TFLM int8 kernels, activation range fixed to [-128, 127]):
@@ -223,6 +243,10 @@ uint32_t npu_emu_ln_run(uint32_t pass);
 uint32_t npu_emu_ln_rd_sum(uint32_t row);
 void     npu_emu_ln_set_mean(uint32_t row, uint32_t val);
 void     npu_emu_ln_set_rs(uint32_t row, uint32_t val);
+uint32_t npu_emu_ln_rd_q(uint32_t row);
+// v3 Opt I: the row quantizer alone (same arithmetic as LN_RUN's): returns
+// OK << 8 | (uint8_t)Q for sum S with k, b, zero point zp.
+uint32_t npu_emu_ln_mq(int32_t sum, int64_t k, int64_t b, int32_t zp);
 void     npu_emu_sm_set(uint32_t idx, uint32_t val);       // raw rs1, rs2
 void     npu_emu_sm_set_ptr(uint32_t idx, const void* p);  // idx 0, 1 (host pointers)
 uint32_t npu_emu_sm_load(const void* tab);
@@ -252,6 +276,7 @@ static inline uint32_t npu_ln_run(int pass)                  { return npu_emu_ln
 static inline int32_t  npu_ln_rd_sum(int row)                { return (int32_t)npu_emu_ln_rd_sum((uint32_t)row); }
 static inline void     npu_ln_set_mean(int row, int32_t v)   { npu_emu_ln_set_mean((uint32_t)row, (uint32_t)v); }
 static inline void     npu_ln_set_rs(int row, int32_t v)     { npu_emu_ln_set_rs((uint32_t)row, (uint32_t)v); }
+static inline uint32_t npu_ln_rd_q(int row)                  { return npu_emu_ln_rd_q((uint32_t)row); }
 static inline void     npu_sm_set(uint32_t idx, int32_t v)   { npu_emu_sm_set(idx, (uint32_t)v); }
 static inline void     npu_sm_set_ptr(uint32_t idx, const void* p) { npu_emu_sm_set_ptr(idx, p); }
 static inline uint32_t npu_sm_load(const void* tab)          { return npu_emu_sm_load(tab); }
@@ -320,6 +345,9 @@ static inline void npu_ln_set_mean(int row, int32_t v) {
 }
 static inline void npu_ln_set_rs(int row, int32_t v) {
   cfu_raw_op(NPU_F3_LN_SET_RS, NPU_F7_LN, (uint32_t)row, (uint32_t)v);
+}
+static inline uint32_t npu_ln_rd_q(int row) {
+  return cfu_raw_op(NPU_F3_LN_RD_Q, NPU_F7_LN, (uint32_t)row, 0);
 }
 static inline void npu_sm_set(uint32_t idx, int32_t v) {
   cfu_raw_op(NPU_F3_SM_SET, NPU_F7_SM, idx, (uint32_t)v);
