@@ -19,12 +19,16 @@
 | v3 Opt A | `gemm_engine` 讀 B、算、寫 C 重疊（B、C buffer 各兩個 bank），指令和 driver 不變 | 0.148G | – | – | 上板 5/5 PASS（`hw-v3` `3c39781`，firmware 和 Opt 5 一樣），完整 SoC post-route WNS +0.166 ns |
 | v3 Opt B | P = 128：一個 cycle 128 個 MAC，只改 `NPU_P`；clock 從 65 MHz 改成 60 MHz | 0.126G | – | – | 上板 5/5 PASS（`hw-v3-optb` `901a231`，firmware 和 Opt 5 一樣），完整 SoC post-route（60 MHz）WNS +0.103 ns |
 | v3 Opt A + Opt B + 2c | 合併：team/main（`v2`，含 2c）加上 v3 Opt A、Opt B，clock 60 MHz | 0.084G | 0.040G | 0.043G | 上板 5/5 PASS（`hw-v3` `fec7329`），完整 SoC post-route（60 MHz）WNS +0.103 ns |
+| v3 Opt C | FC 一個 DSP 同時算兩列：a_off = 0 時兩列權重放進同一個 A port，由 hardware 判斷，driver 不變 | 0.061G | 0.032G | 0.029G | 上板 5/5 PASS（`hw-v3` `e2ff4ce`，firmware 是 `integration-v3`），完整 SoC post-route（60 MHz）WNS +0.537 ns |
+| v3 Opt D | A buffer 用到 128 KB：M × ceil(K/128) ≤ 1024，FFN down 一個 tile 從 32 列變 64 列，driver 的 tiling 跟著改 | 0.057G | 0.028G | 0.029G | 上板 5/5 PASS（`hw-v3` `75fdbcc`，firmware 是 `integration-v3` `709b237`），完整 SoC post-route（60 MHz）WNS +0.246 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
-v3 Opt A、Opt B 那兩列是在沒有 2c 的 firmware（和 Opt 5 一樣）上量的，三個合在一起是最後一列。最後一列的每筆 inference 是 sample 1–4 的平均，FC + BMM、其他 op 是暖機後 sample 0 的 profile（83.55M），和前面幾列用第一次 inference 不同。
+v3 Opt A、Opt B 那兩列是在沒有 2c 的 firmware（和 Opt 5 一樣）上量的，三個合在一起是「v3 Opt A + Opt B + 2c」那一列。從那一列開始，每筆 inference 是 sample 1–4 的平均，FC + BMM、其他 op 是暖機後 sample 0 的 profile，和前面幾列用第一次 inference 不同。
 
 v3 Opt B 起 clock 是 60 MHz，之前都是 65 MHz。表裡是 cycles，換成時間要用各自的 clock。
+
+v3 Opt C、Opt D 兩列用的是 `integration-v3` 的 firmware（`hw-v3` 加上張睿承的 `sw-v3`），Opt C 之前同一份 firmware 在 Opt B 的 bitstream 上是 66.83M。
 
 Opt 3 的兩列是張睿承用 Opt 3 的 bitstream 上板量的，total 是選單 `t` 五筆的平均（`Platform/sw/project/NPU_README.md` 第 13.8 節）。Opt 3 + fusion 的 FC + BMM 和其他 op 是 2026-12-12 在劉冠璘的板子上跑 sample 0 profile 量的（467.85M），同一塊板子 `t` 五筆平均 471.66M，比張睿承量的多 0.5%。Driver 和 fusion 都是張睿承的 software，見下面 Opt 3 一節。
 
@@ -650,6 +654,98 @@ BERT 的 tile，N = 125，memory model 的讀取 latency 固定 3 cycles：
 - 陳彥儒在 Opt 5 + 2c 量的 FC 是 66.4M（55%）。Opt A、Opt B 之後 FC 降到 31.7M（38%），現在 LN 的 CPU 部分（約 16M）和 ATTN（20.4M）加起來比 FC 多。
 - FC 裡 NPU 沒在算的部分主要剩 LOAD_A 6.7M：每個 tile 先把 A 讀進來，這段時間 dot array 是空的。
 - Log 在 integration 資料夾的 `Platform/build/board_logs/20261216-230148_v3-merged-60MHz.log`，profile 在 `Platform/build/profiles/`（不在 git 裡）。
+
+---
+
+## v3 Opt C：一個 DSP 同時算兩列
+
+**改了什麼：** `dot_array.v`、`gemm_engine.v`、`tile_buffer.v`。FC 的權重 zero point 是 0，兩列權重放進同一個 DSP 的 A port（a1·2^16 + a0），共用同一個 b，一個 DSP 一次算兩個乘積，再用兩棵 adder tree 分開加。a_off = 0、b_off ≠ −128、K > P 時才這樣算，由 hardware 在 RUN 開始時判斷，指令、driver、C model 都不用改。第 m + 1 列從 A buffer 的第二個 port 讀，BRAM 不變。`dot_array` 的 latency 多 1 cycle。規格在 `Platform/sw/project/NPU_README.md` 第 19 節。
+
+**為什麼：** `integration-v3` 上板 sample 0 的 FC：NPU RUN 28.24M 裡 COMPUTE 19.87M。P = 128 時整個 SoC 已經用了 199 個 DSP（一共 240），P 沒辦法再加倍；每個 lane 只用到 DSP 乘法器 25 × 18 裡的 9 × 9 bits。
+
+**驗證（2026-12-17）：**
+
+- `run_v2_sim.sh` 全部 PASS：`dot_array_tb` 在 P = 32、64、128、4 都過（加了 pack 的 case），`NPU_tb`（P = 128）543 次 RUN 其中 18 次 pack，`ln_tb` PASS，Verilator lint 沒有 warning。
+- BERT 大小的 tile（RUN_Q8，N = 125）：M = 128、K = 512 從 82,899 變 51,149（−38.3%）；M = 32、K = 2048 只從 83,168 變 82,666，因為算變快以後在等 B（LOAD_B 31,774）。BMM 不 pack，每個 RUN 多 125 cycles。完整的表在 `NPU_README.md` 19.5。
+
+**預估：** 目前推測每筆 inference 少約 5.5M（66.8M → 約 61M）。K = 2048 的 FC 會在等 B，主要是 K = 512 的 FC 省得到。
+
+**完整 SoC 的 post-route（2026-12-17，`make prog`，`hw-v3` `e2ff4ce`，60 MHz）：timing 過了。**
+
+- WNS = +0.537 ns、WHS = +0.009 ns。最慢的是 CPU 的 D-cache hit → instruction buffer 的 CE，報表列出的 path 裡沒有 NPU 的。
+
+| 資源 | Opt B | Opt C | 差 |
+|---|---|---|---|
+| `dot_array` | 738 LUT、84 FF、149 DSP | 5,088 LUT、1,880 FF、128 DSP | +4,350 LUT、−21 DSP |
+| NPU | 8,723 LUT、4,913 FF、48 RAMB36 + 32 RAMB18、195 DSP | 13,097 LUT、6,685 FF、48 RAMB36 + 32 RAMB18、174 DSP | +4,374 LUT、−21 DSP |
+| 整個 SoC | 37,415 LUT（59.0%）、83 BRAM tile、199 DSP | 41,778 LUT（65.9%）、83 BRAM tile、178 DSP | +4,363 LUT、−21 DSP |
+
+- 目前推測 Opt B 的 adder tree 有一部分是用 DSP 裡的加法器做的；Opt C 的乘積要先拆成 lo、hi 兩個 field 才能相加，兩棵 tree 都放在 LUT 裡。
+
+**上板（2026-12-17，劉冠璘的板子）：** bitstream 是上面這一版，firmware 是 `integration-v3` 原本那一份（Opt C 不用改 software）。選單 `t` 五筆都 PASS，logits 和之前一樣。
+
+| | `integration-v3`（Opt B 的 bitstream） | Opt C | 差 |
+|---|---|---|---|
+| sample 0 | 67.97M | 62.43M | −5.54M |
+| sample 1–4 平均 | 66.83M | 61.28M | −5.55M（−8.3%） |
+| sample 1–4 平均的時間 | 1.114 s | 1.021 s | −0.093 s |
+| 五筆合計 | 5.59 s | 5.13 s | −0.46 s |
+
+- 每一筆：62.43M、61.10M、61.20M、61.33M、61.49M。和預估的約 5.5M 一樣。
+- FC（sample 0 profile）：FULLY_CONNECTED 30.56M → 25.02M，其他 op 不變。NPU RUN 28.24M → 22.70M：COMPUTE 19.87M → 10.35M，但 FFN down 的 tile 在等 B，LOAD_B 1.63M → 5.62M。
+
+---
+
+## v3 Opt D：A buffer 用到 128 KB
+
+**改了什麼：** 一次 RUN 的 A 上限從 M × K4 ≤ 65536 改成 M × ceil(K/128) ≤ 1024。P = 128 時 A buffer 本來就是 32 個 RAMB36（每個 1K × 32 bits，一共 128 KB），舊的上限只用到 768 個 entries。
+
+- hardware：`NPU.v` 的參數檢查、`gemm_engine.v` 的 `A_DEPTH` 和 LOAD_A 的長度、`axi_read_engine.v` 的長度改成 18 bits。
+- software：`npu_cmd.h` 加 `NPU_A_MAX_ROWS(K)`，`npu_api.cc` 的 Mc 用它算，`g_Apad` 變 128 KB；C model 的參數檢查跟著改。
+- K = 512 的 FC 每個 tile 從 128 列變 256 列，FFN down 從 32 列變 64 列。每筆 inference 的 RUN 從 517 次變 323 次（原模型，沒有 2c）。
+- 舊的 firmware 可以在 Opt D 的 bitstream 上跑；新的 firmware 不能在 Opt C 以前的 bitstream 上跑，64 列的 FFN down tile 會回 `PARAM_ERR`。
+- 規格在 `Platform/sw/project/NPU_README.md` 第 20 節。
+
+**為什麼：** Opt C 之後 FFN down（512 × 2048）的 tile 在等 B：32 列 pack 之後每個 token 只算 273 cycles，讀一個 token 的 B 要 512 個 beat，FC 的 LOAD_B 從 1.63M 變 5.62M。tile 變 64 列，B 讀的次數少一半，每個 token 算 529 cycles，讀 B 藏得住。
+
+**驗證（2026-12-17）：**
+
+- `run_v2_sim.sh` 全部 PASS：`axi_read_engine_tb` 加了 65536–131072 bytes 的讀，`NPU_tb`（P = 128）561 次 RUN 其中 33 次 pack，新上限兩邊的形狀都測了，`ln_tb` PASS，Verilator lint 沒有 warning。
+- `NPU_EMU_P=128 bash project_tests/run_host_test.sh`：model test 1,141、host test 783、fast ops 5,280、q8 example 371 全部通過，15 個 mutant 全部抓到。
+- 合進 `integration-v3` 以後：golden 5/5，和 Opt D 之前的 `integration-v3` 比 400 筆隨機輸入（`compare_random.sh`，seed 1、7），logits 每個 bit 都一樣。rv32 `make sw_build` 沒有 warning。
+- BERT 大小的 tile（RUN_Q8，N = 125）：FFN down 兩個 32 列的 tile 一共 165,332 cycles，一個 64 列的 tile 100,162（−39.4%），LOAD_B 只剩 526；K = 512 兩個 128 列 102,298，一個 256 列 100,013（−2.2%）。
+
+**預估：** 目前推測每筆 inference 再少約 4.5M（61.3M → 約 56.8M），主要是 FFN down 的 LOAD_B。BRAM 不變。
+
+**完整 SoC 的 post-route（2026-12-17，`make prog`，`hw-v3` `75fdbcc`，60 MHz）：timing 過了。**
+
+- WNS = +0.246 ns、WHS = +0.009 ns。最慢的是 reset 的 recovery path：`cpu_psr` → CPU register file 的 async clear，0 層 logic，94% 是 routing。不是 reset 的最慢 path 是 CPU 的 `m_EX_MEM` → instruction queue 的 CE，+0.575 ns。報表列出的 path 裡沒有 NPU 的。
+- BRAM 83 個 tile 不變，A buffer 還是 32 個 RAMB36。LUT 41,778 → 41,831，FF 37,471 → 37,469，DSP 178 → 177。
+
+**上板（2026-12-17，劉冠璘的板子）：** bitstream 是上面這一版，firmware 是 `integration-v3` `709b237`（含 Opt D 的 driver）。選單 `t` 五筆都 PASS。
+
+| | Opt C | Opt D | 差 |
+|---|---|---|---|
+| sample 0 | 62.43M | 57.73M | −4.70M |
+| sample 1–4 平均 | 61.28M | 56.60M | −4.68M（−7.6%） |
+| sample 1–4 平均的時間 | 1.021 s | 0.943 s | −0.078 s |
+| 五筆合計 | 5.13 s | 4.74 s | −0.39 s |
+
+- 每一筆：57.73M、56.40M、56.51M、56.65M、56.83M。比預估的 4.5M 多一點。
+- 和 Opt C 之前的 `integration-v3`（66.83M，1.114 s）比，Opt C + Opt D 一共少 10.23M（−15.3%）。
+
+**profile（sample 0，先跑 `t` 再 profile，56.53M）：**
+
+| op | Opt C | Opt D | 佔比 | 說明 |
+|---|---|---|---|---|
+| FULLY_CONNECTED | 25.02M | 20.39M | 36% | NPU RUN 22.70M → 18.07M：RUN 389 → 243 次，LOAD_B 5.62M → 1.28M，COMPUTE 10.35M → 10.08M，LOAD_A 6.67M 不變 |
+| MUL（8 組 ATTN） | 20.33M | 20.32M | 36% | 全部在 CPU 上算 |
+| BATCH_MATMUL | 7.40M | 7.39M | 13% | NPU 在跑 1.14M |
+| ADD（17 組 LN_NPU） | 7.38M | 7.33M | 13% | `npu_stats.ln` 6.84M，NPU 三個 pass 3.51M |
+| 其他 | 1.02M | 1.00M | 2% | TANH 0.43M、GATHER 0.26M 等 |
+
+- 現在 FC 和 ATTN 差不多大。FC 裡 NPU 沒在算的主要剩 LOAD_A 6.67M：每個 tile 先把 A 讀進來，這段時間 dot array 是空的。
+- Log 在 integration 資料夾的 `Platform/build/board_logs/`（Opt C `20261217-043150_hw-v3-optc.log`、Opt D `20261217-120736_optD.log`），profile 在 `Platform/build/profiles/`，都不在 git 裡。
 
 ---
 
