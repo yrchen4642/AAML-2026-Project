@@ -484,9 +484,10 @@ module sm_tb;
             funct3_i = f3;
             funct7_i = $random(seed);
             if (f3[2:0] != 3'd7) begin
-                if (sm)
+                if (sm) begin
                     funct7_i[2] = 1'b1;
-                else
+                    funct7_i[3] = 1'b0;        // v3 Opt G：bit 3 = 1 是 SET_PF
+                end else
                     funct7_i = 32'd0;
             end
             rs1_i      = a;

@@ -13,6 +13,10 @@
 // squared_difference.cc's SquaredDifference copied verbatim): the row sums
 // after pass 1 and 2 and every output byte, BERT's real parameters, random
 // parameters and shapes, and both sides of every limit.
+// v3 Opt G SET_PF (NPU_README.md section 23): hit only when the A address, M
+// and K all match, a hit reads the copy (LOAD_A = 0), the copy is dropped by
+// any RUN that passes its checks, PARAM_ERR keeps it but uses up SET_PF, and
+// every prefetch limit on both sides.
 // Build/run: bash project_tests/run_host_test.sh   (from Platform/sw)
 // =============================================================================
 #include <cmath>
@@ -890,11 +894,152 @@ static void test_ln() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// v3 Opt G: SET_PF and the A prefetch
+// ---------------------------------------------------------------------------
+static uint32_t g_pf_la;   // LOAD_A of the last pf_run
+
+// RUN (ao = 1, bo = -3, ldc = M) after SET_PF(pf, pf_m) when send is true.
+static uint32_t pf_run(const int8_t* A, const int8_t* B, int32_t* C, uint32_t M, uint32_t K,
+                       uint32_t N, const void* pf, uint32_t pf_m, bool send = true) {
+  npu_cnt_t t0, t1;
+  npu_read_cnts(&t0);
+  if (send) npu_emu_set_pf(pf, pf_m);
+  const uint32_t st = run(A, B, C, M, K, N, M, 1, -3);
+  npu_read_cnts(&t1);
+  g_pf_la = t1.c[NPU_CNT_LOAD_A] - t0.c[NPU_CNT_LOAD_A];
+  return st;
+}
+
+static bool pf_c_ok(const int32_t* C, const int8_t* A, const int8_t* B, int M, int K, int N) {
+  const int K4 = npu_k4(K);
+  for (int n = 0; n < N; ++n)
+    for (int m = 0; m < M; ++m)
+      if (C[(size_t)n * M + m] != (int32_t)ref_dot(A + (size_t)m * K4, B + (size_t)n * K4, K, 1, -3))
+        return false;
+  return true;
+}
+
+static void test_pf() {
+  printf("== SET_PF (v3 Opt G)\n");
+  const int K = 300, K4 = npu_k4(K), N = 5;
+  const int Ms[3] = {40, 64, 17};
+  Buf8 T[3] = {Buf8((size_t)256 * K4), Buf8((size_t)256 * K4), Buf8((size_t)256 * K4)};
+  for (auto& t : T) fill_i8(t.p(), (size_t)256 * K4);
+  Buf8 B((size_t)N * 2048);
+  fill_i8(B.p(), (size_t)N * 2048);
+  std::vector<int32_t> C((size_t)N * 256);
+  const uint32_t full[3] = {(uint32_t)(Ms[0] * K4 / 4), (uint32_t)(Ms[1] * K4 / 4), (uint32_t)(Ms[2] * K4 / 4)};
+  char msg[160];
+
+  // chain T0 -> T1 -> T2: the second and third RUN hit
+  npu_emu_set_pf(nullptr, 0);
+  run(T[2].p(), B.p(), C.data(), Ms[2], K, N, Ms[2], 1, -3);     // drops any copy left by other tests
+  uint32_t st = pf_run(T[0].p(), B.p(), C.data(), Ms[0], K, N, T[1].p(), Ms[1]);
+  check(st == 0 && g_pf_la == full[0] && pf_c_ok(C.data(), T[0].p(), B.p(), Ms[0], K, N), "pf chain T0 (miss, prefetch T1)");
+  st = pf_run(T[1].p(), B.p(), C.data(), Ms[1], K, N, T[2].p(), Ms[2]);
+  check(st == 0 && g_pf_la == 0 && pf_c_ok(C.data(), T[1].p(), B.p(), Ms[1], K, N), "pf chain T1 (hit, prefetch T2)");
+  st = pf_run(T[2].p(), B.p(), C.data(), Ms[2], K, N, T[2].p(), Ms[2]);
+  check(st == 0 && g_pf_la == 0 && pf_c_ok(C.data(), T[2].p(), B.p(), Ms[2], K, N), "pf chain T2 (hit, prefetch T2 again)");
+  st = pf_run(T[2].p(), B.p(), C.data(), Ms[2], K, N, nullptr, 0);
+  check(st == 0 && g_pf_la == 0 && pf_c_ok(C.data(), T[2].p(), B.p(), Ms[2], K, N), "pf same tile twice (hit)");
+  st = pf_run(T[2].p(), B.p(), C.data(), Ms[2], K, N, nullptr, 0);
+  check(st == 0 && g_pf_la == full[2], "pf without SET_PF (miss)");
+
+  // a hit reads the copy taken during the previous RUN, not memory
+  {
+    Buf8 old((size_t)Ms[1] * K4);
+    memcpy(old.p(), T[1].p(), (size_t)Ms[1] * K4);
+    pf_run(T[0].p(), B.p(), C.data(), Ms[0], K, N, T[1].p(), Ms[1]);
+    fill_i8(T[1].p(), (size_t)Ms[1] * K4);
+    st = pf_run(T[1].p(), B.p(), C.data(), Ms[1], K, N, nullptr, 0);
+    check(st == 0 && g_pf_la == 0 && pf_c_ok(C.data(), old.p(), B.p(), Ms[1], K, N), "pf hit reads the copy");
+  }
+
+  // M, K or address different: miss; that RUN also drops the copy, so the
+  // tile changed afterwards is read again from memory
+  for (int v = 0; v < 3; ++v) {
+    pf_run(T[0].p(), B.p(), C.data(), Ms[0], K, N, T[1].p(), Ms[1]);
+    const int8_t* a = v == 2 ? T[1].p() + K4 : T[1].p();
+    const int     m = v == 0 ? Ms[1] - 1 : Ms[1];
+    const int     k = v == 1 ? K - 4 : K;
+    st = pf_run(a, B.p(), C.data(), m, k, N, nullptr, 0);
+    snprintf(msg, sizeof msg, "pf mismatch (%s) misses", v == 0 ? "M" : v == 1 ? "K" : "address");
+    check(st == 0 && g_pf_la == (uint32_t)(m * npu_k4(k) / 4) && pf_c_ok(C.data(), a, B.p(), m, k, N), msg);
+    fill_i8(T[1].p(), (size_t)Ms[1] * K4);
+    st = pf_run(T[1].p(), B.p(), C.data(), Ms[1], K, N, nullptr, 0);
+    snprintf(msg, sizeof msg, "pf copy dropped by the (%s) miss", v == 0 ? "M" : v == 1 ? "K" : "address");
+    check(st == 0 && g_pf_la == full[1] && pf_c_ok(C.data(), T[1].p(), B.p(), Ms[1], K, N), msg);
+  }
+
+  // PARAM_ERR keeps the copy but uses up SET_PF
+  pf_run(T[0].p(), B.p(), C.data(), Ms[0], K, N, T[1].p(), Ms[1]);
+  npu_emu_set_pf(T[2].p(), Ms[2]);
+  st = run(T[0].p(), B.p(), C.data(), 0, K, N, Ms[0], 1, -3);
+  check(st == NPU_STATUS_PARAM_ERR, "pf PARAM_ERR RUN");
+  st = pf_run(T[1].p(), B.p(), C.data(), Ms[1], K, N, nullptr, 0, false);
+  check(st == 0 && g_pf_la == 0, "pf copy kept across PARAM_ERR");
+  st = pf_run(T[2].p(), B.p(), C.data(), Ms[2], K, N, nullptr, 0);
+  check(st == 0 && g_pf_la == full[2], "pf SET_PF used up by PARAM_ERR");
+
+  // limits: rs1 aligned, 1 <= rs2 <= 256, rs2 * ceil(K/128) <= 1024 for this K; rs1 = 0 ignores rs2
+  {
+    const size_t kBig = 140000;   // > 65 * 2048: a C model that accepts it still reads inside
+    Buf8 big(kBig);
+    fill_i8(big.p(), kBig);
+    struct { const char* name; const void* p; uint32_t m; uint32_t k; bool ok; } cases[] = {
+        {"rs2 = 256, K = 128",     big.p(),     256, 128,  true},
+        {"rs2 = 257",              big.p(),     257, 128,  false},
+        {"rs2 = 0",                big.p(),     0,   128,  false},
+        {"rs2 = 2^31 + 1",         big.p(),     0x80000001u, 128, false},
+        {"rs2 * E = 1024, K = 2048", big.p(),   64,  2048, true},
+        {"rs2 * E = 1040",         big.p(),     65,  2048, false},
+        {"rs2 * E = 1025, K = 640", big.p(),    205, 640,  false},
+        {"rs2 * E = 1020, K = 640", big.p(),    204, 640,  true},
+        {"rs1 + 1",                big.p() + 1, 8,   128,  false},
+        {"rs1 + 2",                big.p() + 2, 8,   128,  false},
+        {"rs1 = 0, rs2 = ~0",      nullptr,     0xFFFFFFFFu, 128, true},
+    };
+    for (auto& c : cases) {
+      std::fill(C.begin(), C.end(), 0x5A5A5A5A);
+      st = pf_run(T[0].p(), B.p(), C.data(), 1, c.k, N, c.p, c.m);
+      bool ok = c.ok ? st == NPU_STATUS_OK : st == NPU_STATUS_PARAM_ERR;
+      if (!c.ok)
+        for (int32_t x : C) ok = ok && x == 0x5A5A5A5A;
+      snprintf(msg, sizeof msg, "pf limit %-24s expect %s, got status %lu", c.name,
+               c.ok ? "OK" : "PARAM_ERR", (unsigned long)st);
+      check(ok, msg);
+    }
+  }
+
+  // RUN_Q8: a hit gives the same C as reading A from memory, and LOAD_A only counts the bias
+  {
+    const Q8 q = q8_of(0x5A000000, -9, 3, -128, 127);
+    std::vector<int32_t> bias(Ms[1]);
+    for (auto& x : bias) x = rnd_bias();
+    Buf8 C1((size_t)N * Ms[1]), C2((size_t)N * Ms[1]);
+    npu_emu_set_pf(nullptr, 0);
+    run_q8(T[1].p(), B.p(), C1.p(), bias.data(), Ms[1], K, N, Ms[1], 0, 7, q);
+    npu_emu_set_pf(T[1].p(), Ms[1]);
+    run_q8(T[0].p(), B.p(), C2.p(), nullptr, Ms[0], K, N, Ms[0], 0, 7, q);
+    npu_cnt_t t0, t1;
+    npu_read_cnts(&t0);
+    st = run_q8(T[1].p(), B.p(), C2.p(), bias.data(), Ms[1], K, N, Ms[1], 0, 7, q);
+    npu_read_cnts(&t1);
+    check(st == 0 && t1.c[NPU_CNT_LOAD_A] - t0.c[NPU_CNT_LOAD_A] == (uint32_t)Ms[1] &&
+              memcmp(C1.p(), C2.p(), (size_t)N * Ms[1]) == 0,
+          "pf RUN_Q8 hit with bias");
+  }
+  npu_emu_set_pf(nullptr, 0);
+  run(T[2].p(), B.p(), C.data(), Ms[2], K, N, Ms[2], 1, -3);     // leave no copy behind
+}
+
 int main() {
   test_model();
   test_counters();
   test_q8();
   test_ln();
+  test_pf();
   printf("model test: %d / %d passed\n", tests - fails, tests);
   return fails ? 1 : 0;
 }

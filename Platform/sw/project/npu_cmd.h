@@ -19,14 +19,17 @@
 // (NPU_README.md section 21).
 // v3 Opt F: SET_BIAS rs2 = 1 indexes the bias by vector (bias[n], N <= 512)
 // for FCs run with A = activations and B = weights (NPU_README.md section 22).
+// v3 Opt G (funct7 = 8): SET_PF names the next A tile; the next RUN reads it
+// into the other A bank while it computes, and the RUN after that skips
+// LOAD_A when its A matches (NPU_README.md section 23).
 // =============================================================================
 #ifndef NPU_CMD_H
 #define NPU_CMD_H
 
 #include <stdint.h>
 
-#define NPU_IF_VERSION 6   // 2 + funct7 = 1 (Opt 3) + funct7 = 2 (Opt 5) + funct7 = 4 (v3 Opt E)
-                           // + SET_BIAS rs2 (v3 Opt F)
+#define NPU_IF_VERSION 7   // 2 + funct7 = 1 (Opt 3) + funct7 = 2 (Opt 5) + funct7 = 4 (v3 Opt E)
+                           // + SET_BIAS rs2 (v3 Opt F) + funct7 = 8 (v3 Opt G)
 
 // ---- Commands: cfu_raw_op(funct3, funct7 = 0, rs1, rs2) -> rd ---------------
 #define NPU_F3_SET_A   0   // rs1 = byte address of A tile row 0         rd = 0
@@ -123,6 +126,21 @@
 //            -d < diff_min (fast_ops.cc softmax_table)
 #define NPU_SM_TAB_BYTES 1280
 
+// ---- v3 Opt G command (A prefetch): cfu_raw_op(funct3, funct7 = 8, rs1, rs2) --
+// funct7 bit 3 selects it (bits 0 to 2 are then ignored). funct3 = 7 stays
+// READ_CNT; funct3 = 1 to 6 do nothing and return 0.
+#define NPU_F7_PF        8
+#define NPU_F3_SET_PF    0  // rs1 = byte address of the next A tile (0 = none), rs2 = its M   rd = 0
+// SET_PF is used by the next RUN / RUN_Q8 only: that RUN clears it, even when it
+// returns PARAM_ERR. With rs1 != 0 the RUN also checks rs1 word aligned,
+// 1 <= rs2 <= 256 and rs2 * ceil(K / 128) <= 1024 (K of this RUN), then reads
+// rs2 rows of K4 bytes from rs1 into the other A bank while it computes.
+// The next RUN whose A address, M and K all match skips LOAD_A and uses that
+// copy. Every RUN that passes its checks drops the copy first; one that ends
+// with an AXI error keeps no copy. A RUN with PARAM_ERR, LN and softmax
+// commands keep it. SW must not change the tile between the two RUNs, and the
+// tile must not overlap the C of the RUN that reads it.
+
 #define NPU_LN_MAX_ROWS   128
 #define NPU_LN_MAX_COLS   512
 #define NPU_LN_OFS_MIN    (-128)   // input offsets in [-128, 128], output offsets in [-128, 127]
@@ -195,6 +213,7 @@ void     npu_emu_set_ofs(int32_t a_off, int32_t b_off);
 uint32_t npu_emu_run(void);
 uint32_t npu_emu_read_cnt(uint32_t idx);
 void     npu_emu_set_bias(const void* p, uint32_t mode);   // mode = raw rs2
+void     npu_emu_set_pf(const void* p, uint32_t m);        // raw rs2
 void     npu_emu_set_qm(uint32_t mult, uint32_t shift);   // raw 32-bit rs1, rs2
 void     npu_emu_set_qo(uint32_t ofs, uint32_t act);      // raw 32-bit rs1, rs2
 uint32_t npu_emu_run_q8(void);
@@ -219,6 +238,7 @@ static inline uint32_t npu_run(void)                         { return npu_emu_ru
 static inline uint32_t npu_read_cnt(uint32_t idx)            { return npu_emu_read_cnt(idx); }
 static inline void     npu_set_bias(const int32_t* p)        { npu_emu_set_bias(p, NPU_BIAS_ROW); }
 static inline void     npu_set_bias_vec(const int32_t* p)    { npu_emu_set_bias(p, NPU_BIAS_VEC); }
+static inline void     npu_set_pf(const void* p, int M)      { npu_emu_set_pf(p, (uint32_t)M); }
 static inline void     npu_set_qm(int32_t mult, int32_t shift) {
   npu_emu_set_qm((uint32_t)mult, (uint32_t)shift);
 }
@@ -270,6 +290,9 @@ static inline void npu_set_bias(const int32_t* p) {
 }
 static inline void npu_set_bias_vec(const int32_t* p) {
   cfu_raw_op(NPU_F3_SET_BIAS, NPU_F7_Q8, (uint32_t)(uintptr_t)p, NPU_BIAS_VEC);
+}
+static inline void npu_set_pf(const void* p, int M) {
+  cfu_raw_op(NPU_F3_SET_PF, NPU_F7_PF, (uint32_t)(uintptr_t)p, (uint32_t)M);
 }
 static inline void npu_set_qm(int32_t mult, int32_t shift) {
   cfu_raw_op(NPU_F3_SET_QM, NPU_F7_Q8, (uint32_t)mult, (uint32_t)shift);

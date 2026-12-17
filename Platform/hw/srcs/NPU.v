@@ -49,6 +49,13 @@
 //   funct3 = 2  SM_RUN   blocking                                                    rd = status
 //   funct3 = 3–6 不做事，rd = 0；funct3 = 7 不管 funct7 都是 READ_CNT。
 // SM_RUN 的檢查在 softmax_engine（params_ok_o），SM_LOAD 只檢查 address 對齊，不符合回 status 2，不發 AXI request。
+//
+// v3 Opt G（sw/project/NPU_README.md 第 23 節）：funct7 的 bit 3 = 1 時（不看 bit 0–2）：
+//   funct3 = 0  SET_PF  rs1 = 下一個 A tile 的 byte address（0 = 不 prefetch），rs2 = 下一個 tile 的 M   rd = 0
+//   funct3 = 1–6 不做事，rd = 0；funct3 = 7 不管 funct7 都是 READ_CNT。
+// SET_PF 只給下一筆 RUN / RUN_Q8 用：RUN、RUN_Q8 收到時（不管參數對不對）就清成 0。
+// rs1 ≠ 0 時 RUN 另外檢查 rs1 word aligned、1 ≤ rs2 ≤ 256、rs2·ceil(K/128) ≤ 1024（K 是這次 RUN 的 K）。
+// 這次 RUN 讀、算、寫時，gemm_engine 把那個 tile 讀進另一個 A bank；下一筆 RUN 的 A、M、K 都一樣時就不用讀 A。
 // AXI master 由 gemm_engine、ln_engine、softmax_engine 共用，最後一次接收的 RUN 是哪一種就接哪一個（都 idle 時才切換）。
 //
 // 每條 CUSTOM-0 都會讓 CPU 停住直到 NPU_done，所以每個 NPU_start 都要剛好回一次 NPU_done。
@@ -136,12 +143,13 @@ module NPU (
 
     // 沒用到的 inputs：funct3 只看低 3 bits（CPU 也只送 inst[14:12]），funct7 只看 bit 0–2，RID 不使用。
     /* verilator lint_off UNUSEDSIGNAL */
-    wire unused_inputs = &{1'b0, funct3_i[3], funct7_i[31:3], M_AXI_RID};
+    wire unused_inputs = &{1'b0, funct3_i[3], funct7_i[31:4], M_AXI_RID};
     /* verilator lint_on UNUSEDSIGNAL */
 
     wire f7_q8 = funct7_i[0];
     wire f7_ln = funct7_i[1];
     wire f7_sm = funct7_i[2];
+    wire f7_pf = funct7_i[3];         // v3 Opt G
 
     localparam FUNCT3_SET_A   = 3'd0;
     localparam FUNCT3_SET_B   = 3'd1;
@@ -151,6 +159,8 @@ module NPU (
     localparam FUNCT3_SET_NL  = 3'd5;
     localparam FUNCT3_SET_OFS = 3'd6;
     localparam FUNCT3_READ_CNT = 3'd7;
+
+    localparam FUNCT3_PF_SET      = 3'd0;     // funct7[3] = 1
 
     localparam FUNCT3_LN_SET      = 3'd0;     // funct7[1] = 1
     localparam FUNCT3_LN_RUN      = 3'd1;
@@ -185,6 +195,8 @@ module NPU (
     reg [31:0] b_off_r;
     reg [31:0] bias_addr_r;
     reg [31:0] bias_mode_r;     // v3 Opt F：SET_BIAS 的 rs2
+    reg [31:0] pf_addr_r;       // v3 Opt G：SET_PF
+    reg [31:0] pf_m_r;
     reg [31:0] qm_mult_r;
     reg [31:0] qm_shift_r;
     reg [31:0] qo_off_r;
@@ -213,7 +225,11 @@ module NPU (
     wire        a_off_ok   = ($signed(a_off_r) >= -32'sd128) && ($signed(a_off_r) <= 32'sd128);
     wire        b_off_ok   = ($signed(b_off_r) >= -32'sd128) && ($signed(b_off_r) <= 32'sd128);
     wire        ab_aligned = (a_addr_r[1:0] == 2'b00) && (b_addr_r[1:0] == 2'b00);
-    wire        common_ok  = m_ok && k_ok && a_bytes_ok && n_ok && ldc_ok && a_off_ok && b_off_ok && ab_aligned;
+    // v3 Opt G：prefetch 的 tile 和這次的 K 一起檢查
+    wire [13:0] pf_chunks  = pf_m_r[8:0] * k_plus127[11:7];
+    wire        pf_ok      = (pf_addr_r == 32'd0) ||
+                             ((pf_addr_r[1:0] == 2'b00) && (pf_m_r != 32'd0) && (pf_m_r <= 32'd256) && (pf_chunks <= 14'd1024));
+    wire        common_ok  = m_ok && k_ok && a_bytes_ok && n_ok && ldc_ok && a_off_ok && b_off_ok && ab_aligned && pf_ok;
     wire        params_ok  = common_ok && (c_addr_r[1:0] == 2'b00);
 
     // RUN_Q8 多出來的檢查
@@ -279,6 +295,9 @@ module NPU (
         .cmd_bias_addr_i (bias_addr_r),
         .cmd_bias_en_i (bias_addr_r != 32'd0),
         .cmd_bias_vec_i (bias_mode_r[0]),
+        .cmd_pf_en_i   (pf_addr_r != 32'd0),
+        .cmd_pf_addr_i (pf_addr_r),
+        .cmd_pf_m_i    (pf_m_r[8:0]),
         .cmd_mult_i    (qm_mult_r[30:0]),
         .cmd_rshift_i  (rshift[4:0]),
         .cmd_out_off_i (qo_off_r[7:0]),
@@ -330,7 +349,7 @@ module NPU (
     wire        l_wready  = M_AXI_WREADY  && ln_sel_r;
     wire        l_bvalid  = M_AXI_BVALID  && ln_sel_r;
 
-    wire        ln_idle_cmd  = (state_r == STATE_IDLE) && NPU_start && f7_ln && !f7_sm;
+    wire        ln_idle_cmd  = (state_r == STATE_IDLE) && NPU_start && f7_ln && !f7_sm && !f7_pf;
     wire        ln_row_ok    = (rs1_i[31:7] == 25'd0);
     wire        ln_set       = ln_idle_cmd && (funct3_i[2:0] == FUNCT3_LN_SET);
     wire        ln_mean_we   = ln_idle_cmd && (funct3_i[2:0] == FUNCT3_LN_SET_MEAN) && ln_row_ok;
@@ -401,7 +420,7 @@ module NPU (
     wire        s_wready  = M_AXI_WREADY  && sm_sel_r;
     wire        s_bvalid  = M_AXI_BVALID  && sm_sel_r;
 
-    wire        sm_idle_cmd  = (state_r == STATE_IDLE) && NPU_start && f7_sm && (funct3_i[2:0] != FUNCT3_READ_CNT);
+    wire        sm_idle_cmd  = (state_r == STATE_IDLE) && NPU_start && f7_sm && !f7_pf && (funct3_i[2:0] != FUNCT3_READ_CNT);
     wire        sm_set       = sm_idle_cmd && (funct3_i[2:0] == FUNCT3_SM_SET);
     wire        sm_params_ok;
     wire        sm_rsp_valid;
@@ -506,6 +525,8 @@ module NPU (
             b_off_r     <= 32'd0;
             bias_addr_r <= 32'd0;
             bias_mode_r <= 32'd0;
+            pf_addr_r   <= 32'd0;
+            pf_m_r      <= 32'd0;
             qm_mult_r   <= 32'd0;
             qm_shift_r  <= 32'd0;
             qo_off_r    <= 32'd0;
@@ -522,8 +543,11 @@ module NPU (
         end else begin
             NPU_done <= 1'b0;
 
-            if (cmd_valid_r && cmd_ready)
+            // gemm_engine 在 cmd_valid_r 的下一個 edge 才收下 SET_PF 的值，收下之後才清（v3 Opt G）
+            if (cmd_valid_r && cmd_ready) begin
                 cmd_valid_r <= 1'b0;
+                pf_addr_r   <= 32'd0;
+            end
 
             // ln_engine、softmax_engine 在 IDLE 時一定接收，所以只拉一個 cycle
             ln_valid_r <= 1'b0;
@@ -538,6 +562,11 @@ module NPU (
 
                         if (funct3_i[2:0] == FUNCT3_READ_CNT) begin
                             NPU_out <= cnt_rd;
+                        end else if (f7_pf) begin
+                            if (funct3_i[2:0] == FUNCT3_PF_SET) begin
+                                pf_addr_r <= rs1_i;
+                                pf_m_r    <= rs2_i;
+                            end
                         end else if (f7_sm) begin
                             // SM_SET 由 softmax_engine 在同一個 edge 寫入
                             case (funct3_i[2:0])
@@ -625,6 +654,7 @@ module NPU (
                                 b_off_r <= rs2_i;
                             end
                             FUNCT3_RUN: begin
+                                // SET_PF 只給這一筆用：參數不合法時這裡清，合法時 gemm_engine 收下之後清
                                 if (f7_q8 ? params_ok_q8 : params_ok) begin
                                     // NPU 只有在 gemm_engine 回到 IDLE 的同一個 edge 才回 IDLE，所以這裡 cmd_ready 一定是 1。
                                     NPU_done    <= 1'b0;
@@ -634,7 +664,8 @@ module NPU (
                                     sm_sel_r    <= 1'b0;
                                     state_r     <= STATE_RUN;
                                 end else begin
-                                    NPU_out <= STATUS_PARAM_ERR;
+                                    NPU_out   <= STATUS_PARAM_ERR;
+                                    pf_addr_r <= 32'd0;
                                 end
                             end
                             default: ;
