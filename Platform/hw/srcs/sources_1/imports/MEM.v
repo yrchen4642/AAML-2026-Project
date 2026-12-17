@@ -21,6 +21,8 @@
 //               (misaligned accesses, Zicbom CMOs, uncached addresses)
 //   fence.i   : EX_MEM_Reg -> dcache_pro.v clean_all walk (writes back every dirty
 //               line so the I-cache refill that follows sees the stored code)
+//   cbo range : EX_MEM_Reg -> dcache_pro.v range walk (v3 Opt H: clean / flush /
+//               inval every line of [rs1, rs2), one set per cycle)
 //
 // Both paths share dcache_pro.v's request and response wires; mem_fast_active
 // records which one the in-flight access belongs to so the response side knows
@@ -89,6 +91,11 @@ module MEM
     ,output          dcache_invalidate_o
     ,output          dcache_writeback_o
     ,output          dcache_clean_all_o  // fence.i: level request, held until dcache_clean_done_i
+    ,output          dcache_range_o      // cbo range: level request, held until dcache_clean_done_i
+    ,output  [26:0]  dcache_range_lo_o   // first line, rs1[31:5]
+    ,output  [27:0]  dcache_range_hi_o   // one past the last line, ceil(rs2 / 32)
+    ,output          dcache_range_wb_o   // write back the dirty lines in the range
+    ,output          dcache_range_inv_o  // then invalidate the lines in the range
     ,input           dcache_clean_done_i
     ,input   [31:0]  dcache_resp_data_i
     ,input           dcache_resp_valid_i
@@ -169,6 +176,39 @@ end
 
 assign dcache_clean_all_o = fencei_active;
 
+// ---- cbo range (v3 Opt H): rs1 = first byte, rs2 = one past the last byte.
+// funct3 = 0 clean, 1 flush, 2 inval, 3 flush. Same handshake as fence.i,
+// without the I-cache side. ----
+wire dispatch_is_range = req_p & (reg_mem_ctrl_i == 4'b1110);
+wire [32:0] range_end_p31 = {1'b0, reg_rb_data_i} + 33'd31;
+
+reg        range_active;
+reg [26:0] range_lo_r;
+reg [27:0] range_hi_r;
+reg        range_wb_r, range_inv_r;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) begin
+        range_active <= 1'b0;
+        range_lo_r   <= 27'd0;
+        range_hi_r   <= 28'd0;
+        range_wb_r   <= 1'b0;
+        range_inv_r  <= 1'b0;
+    end else if (dispatch_is_range) begin
+        range_active <= 1'b1;
+        range_lo_r   <= reg_mem_addr_i[31:5];
+        range_hi_r   <= range_end_p31[32:5];
+        range_wb_r   <= ~reg_inst_i[13] | reg_inst_i[12];
+        range_inv_r  <= reg_inst_i[13] | reg_inst_i[12];
+    end else if (dcache_clean_done_i)
+        range_active <= 1'b0;
+end
+
+assign dcache_range_o     = range_active;
+assign dcache_range_lo_o  = range_lo_r;
+assign dcache_range_hi_o  = range_hi_r;
+assign dcache_range_wb_o  = range_wb_r;
+assign dcache_range_inv_o = range_inv_r;
+
 // ---- slow path: LSU + MMU ------------------------------------------------
 wire [31:0] lsu_mmu_addr, lsu_mmu_data;
 wire        lsu_mmu_rd, lsu_mmu_wr;
@@ -187,7 +227,7 @@ wire        mmu_dcache_rd, mmu_dcache_wr;
 lsu u_lsu (
     .clk_i             (clk_i), .rst_i             (rst_i),
     .opcode_inst_i     (reg_inst_i), .opcode_rb_data_i  (reg_rb_data_i),
-    .opcode_valid_i    (req_p & ~dispatch_is_fast & ~dispatch_is_fencei),
+    .opcode_valid_i    (req_p & ~dispatch_is_fast & ~dispatch_is_fencei & ~dispatch_is_range),
     .ex_mem_rd_i       (reg_mem_rd_i), .ex_mem_wr_i       (reg_mem_wr_i),
     .ex_mem_ctrl_i     (reg_mem_ctrl_i), .mmu_value_i       (mmu_lsu_data),
     .ex_mem_addr_i     (reg_mem_addr_i), .ex_mem_data_wr_i  (reg_mem_data_wr_i),
@@ -302,8 +342,8 @@ end
 
 // ---- merged completion: single source of truth for Backend_top.v ----
 assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :
-                               fencei_active   ? dcache_clean_done_i : lsu_writeback_valid;
+                               (fencei_active | range_active) ? dcache_clean_done_i : lsu_writeback_valid;
 assign mem_writeback_value_o = mem_fast_active ? mem_fast_value_r    :
-                               fencei_active   ? 32'b0               : lsu_writeback_value;
+                               (fencei_active | range_active) ? 32'b0 : lsu_writeback_value;
 
 endmodule

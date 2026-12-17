@@ -591,6 +591,9 @@ wire [31:0] mem_dcache_daddr, mem_dcache_data;
 wire [ 3:0] mem_dcache_mask;
 wire        mem_dcache_req_rd, mem_dcache_req_wr;
 wire        mem_dcache_flush, mem_dcache_invalidate, mem_dcache_writeback, mem_dcache_clean_all;
+wire        mem_dcache_range, mem_dcache_range_wb, mem_dcache_range_inv;   // v3 Opt H
+wire [26:0] mem_dcache_range_lo;
+wire [27:0] mem_dcache_range_hi;
 wire [31:0] mem_writeback_value;
 wire        mem_writeback_valid;
 
@@ -634,6 +637,9 @@ MEM m_MEM (
     .dcache_req_wr_o     (mem_dcache_req_wr), .dcache_flush_o      (mem_dcache_flush),
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
     .dcache_clean_all_o  (mem_dcache_clean_all), .dcache_clean_done_i (dcache_clean_done),
+    .dcache_range_o      (mem_dcache_range),     .dcache_range_lo_o   (mem_dcache_range_lo),
+    .dcache_range_hi_o   (mem_dcache_range_hi),  .dcache_range_wb_o   (mem_dcache_range_wb),
+    .dcache_range_inv_o  (mem_dcache_range_inv),
     .dcache_resp_data_i  (dcache_in_value_i), .dcache_resp_valid_i (dcache_in_valid_i),
     .dcache_hit_i        (dcache_hit_o),
 
@@ -690,6 +696,9 @@ dcache_pro m_dcache (
     .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (mem_dcache_invalidate),
     .flush_i           (mem_dcache_flush), .writeback_i       (mem_dcache_writeback), .mem_addr          (dbus_rm_addr),
     .clean_all_i       (mem_dcache_clean_all), .clean_done_o      (dcache_clean_done),
+    .range_i           (mem_dcache_range),     .range_lo_i        (mem_dcache_range_lo),
+    .range_hi_i        (mem_dcache_range_hi),  .range_wb_i        (mem_dcache_range_wb),
+    .range_inv_i       (mem_dcache_range_inv),
     .rm_rdy            (dbus_rm_rdy), .rm_data           (dbus_rm_data), .rm_success        (dbus_rm_success),
     .rm_complete       (dbus_rm_complete), .rm_vld            (dbus_rm_vld), .wm_rdy            (dbus_wm_rdy),
     .wm_data           (dbus_wm_data), .wm_vld            (dbus_wm_vld), .wm_success        (dbus_wm_success),
