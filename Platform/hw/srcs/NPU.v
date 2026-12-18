@@ -180,12 +180,13 @@ module NPU (
     localparam STATUS_AXI_ERR   = 32'd1;
     localparam STATUS_PARAM_ERR = 32'd2;
 
-    localparam STATE_IDLE   = 2'd0;
-    localparam STATE_RUN    = 2'd1;   // 等 gemm_engine 的 response
-    localparam STATE_LN_RUN = 2'd2;   // 等 ln_engine 的 response
-    localparam STATE_SM_RUN = 2'd3;   // 等 softmax_engine 的 response
+    localparam STATE_IDLE   = 3'd0;
+    localparam STATE_RUN    = 3'd1;   // 等 gemm_engine 的 response
+    localparam STATE_LN_RUN = 3'd2;   // 等 ln_engine 的 response
+    localparam STATE_SM_RUN = 3'd3;   // 等 softmax_engine 的 response
+    localparam STATE_CHECK  = 3'd4;   // v3 Opt J：將 M*ceil(K/128) 與 pf_m*ceil(K/128) 檢查管線化 1 cycle
 
-    reg [1:0] state_r;
+    reg [2:0] state_r;
 
     // SET_* 存下來的值，RUN 之後仍然保留。全部存完整 32 bits，RUN 時才檢查範圍。
     reg [31:0] a_addr_r;
@@ -208,6 +209,11 @@ module NPU (
 
     reg        cmd_valid_r;
     reg        cmd_q8_r;        // 這次 RUN 是 RUN_Q8
+    reg [13:0] chk_a_chunks_r;  // v3 Opt J：STATE_CHECK 用的 latched 乘積與檢查旗標
+    reg [13:0] chk_pf_chunks_r;
+    reg        chk_pf_en_r;
+    reg        chk_other_ok_r;
+    reg        chk_q8_r;
     reg        ln_valid_r;
     reg [ 1:0] ln_pass_r;
     reg        ln_sel_r;        // 1：AXI 接 ln_engine
@@ -223,17 +229,16 @@ module NPU (
     wire [12:0] k_plus127  = {1'b0, k_r[11:0]} + 13'd127;
     /* verilator lint_on UNUSEDSIGNAL */
     wire [13:0] a_chunks   = m_r[8:0] * k_plus127[11:7];          // M·ceil(K/128)，M、K 在範圍內時才有意義
-    wire        a_bytes_ok = (a_chunks <= 14'd1024);
     wire        n_ok       = (n_r != 32'd0) && (n_r <= 32'd4096);
     wire        ldc_ok     = (ldc_r >= m_r) && (ldc_r <= 32'd4096);
     wire        a_off_ok   = ($signed(a_off_r) >= -32'sd128) && ($signed(a_off_r) <= 32'sd128);
     wire        b_off_ok   = ($signed(b_off_r) >= -32'sd128) && ($signed(b_off_r) <= 32'sd128);
     wire        ab_aligned = (a_addr_r[1:0] == 2'b00) && (b_addr_r[1:0] == 2'b00);
-    // v3 Opt G：prefetch 的 tile 和這次的 K 一起檢查
+    // v3 Opt G：prefetch 的 tile 和這次的 K 一起檢查（乘法結果在 STATE_CHECK 比對）
     wire [13:0] pf_chunks  = pf_m_r[8:0] * k_plus127[11:7];
-    wire        pf_ok      = (pf_addr_r == 32'd0) ||
-                             ((pf_addr_r[1:0] == 2'b00) && (pf_m_r != 32'd0) && (pf_m_r <= 32'd256) && (pf_chunks <= 14'd1024));
-    wire        common_ok  = m_ok && k_ok && a_bytes_ok && n_ok && ldc_ok && a_off_ok && b_off_ok && ab_aligned && pf_ok;
+    wire        pf_nonmul_ok = (pf_addr_r == 32'd0) ||
+                               ((pf_addr_r[1:0] == 2'b00) && (pf_m_r != 32'd0) && (pf_m_r <= 32'd256));
+    wire        common_ok  = m_ok && k_ok && n_ok && ldc_ok && a_off_ok && b_off_ok && ab_aligned && pf_nonmul_ok;
     wire        params_ok  = common_ok && (c_addr_r[1:0] == 2'b00);
 
     // RUN_Q8 多出來的檢查
@@ -278,12 +283,24 @@ module NPU (
     wire        g_wready  = M_AXI_WREADY  && g_sel;
     wire        g_bvalid  = M_AXI_BVALID  && g_sel;
 
+    // v3 Opt J：NPU top 與三個子引擎各放一級本地同步 reset FF，將 cpu_psr 的跨晶片 fanout 從 785 降至 4，消除 async recovery 瓶頸
+    (* equivalent_register_removal = "no" *) (* keep = "true" *) reg rst_top_n;
+    (* equivalent_register_removal = "no" *) (* keep = "true" *) reg rst_gemm_n;
+    (* equivalent_register_removal = "no" *) (* keep = "true" *) reg rst_ln_n;
+    (* equivalent_register_removal = "no" *) (* keep = "true" *) reg rst_sm_n;
+    always @(posedge clk) begin
+        rst_top_n  <= rst_n;
+        rst_gemm_n <= rst_n;
+        rst_ln_n   <= rst_n;
+        rst_sm_n   <= rst_n;
+    end
+
     /* verilator lint_off PINCONNECTEMPTY */
     gemm_engine #(
         .P (NPU_P)
     ) u_gemm_engine (
         .clk           (clk),
-        .rst_n         (rst_n),
+        .rst_n         (rst_gemm_n),
         .cmd_valid_i   (cmd_valid_r),
         .cmd_ready_o   (cmd_ready),
         .cmd_a_addr_i  (a_addr_r),
@@ -368,7 +385,7 @@ module NPU (
     /* verilator lint_off PINCONNECTEMPTY */
     ln_engine u_ln_engine (
         .clk           (clk),
-        .rst_n         (rst_n),
+        .rst_n         (rst_ln_n),
         .set_valid_i   (ln_set),
         .set_idx_i     (rs1_i),
         .set_val_i     (rs2_i),
@@ -434,7 +451,7 @@ module NPU (
 
     softmax_engine u_softmax_engine (
         .clk           (clk),
-        .rst_n         (rst_n),
+        .rst_n         (rst_sm_n),
         .set_valid_i   (sm_set),
         .set_idx_i     (rs1_i),
         .set_val_i     (rs2_i),
@@ -487,8 +504,8 @@ module NPU (
     reg [31:0] cnt_compute_r;
     reg [31:0] cnt_write_c_r;
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk) begin
+        if (!rst_top_n) begin
             cnt_load_a_r  <= 32'd0;
             cnt_load_b_r  <= 32'd0;
             cnt_compute_r <= 32'd0;
@@ -515,8 +532,8 @@ module NPU (
             cnt_rd = 32'd0;
     end
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk) begin
+        if (!rst_top_n) begin
             state_r     <= STATE_IDLE;
             NPU_out     <= 32'd0;
             NPU_done    <= 1'b0;
@@ -537,9 +554,14 @@ module NPU (
             qm_shift_r  <= 32'd0;
             qo_off_r    <= 32'd0;
             qo_act_r    <= 32'd0;
-            cmd_valid_r <= 1'b0;
-            cmd_q8_r    <= 1'b0;
-            ln_valid_r  <= 1'b0;
+            cmd_valid_r     <= 1'b0;
+            cmd_q8_r        <= 1'b0;
+            chk_a_chunks_r  <= 14'd0;
+            chk_pf_chunks_r <= 14'd0;
+            chk_pf_en_r     <= 1'b0;
+            chk_other_ok_r  <= 1'b0;
+            chk_q8_r        <= 1'b0;
+            ln_valid_r      <= 1'b0;
             ln_pass_r   <= 2'd0;
             ln_sel_r    <= 1'b0;
             sm_valid_r  <= 1'b0;
@@ -661,23 +683,35 @@ module NPU (
                                 b_off_r <= rs2_i;
                             end
                             FUNCT3_RUN: begin
-                                // SET_PF 只給這一筆用：參數不合法時這裡清，合法時 gemm_engine 收下之後清
-                                if (f7_q8 ? params_ok_q8 : params_ok) begin
-                                    // NPU 只有在 gemm_engine 回到 IDLE 的同一個 edge 才回 IDLE，所以這裡 cmd_ready 一定是 1。
-                                    NPU_done    <= 1'b0;
-                                    cmd_valid_r <= 1'b1;
-                                    cmd_q8_r    <= f7_q8;
-                                    ln_sel_r    <= 1'b0;
-                                    sm_sel_r    <= 1'b0;
-                                    state_r     <= STATE_RUN;
-                                end else begin
-                                    NPU_out   <= STATUS_PARAM_ERR;
-                                    pf_addr_r <= 32'd0;
-                                end
+                                // v3 Opt J：延遲 1 cycle 到 STATE_CHECK 完成乘法範圍比對，切斷 k_r→NPU_done 長路徑
+                                NPU_done        <= 1'b0;
+                                chk_a_chunks_r  <= a_chunks;
+                                chk_pf_chunks_r <= pf_chunks;
+                                chk_pf_en_r     <= (pf_addr_r != 32'd0);
+                                chk_other_ok_r  <= f7_q8 ? params_ok_q8 : params_ok;
+                                chk_q8_r        <= f7_q8;
+                                state_r         <= STATE_CHECK;
                             end
                             default: ;
                         endcase
                         end
+                    end
+                end
+
+                STATE_CHECK: begin
+                    // SET_PF 只給這一筆用：參數不合法時這裡清，合法時 gemm_engine 收下之後清
+                    if (chk_other_ok_r && (chk_a_chunks_r <= 14'd1024) &&
+                        (!chk_pf_en_r || (chk_pf_chunks_r <= 14'd1024))) begin
+                        cmd_valid_r <= 1'b1;
+                        cmd_q8_r    <= chk_q8_r;
+                        ln_sel_r    <= 1'b0;
+                        sm_sel_r    <= 1'b0;
+                        state_r     <= STATE_RUN;
+                    end else begin
+                        NPU_out   <= STATUS_PARAM_ERR;
+                        NPU_done  <= 1'b1;
+                        pf_addr_r <= 32'd0;
+                        state_r   <= STATE_IDLE;
                     end
                 end
 

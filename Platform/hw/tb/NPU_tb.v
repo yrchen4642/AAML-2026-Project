@@ -136,8 +136,8 @@ module NPU_tb;
     localparam RQ_LAT = 6;
 
     // RUN 的 latency（NPU 收到 NPU_start 的 edge 到 tb 看到 NPU_done 的 edge）減掉 4 個 phase 的 cycles：
-    // NPU 收 RUN、送 cmd 給 gemm_engine、RESP、NPU_done 各 1 個 cycle
-    localparam RUN_OVH = 4;
+    // NPU 收 RUN、STATE_CHECK、送 cmd 給 gemm_engine、RESP、NPU_done 各 1 個 cycle
+    localparam RUN_OVH = 5;
 
     // memory 配置：A 在 +0x0_1000 之後（v3 Opt D 最多 128 KB），bias 在 +0x2_4000，B 在 +0x2_8000（最多 256 KB），
     // C 在 +0x7_0000 之後（BERT 的 FFN up：125 × 2048 words = 1 MB）。rand_addr 最多再加 0x1EFC。

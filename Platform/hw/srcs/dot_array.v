@@ -55,24 +55,49 @@ module dot_array #(
     localparam TREE_LO = 16 + LOG_P;        // P 個 16-bit lo 相加最多多 log2(P) bits
     localparam TREE_HI = 17 + LOG_P;        // P 個 17-bit hi
     localparam TREE_R  = LOG_P / 2;         // adder tree 裡 register 的層數
+    localparam GRP_SZ  = (P >= 16) ? 16 : P;
+    localparam N_GRP   = P / GRP_SZ;        // v3 Opt J：每 16 lanes 複製一組 S1 控制/offset register 降 fanout
 
+    genvar g;
     genvar l;
     genvar n;
 
     // ---------------- S1 ----------------
-    reg [8*P-1:0]    a_s1;
-    reg [8*P-1:0]    a2_s1;
-    reg [8*P-1:0]    b_s1;
-    reg [LANE_W-1:0] lanes_s1;
-    reg              hi_s1;                 // a1 要不要用 a2（pack 而且有兩列）
+    reg [8*P-1:0] a_s1;
+    reg [8*P-1:0] a2_s1;
+    reg [8*P-1:0] b_s1;
 
     always @(posedge clk) begin
-        a_s1     <= a_entry_i;
-        a2_s1    <= a2_entry_i;
-        b_s1     <= b_entry_i;
-        lanes_s1 <= lanes_i;
-        hi_s1    <= pack_i && pair_i;
+        a_s1  <= a_entry_i;
+        a2_s1 <= a2_entry_i;
+        b_s1  <= b_entry_i;
     end
+
+    wire signed [8:0] a_off_s1 [0:N_GRP-1];
+    wire signed [8:0] b_off_s1 [0:N_GRP-1];
+    wire [LANE_W-1:0] lanes_s1 [0:N_GRP-1];
+    wire              hi_s1    [0:N_GRP-1];
+
+    generate
+        for (g = 0; g < N_GRP; g = g + 1) begin : g_grp
+            (* equivalent_register_removal = "no" *) (* keep = "true" *) reg signed [8:0] a_off_g_r;
+            (* equivalent_register_removal = "no" *) (* keep = "true" *) reg signed [8:0] b_off_g_r;
+            (* equivalent_register_removal = "no" *) (* keep = "true" *) reg [LANE_W-1:0] lanes_g_r;
+            (* equivalent_register_removal = "no" *) (* keep = "true" *) reg              hi_g_r;
+
+            always @(posedge clk) begin
+                a_off_g_r <= a_off_i;
+                b_off_g_r <= b_off_i;
+                lanes_g_r <= lanes_i;
+                hi_g_r    <= pack_i && pair_i;
+            end
+
+            assign a_off_s1[g] = a_off_g_r;
+            assign b_off_s1[g] = b_off_g_r;
+            assign lanes_s1[g] = lanes_g_r;
+            assign hi_s1[g]    = hi_g_r;
+        end
+    endgenerate
 
     // ---------------- S2、S3：每個 lane 一組 ----------------
     // 資料 register 不接 reset，Vivado 才能把 S2 放進 DSP 的 A/B register、S3 放進 P register；
@@ -82,11 +107,12 @@ module dot_array #(
 
     generate
         for (l = 0; l < P; l = l + 1) begin : g_lane
+            localparam G = l / GRP_SZ;
             wire signed [7:0] a  = a_s1[8*l +: 8];
-            wire signed [7:0] a1 = hi_s1 ? a2_s1[8*l +: 8] : 8'sd0;
+            wire signed [7:0] a1 = hi_s1[G] ? a2_s1[8*l +: 8] : 8'sd0;
             wire signed [7:0] b  = b_s1[8*l +: 8];
 
-            wire signed [8:0] ax0 = a + a_off_i;
+            wire signed [8:0] ax0 = a + a_off_s1[G];
 
             reg signed [24:0] ax_s2;
             reg signed [8:0]  bx_s2;
@@ -96,8 +122,8 @@ module dot_array #(
             /* verilator lint_on UNUSEDSIGNAL */
 
             always @(posedge clk) begin
-                ax_s2 <= (l < lanes_s1) ? ({a1[7], a1, 16'h0000} + {{16{ax0[8]}}, ax0}) : 25'sd0;
-                bx_s2 <= (l < lanes_s1) ? (b + b_off_i) : 9'sd0;
+                ax_s2 <= (l < lanes_s1[G]) ? ({a1[7], a1, 16'h0000} + {{16{ax0[8]}}, ax0}) : 25'sd0;
+                bx_s2 <= (l < lanes_s1[G]) ? (b + b_off_s1[G]) : 9'sd0;
                 q_s3  <= ax_s2 * bx_s2 + 34'sd32768;
             end
 

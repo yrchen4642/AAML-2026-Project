@@ -1729,3 +1729,66 @@ OK = dist > margin 而且 −2^16 < fl < 2^16，Q = clamp(fl + zp, −128, 127)
 - profile（sample 0，24.83M）：FULLY_CONNECTED 15.92M（64%）、ADD（17 組 LN_NPU）4.76M（19%）、MUL 1.67M、BATCH_MATMUL 1.39M、其他 0.99M。FC 裡 NPU 的 compute 10.02M、`load_a` 4.78M。
 - Log 在 integration 資料夾的 `Platform/build/board_logs/20261218-020614_optHI.log`。
 
+## 26. v3 Opt J：AXI 4-outstanding burst 與 90 MHz timing 優化
+
+這輪不改 ISA、不改 NPU 指令 interface，現有 firmware 不用改 driver，只要把 `PLATFORM_CLOCK_HZ` 調到對應頻率就能直接跑。
+
+### 26.1 為什麼
+
+Opt H + Opt I 在 60 MHz 上板是 25.12M cycles（0.419 s）。當時 SoC 頻率被原本 CPU 的 critical path 卡在 60 MHz（WNS +0.044 ns），而且 NPU 的 `axi_read_engine` 與 `axi_write_engine` 一次只發一筆 AXI4 burst，每次 burst 之間都會等完一整段 DDR 加 SmartConnect 的 round-trip latency，頻率拉高後這段等待佔比會更大。這輪同時把 AXI engine 改成多筆 outstanding burst，並把 NPU 與 CPU 的長 path 切開，目標先在 90 MHz 過 timing。
+
+### 26.2 NPU 修改
+
+- `axi_read_engine.v`、`axi_write_engine.v`：加入最多 4 筆 outstanding burst 的佇列（`MAX_OUT = 4`）。讀引擎可連續預發最多 4 個 AR，在 R channel 無空檔銜接下一筆 burst；寫引擎允許最多 4 筆還沒收到 BRESP 的 AW/W，並累積錯誤旗標。`gemm_engine`、`ln_engine`、`softmax_engine` 共用這兩個 module。
+- `gemm_engine.v`：A prefetch 在 token 進行中每次發 1,024 bytes，等所有 token 的 B 讀完後把剩下的 `pf_left_r` 一次送完。送進 96 顆 BRAM 的寫入資料 register 複製成 4 份 `beat_d_*_r`，降低高扇出負載。
+- `dot_array.v`：S1 的控制訊號與 `a_off`、`b_off` 複製成 16 組本地 register，不增加 latency。
+- `ln_engine.v`：`LN_SET` 輸入端加 1 個 register，範圍檢查改寫成不經進位鏈的比較。
+- `NPU.v`：新增 1 個 cycle 的 `STATE_CHECK`，把 `a_chunks = M · ceil(K/128)` 與 `pf_chunks = pf_m · ceil(K/128)` 的乘法和上限比較拆開，`NPU_tb.v` 的 `RUN_OVH` 從 4 改成 5。另外在 `NPU` top 的 `rst_top_n` 與三個子引擎入口各放 1 個同步 reset register，把 `cpu_psr` 跨晶片到 NPU 的 async reset 扇出從 785 降到 4。
+
+### 26.3 CPU 修改
+
+全部屬於微架構內部 timing 調整，不改動 ISA、register 語意、memory map 或 AXI interface，對任何 public 或 hidden 程式維持行為等價。
+
+- **第一輪（Opt J2，12 個檔案）：**
+  - `Register.v`：寫回從 negedge 改成 posedge，並補上 WB 到 ID 的 bypass，把半週期路徑改回全週期。
+  - `DIV_Reg.v`、`SRTDivider.v`：移除約 6,405 個資料 register 的 async reset，除法器進出端各補 1 個 register，latency 多 2 cycles。
+  - `ALU.v`、`ALU_top.v`、`BranchUnit.v`：合併加減法進位鏈，並共用 33-bit signed/unsigned 比較器。
+  - `Exec.v`、`EX_MEM_Reg.v`、`MEM.v`、`Backend_top.v`：`mem_fast_elig` 提前在 EX 算好存進 `EX_MEM_Reg`，`Backend_top` 停用 combinational 的 `mem_confirmed_hit_i` 並固定接 `1'b0`。
+  - `CPU.v`、`tag_block19bx256.v`：移除 `rst_n` 上的 `mark_debug`。Backend 到 Frontend 的 `redirect`、`invalidate`、`resolve` 加 1 個 register，在 `fe_redirect_valid_r` 為 1 的該 cycle 把 `inst_rdy_i` gate 成 0，避免讀到錯路指令；I-cache tag 輸出端加 1 個 register。
+- **第二輪（Opt J3，處理 90 MHz 第一輪 post-route 剩餘的 3 條瓶頸）：**
+  - `PipelineCtrl.v`、`lB_queue.v`：`req_inst_o` 改成 `inst_rdy_i & ~admit_stall`，拿掉 `~redirect_flush`；該 cycle 仍由 `ID_clear` squash，下一個 cycle 由 `CPU.v` flush `Inst_buf` 並把 `inst_rdy_i` 擋成 0。`lB_queue.v` 的 `accept` 改成 `~full`，因為 `Fetch_ctrl` 在 `almost_full = 14` 就會停抓，同時把 `ram_q` 寫入從 async reset 與 flush 區塊分離，移除 `req_inst_o` 到 1,040 個 `ram_q` CE 的 22 層路徑。
+  - `dcache_pro.v`：加入 `LOOKUP` 與 `CL_RD` 兩個 state。`IDLE` 只讀 512-entry LUTRAM 的 `tag`、`vld`、`dty`、`lru` 進 register，下一個 cycle 到 `LOOKUP` 再比對並驅動 `cpu_wr`、`wr_vld`、`wr_dty`、`do_lru`。`cbo range` 與 `fence.i` 先在 `CL_RD` 鎖存 LUTRAM，再到 `CL_SCAN` 做 28-bit `[range_lo, range_hi)` 比較。`WM`、`WMEND`、`RMEND`、`RECOMP` 全改用 `hold_lru`，`cpu_data_o` 改用 registered `data_o_sel` 選 way。
+  - `CPU.v`：Frontend 與 Backend 各加 2 個串聯的同步 reset register（`rst_s1_*_n` 到 `rst_*_n`），兩側在同一個 cycle 進入與離開 reset，消除 `cpu_psr` 跨晶片 async recovery 違規。
+
+- **第三輪（Opt J4，處理 90 MHz 第二輪剩餘的 `m_RAS` 路徑，WNS −0.343 ns、229 endpoints）：**
+  - `RAS.v`：`stack[sp] <= id_pc_p4`（256 個 FF）改以 `en & ~hold & is_call & (sp != DEPTH)` 寫入，不接 `~redirect_flush`；`sp` 仍看 `fire = en & ~clear`。因為有效內容在 `stack[0..sp-1]`、`stack[sp]` 是還沒用到的空位，行為與原本每個 cycle 一致，將 229 個違規 endpoint 移出 `redirect_flush`。
+  - `Exec.v`、`ID_Reg.v`：`BranchUnit` 直接吃 `current_fwd_data1/2`（branch 永遠在 `started == 0` 的第一個 cycle 完成，略過 `held_fwd_data` mux）；`Exec.v` 9 組純資料 register 與 `ID_Reg.v` 的 `reg_pc`、`reg_pc4` 拿掉多餘的 `clear`。
+- **第四輪（Opt J5，處理 90 MHz 第三輪剩餘的 50 個 endpoints，WNS −0.084 ns）：**
+  - `DSP_Multiplier.v`：改為 3 個 stage 的管線化 33 × 33 signed multiplier（輸入鎖存進 `a_r`/`b_r`，下一 stage 用 4 顆並行 DSP48E1 算 4 塊 partial product 且 datapath 不接 async reset，第三 stage 加總輸出 `dsp_p`），維持 4 顆 DSP，將 9.74 ns 路徑壓到約 3.5 ns。
+  - `BranchUnit.v`：將 7-input 的 `case (cmp_op)` 化簡為 `(use_lt ? lt_w : eq_w) ^ cmp_op[0]`，減少 1 層 LUT 與繞線。
+  - `ForwardUnit.v`、`Exec.v`：改輸出獨立的 1-bit `EX_fwd*_mem` 與 `EX_fwd*_wb` 並加 `max_fanout = 16`；`Exec.v` 再移除 15 個已由 `pc_valid_o` 保護的非 hazard register 的 `clear`（含原本 −0.084 ns 的 `reg_is_npu`）。
+
+### 26.4 驗證
+
+- Verilator `--lint-only`（`NPU` 與 `CPU`）：0 新增 warning。
+- NPU：`NPU_tb` 683 次 RUN（含 73 + 32 個 RUN 與 118 + 24 個 RUN_Q8 C model case、70 次 pack、47 次 prefetch hit；改完 `NPU.v` 同步 reset 後重跑 prefetch 93 次 RUN）、`ln_tb`（171 case、32 次 AXI 錯誤、43 次 GEMM RUN、716 列 `LN_RD_Q`）、`sm_tb`（132 case、17 次 AXI 錯誤、36 次 GEMM RUN）、`axi_read_engine_tb`（1,154 runs，測 slave depth 1 與 4）、`axi_write_engine_tb`（204 runs）、`dot_array_tb`（P = 4、32、64、128）、`requant_unit_tb`（590,400 outputs）全部 PASS。
+- 外部記憶體延遲測試 `npu_out4_tb`：FFN down tile 在 60 MHz 少 17.5%、100 MHz 少 24.6%，`load_a` bus 效率 99.9%。
+- CPU 差異驗證：
+  - `DSP_Multiplier` 單元測試：4 種 opcode × 256 組極端邊界值加上 20,000 筆隨機（共 21,024 筆）全部 PASS。
+  - 全 `CPU`（Frontend + Backend + I/D-cache + BTB + RAS + `lB_queue`）隨機程式差異測試 12 個 seed × 300 blocks，涵蓋 ALU、RAW、BTB、RAS、分支、cache hit/miss/evict、MUL/DIV、CBO 與 CBO range、自修改程式與 `fence.i`、MMIO/NPU，對比 `HEAD` 原版 `CPU` 結果 12/12 PASS，x1–x31、DRAM、MMIO log 每個 bit 都一致。
+  - `cbo_range_tb` 對比 `e8efc18` 全數 PASS，write-back 次數、記憶體與 `x19` checksum 全部一致。
+
+### 26.5 合成與上板（90 MHz）
+
+- 合成（90 MHz post-route，2026-12-18，`make prog`）：WNS **+0.182 ns**（0 / 173,600 failing endpoints）、WHS **+0.007 ns**（`clk_out2` 為 +0.086 ns，0 violation）。整個 SoC 46,801 LUT（73.8%）、44,405 FF（35.0%）、115 BRAM（85.2%）、202 DSP（84.2%）；NPU 18,731 LUT（LUTRAM 1,900）、14,564 FF、80 RAMB36 + 32 RAMB18、198 DSP。
+- 上板（2026-12-18，90 MHz）：`l → a` 全部 PASS（CPU 16/16、NPU interface v8 全部 PASS），選單 `t` 五筆 Golden Test 全部 PASS，logits 與 60 MHz Opt H + I 一致。
+
+| | Opt H + I（60 MHz） | Opt J（90 MHz） | 差 |
+|---|---|---|---|
+| sample 0 | 27.22M（0.454 s） | 26.64M（0.295 s） | −0.58M（−35.0% 時間） |
+| sample 1–4 平均 | 25.12M（0.419 s） | 24.27M（0.270 s） | −0.85M（−35.6% 時間） |
+| 五筆合計 | 2,128 ms | 1,374 ms | −754 ms（−35.4%） |
+
+- profile（sample 0，24.21M，268 ms）：FULLY_CONNECTED 14.37M（59.3%，NPU `compute` 10.02M、`load_a` 4.78M → 3.31M、`load_b` 0.56M、`write_c` 0.06M）、ADD（17 組 LN_NPU）5.03M（20.7%，`ln.run` 3.41M、`ln.rows` 0.86M）、MUL 1.92M（7.9%，`sm.run` 0.66M）、BATCH_MATMUL 1.51M（6.2%，`bmm.run` 1.21M）、TANH 0.50M、GATHER 0.39M。
+
+

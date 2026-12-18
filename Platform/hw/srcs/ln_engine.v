@@ -129,22 +129,41 @@ module ln_engine (
     reg [30:0]          mask_r [0:20];
     reg [62:0]          perr_r;             // bit op·9 + field：這個 field 最後一次 SET 的值不合法
 
-    wire        q_sel   = (set_idx_i[31:7] == 25'd0) && (set_idx_i[6:4] != 3'd0) && (set_idx_i[3:0] <= 4'd8);
-    wire [ 2:0] q_op    = set_idx_i[6:4] - 3'd1;
-    wire [ 3:0] q_field = set_idx_i[3:0];
+    // v3 Opt J：LN_SET 輸入先打一拍再解碼與做範圍檢查，切斷 CPU/npu_rs2_r → ln_engine/perr_r 跨晶片路徑。
+    // CPU / tb 在 NPU_done 之後至少間隔 2 個 clock edge 才送下一條指令，對外 latency 不變。
+    reg        sv_r;
+    reg [31:0] sidx_r;
+    reg [31:0] sval_r;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            sv_r <= 1'b0;
+        else
+            sv_r <= set_valid_i;
+    end
+
+    always @(posedge clk) begin
+        if (set_valid_i) begin
+            sidx_r <= set_idx_i;
+            sval_r <= set_val_i;
+        end
+    end
+
+    wire        q_sel   = (sidx_r[31:7] == 25'd0) && (sidx_r[6:4] != 3'd0) && (sidx_r[3:0] <= 4'd8);
+    wire [ 2:0] q_op    = sidx_r[6:4] - 3'd1;
+    wire [ 3:0] q_field = sidx_r[3:0];
     wire [ 5:0] q_bit   = {3'd0, q_op} * 6'd9 + {2'd0, q_field};
     /* verilator lint_off UNUSEDSIGNAL */
     wire [ 4:0] q_slot  = {2'd0, q_op} * 5'd3 + ((q_field == 4'd3 || q_field == 4'd4) ? 5'd0 :
                                                 (q_field == 4'd5 || q_field == 4'd6) ? 5'd1 : 5'd2);
-    wire [31:0] neg_val = 32'd0 - set_val_i;            // -shift
+    wire [31:0] neg_val = 32'd0 - sval_r;            // -shift
     /* verilator lint_on UNUSEDSIGNAL */
 
-    wire        sv = set_valid_i;
-    wire signed [31:0] sval = set_val_i;
-    wire        in_off_ok  = (sval >= -32'sd128) && (sval <= 32'sd128);
-    wire        out_off_ok = (sval >= -32'sd128) && (sval <= 32'sd127);
-    wire        mult_ok    = !set_val_i[31];
-    wire        shift_ok   = (sval >= -32'sd31) && (sval <= 32'sd0);
+    wire        sv         = sv_r;
+    wire        out_off_ok = (sval_r[31:7] == {25{sval_r[7]}});                         // [-128, 127]
+    wire        in_off_ok  = out_off_ok || (sval_r == 32'd128);                         // [-128, 128]
+    wire        mult_ok    = !sval_r[31];                                               // [0, 2^31 - 1]
+    wire        shift_ok   = (sval_r == 32'd0) || ((&sval_r[31:5]) && (|sval_r[4:0]));  // [-31, 0]
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -166,23 +185,23 @@ module ln_engine (
             mq_b_hi_r[0] <= 21'd0;
             mq_b_hi_r[1] <= 21'd0;
         end else if (sv) begin
-            if (set_idx_i[31:3] == 29'd1) begin
-                case (set_idx_i[1:0])
-                    2'd0:    mq_k_lo_r[set_idx_i[2]] <= set_val_i;
-                    2'd1:    mq_k_hi_r[set_idx_i[2]] <= set_val_i[10:0];
-                    2'd2:    mq_b_lo_r[set_idx_i[2]] <= set_val_i;
-                    default: mq_b_hi_r[set_idx_i[2]] <= set_val_i[20:0];
+            if (sidx_r[31:3] == 29'd1) begin
+                case (sidx_r[1:0])
+                    2'd0:    mq_k_lo_r[sidx_r[2]] <= sval_r;
+                    2'd1:    mq_k_hi_r[sidx_r[2]] <= sval_r[10:0];
+                    2'd2:    mq_b_lo_r[sidx_r[2]] <= sval_r;
+                    default: mq_b_hi_r[sidx_r[2]] <= sval_r[20:0];
                 endcase
-            end else if (set_idx_i[31:3] == 29'd0) begin
-                case (set_idx_i[2:0])
-                    3'd0: in1_addr_r   <= set_val_i;
-                    3'd1: in2_addr_r   <= set_val_i;
-                    3'd2: out_addr_r   <= set_val_i;
-                    3'd3: gamma_addr_r <= set_val_i;
-                    3'd4: beta_addr_r  <= set_val_i;
-                    3'd5: rows_r       <= set_val_i;
-                    3'd6: cols_r       <= set_val_i;
-                    default: flags_r   <= set_val_i;
+            end else if (sidx_r[31:3] == 29'd0) begin
+                case (sidx_r[2:0])
+                    3'd0: in1_addr_r   <= sval_r;
+                    3'd1: in2_addr_r   <= sval_r;
+                    3'd2: out_addr_r   <= sval_r;
+                    3'd3: gamma_addr_r <= sval_r;
+                    3'd4: beta_addr_r  <= sval_r;
+                    3'd5: rows_r       <= sval_r;
+                    3'd6: cols_r       <= sval_r;
+                    default: flags_r   <= sval_r;
                 endcase
             end else if (q_sel) begin
                 case (q_field)
@@ -199,10 +218,10 @@ module ln_engine (
     always @(posedge clk) begin
         if (sv && q_sel) begin
             case (q_field)
-                4'd0:             off1_r[q_op] <= set_val_i[8:0];
-                4'd1:             off2_r[q_op] <= set_val_i[8:0];
-                4'd2:             offo_r[q_op] <= set_val_i[7:0];
-                4'd3, 4'd5, 4'd7: mult_r[q_slot] <= set_val_i[30:0];
+                4'd0:             off1_r[q_op] <= sval_r[8:0];
+                4'd1:             off2_r[q_op] <= sval_r[8:0];
+                4'd2:             offo_r[q_op] <= sval_r[7:0];
+                4'd3, 4'd5, 4'd7: mult_r[q_slot] <= sval_r[30:0];
                 default: begin
                     rsh_r[q_slot]  <= neg_val[4:0];
                     mask_r[q_slot] <= ~(31'h7FFF_FFFF << neg_val[4:0]);

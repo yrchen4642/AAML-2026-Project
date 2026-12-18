@@ -46,6 +46,7 @@ module EX_MEM_Reg (
     ,input  [31:0] inst_i        // lsu.v's CSR-alias decode reads this
     ,input  [31:0] rb_data_i     // store data, pre-rotation
     ,input         mem_cacheable_i
+    ,input         mem_fast_elig_i
 
     ,output        pc_valid_o
     ,output        is_impl_o
@@ -63,6 +64,7 @@ module EX_MEM_Reg (
     ,output [31:0] inst_o
     ,output [31:0] rb_data_o
     ,output        mem_cacheable_o
+    ,output        mem_fast_elig_o
 );
 
 PipelineRegister #(.WIDTH( 1)) r_pc_valid   (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_valid_i),    .data_o(pc_valid_o));
@@ -81,5 +83,6 @@ PipelineRegister #(.WIDTH(32)) r_mem_dwr    (.clk(clk), .rst_n(rst_n), .clear(cl
 PipelineRegister #(.WIDTH(32)) r_inst       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(inst_i),        .data_o(inst_o));
 PipelineRegister #(.WIDTH(32)) r_rb_data    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(rb_data_i),     .data_o(rb_data_o));
 PipelineRegister #(.WIDTH( 1)) r_mem_cacheable (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(mem_cacheable_i), .data_o(mem_cacheable_o));
+PipelineRegister #(.WIDTH( 1)) r_mem_fast_elig (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(mem_fast_elig_i), .data_o(mem_fast_elig_o));
 
 endmodule

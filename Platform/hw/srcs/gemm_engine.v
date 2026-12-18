@@ -181,9 +181,9 @@ module gemm_engine #(
     reg                 pf_en_r;            // 這次 RUN 要 prefetch
     reg [31:0]          pf_addr_r;          // 下一次 prefetch 讀的 address
     reg [17:0]          pf_left_r;          // 還沒發出去的 bytes
-    reg                 pf_busy_r;          // 一次 prefetch（最多 512 bytes）正在讀
-    reg [ 7:0]          pf_beats_r;         // 這次讀的 beats
-    reg [ 7:0]          pf_cnt_r;           // 這次已寫進 buffer 的 beats
+    reg                 pf_busy_r;          // 一次 prefetch 正在讀（token 期間最多 1024B，B 讀完後一次讀完剩下的）
+    reg [15:0]          pf_beats_r;         // 這次讀的 beats（最多 32768）
+    reg [15:0]          pf_cnt_r;           // 這次已寫進 buffer 的 beats
     reg [31:0]          pf_req_addr_r;      // 這次 RUN prefetch 的 tile
     reg [ 8:0]          pf_req_m_r;
     reg                 pf_valid_r;         // 另一個 bank 放著 (pf_have_addr_r, pf_have_m_r, pf_have_k_r) 的 A
@@ -246,17 +246,18 @@ module gemm_engine #(
     wire        wr_fail = wr_busy_r && wr_done && wr_err;
     wire        abort   = abort_r || ld_fail || wr_fail || pf_fail;
 
-    // B 優先：要讀 B 的時候不開始 prefetch；prefetch 正在讀時 B 等它讀完
-    wire        ld_want = (ld_n_r != n_r) && (ld_n_r <= cp_n_r + 13'd1);
-    wire        ld_go   = in_tok && !abort && !ld_busy_r && !pf_busy_r && ld_want;
-    wire        pf_go   = in_tok && !abort && pf_en_r && (pf_left_r != 18'd0) && !pf_busy_r && !ld_busy_r && !ld_want;
-    wire [ 9:0] pf_chunk = (pf_left_r > 18'd512) ? 10'd512 : pf_left_r[9:0];
+    // B 優先：要讀 B 的時候不開始 prefetch；B 全部讀完（ld_n_r == n_r）後一次把剩下全部 prefetch 交給 4-outstanding AXI
+    wire        ld_want  = (ld_n_r != n_r) && (ld_n_r <= cp_n_r + 13'd1);
+    wire        ld_go    = in_tok && !abort && !ld_busy_r && !pf_busy_r && ld_want;
+    wire        pf_go    = in_tok && !abort && pf_en_r && (pf_left_r != 18'd0) && !pf_busy_r && !ld_busy_r && !ld_want;
+    wire [17:0] pf_chunk = (ld_n_r == n_r) ? pf_left_r :
+                           ((pf_left_r > 18'd1024) ? 18'd1024 : pf_left_r);
 
     wire        rd_start = in_a_start || in_bias_start || ld_go || pf_go;
     wire [31:0] rd_addr  = in_bias_start ? bias_addr_r : (in_a_start ? a_addr_r : (pf_go ? pf_addr_r : b_addr_r));
     wire [ 9:0] bias_n   = bias_vec_r ? n_r[9:0] : {1'b0, m_r};          // bias 的 words：N 或 M
     wire [17:0] rd_bytes = in_bias_start ? {6'd0, bias_n, 2'b00} :
-                           (in_a_start ? a_bytes_r : (pf_go ? {8'd0, pf_chunk} : {6'd0, k4_r}));
+                           (in_a_start ? a_bytes_r : (pf_go ? pf_chunk : {6'd0, k4_r}));
 
     // 下游每個 cycle 都能收（寫進 buffer），所以 beat_ready 接 1。
     /* verilator lint_off PINCONNECTEMPTY */
@@ -285,17 +286,26 @@ module gemm_engine #(
     /* verilator lint_on PINCONNECTEMPTY */
 
     // R channel 的資料先進一級 register，RDATA 直接進 flip-flop，再寫進 buffer。
+    // v3 Opt J：為 A0 / A1 / B / bias 各自複製一組 beat_d register，避免單組 FF 跨晶片驅動 96 顆 BRAM。
     reg        beat_v_r;
-    reg [31:0] beat_d_r;
+    (* equivalent_register_removal = "no" *) (* max_fanout = 8 *) reg [31:0] beat_d_a0_r;
+    (* equivalent_register_removal = "no" *) (* max_fanout = 8 *) reg [31:0] beat_d_a1_r;
+    (* equivalent_register_removal = "no" *) (* max_fanout = 8 *) reg [31:0] beat_d_b_r;
+    (* equivalent_register_removal = "no" *)                      reg [31:0] beat_d_bias_r;
 
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+        if (!rst_n)
             beat_v_r <= 1'b0;
-            beat_d_r <= 32'd0;
-        end else begin
+        else
             beat_v_r <= beat_valid;
-            if (beat_valid)
-                beat_d_r <= beat_data;
+    end
+
+    always @(posedge clk) begin
+        if (beat_valid) begin
+            beat_d_a0_r   <= beat_data;
+            beat_d_a1_r   <= beat_data;
+            beat_d_b_r    <= beat_data;
+            beat_d_bias_r <= beat_data;
         end
     end
 
@@ -480,7 +490,7 @@ module gemm_engine #(
         .wr_en_i    (bank_r ? pf_wr_en : a_wr_en),
         .wr_addr_i  (bank_r ? pw_entry_r : w_entry_r),
         .wr_slot_i  (bank_r ? pw_slot_r : w_slot_r),
-        .wr_data_i  (beat_d_r),
+        .wr_data_i  (beat_d_a0_r),
         .rd_addr_i  (r_entry_r),
         .rd_data_o  (a_entry0),
         .rd2_addr_i (a_rd2_addr),
@@ -496,7 +506,7 @@ module gemm_engine #(
         .wr_en_i    (bank_r ? a_wr_en : pf_wr_en),
         .wr_addr_i  (bank_r ? w_entry_r : pw_entry_r),
         .wr_slot_i  (bank_r ? w_slot_r : pw_slot_r),
-        .wr_data_i  (beat_d_r),
+        .wr_data_i  (beat_d_a1_r),
         .rd_addr_i  (r_entry_r),
         .rd_data_o  (a_entry1),
         .rd2_addr_i (a_rd2_addr),
@@ -516,7 +526,7 @@ module gemm_engine #(
         .wr_en_i   (b_wr_en),
         .wr_addr_i ({ld_n_r[0], w_entry_r[B_AW-1:0]}),
         .wr_slot_i (w_slot_r),
-        .wr_data_i (beat_d_r),
+        .wr_data_i (beat_d_b_r),
         .rd_addr_i ({cp_n_r[0], r_e_r[B_AW-1:0]}),
         .rd_data_o (b_entry),
         .rd2_addr_i ({(B_AW + 1){1'b0}}),
@@ -579,7 +589,7 @@ module gemm_engine #(
 
     always @(posedge clk) begin
         if (bias_wr_en)
-            bias_mem[bias_w_r[8:0]] <= beat_d_r;
+            bias_mem[bias_w_r[8:0]] <= beat_d_bias_r;
     end
 
     always @(posedge clk or negedge rst_n) begin
@@ -746,8 +756,8 @@ module gemm_engine #(
             pf_addr_r <= 32'd0;
             pf_left_r <= 18'd0;
             pf_busy_r <= 1'b0;
-            pf_beats_r <= 8'd0;
-            pf_cnt_r  <= 8'd0;
+            pf_beats_r <= 16'd0;
+            pf_cnt_r  <= 16'd0;
         end else if (cmd_fire) begin
             ld_n_r    <= 13'd0;
             cp_n_r    <= 13'd0;
@@ -763,20 +773,20 @@ module gemm_engine #(
             pf_addr_r <= cmd_pf_addr_i;
             pf_left_r <= cmd_pf_en_i ? pf_bytes_calc[17:0] : 18'd0;
             pf_busy_r <= 1'b0;
-            pf_cnt_r  <= 8'd0;
+            pf_cnt_r  <= 16'd0;
         end else begin
             if (ld_fail || wr_fail || pf_fail)
                 abort_r <= 1'b1;
 
             if (pf_go) begin
                 pf_busy_r  <= 1'b1;
-                pf_beats_r <= pf_chunk[9:2];
-                pf_cnt_r   <= 8'd0;
-                pf_left_r  <= pf_left_r - {8'd0, pf_chunk};
-                pf_addr_r  <= pf_addr_r + {22'd0, pf_chunk};
+                pf_beats_r <= pf_chunk[17:2];
+                pf_cnt_r   <= 16'd0;
+                pf_left_r  <= pf_left_r - pf_chunk;
+                pf_addr_r  <= pf_addr_r + {14'd0, pf_chunk};
             end else begin
                 if (pf_wr_en)
-                    pf_cnt_r <= pf_cnt_r + 8'd1;
+                    pf_cnt_r <= pf_cnt_r + 16'd1;
                 if (pf_fail || pf_ok)
                     pf_busy_r <= 1'b0;
             end

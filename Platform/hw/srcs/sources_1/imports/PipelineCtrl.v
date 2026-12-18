@@ -223,6 +223,10 @@ assign WB_clear = 1'b0;
 // squashes it from ever becoming a real instruction, and the frontend's
 // own ibuf_flush_o (driven by the same redirect_valid_o that carries this
 // RAS pulse) discards the rest of the buffer's wrong-path contents anyway.
-assign req_inst_o = inst_rdy_i & ID_en & ~redirect_flush;
+// v3 Opt J: omit ~redirect_flush here too (same reasoning as ras_redirect_valid_i
+// above: ID_clear squashes any wrong-path entry this cycle, and CPU.v flushes
+// Inst_buf on the next cycle while gating inst_rdy_i = 0). Breaks the 22-level
+// WB -> EX -> Branch -> redirect_flush -> Inst_buf CE path (-1.387ns @ 90 MHz).
+assign req_inst_o = inst_rdy_i & ~admit_stall;
 
 endmodule
