@@ -26,6 +26,7 @@
 | v3 Opt F + Opt G | Opt F：bias 照 vector 索引，V FC 直接寫出 Vᵀ；Opt G：算的時候先把下一個 A tile 讀進另一個 A bank（funct7 = 8） | 0.030G | 0.020G | 0.010G | 上板 5/5 PASS（`hw-v3` `e8efc18`，firmware 是 `integration-v3` `e79f7aa`），完整 SoC post-route（60 MHz）WNS +0.228 ns |
 | v3 Opt H + Opt I | Opt H：CPU 一條指令 clean / inval 一整段（custom-1），D-cache 一個 cycle 掃一個 set；Opt I：LayerNorm 每一列的 MEAN、VAR 在 NPU 量化，CPU 只補判斷不了的列 | 0.025G | 0.017G | 0.008G | 上板 5/5 PASS（`hw-v3` `31abf31`，firmware 是 `integration-v3` `eddfcf5`），完整 SoC post-route（60 MHz）WNS +0.044 ns |
 | v3 Opt J | NPU 改用 AXI 4-outstanding burst 與 full-tail prefetch；CPU 與 NPU 切開 critical path、整理 reset tree，clock 拉到 90 MHz，指令和 driver 不變 | 0.024G | 0.016G | 0.008G | 上板 5/5 PASS（`hw-v3`，90 MHz 每筆 0.270 s、五筆合計 1.374 s），完整 SoC post-route（90 MHz）WNS +0.182 ns |
+| TANH 查表 | software（陳彥儒）：pooler 的 int8 TANH 在 Prepare 用原本的 reference 把 256 種輸入算成一張表，Eval 只查表 | 0.0237G | 0.016G | 0.008G | 上板 5/5 PASS（`integration-v3`，bitstream 和 Opt J 同一份 RTL），五筆合計 1.345 s（同一塊板子上 Opt J 是 1.373 s） |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -911,6 +912,35 @@ profile（sample 0，29.83M）：BATCH_MATMUL 7.28M → 1.65M，FULLY_CONNECTED 
 - 每一筆：26.64M（295 ms）、24.06M（267 ms）、24.18M（268 ms）、24.33M（270 ms）、24.50M（272 ms），五筆合計 123.71M cycles（1,374 ms）。
 - 即使時脈從 60 MHz 拉到 90 MHz（DDR 延遲換算成 CPU cycle 增加 1.5 倍）且 `dcache_pro` 多 1 cycle `LOOKUP`，4-outstanding burst 仍讓每筆 cycles 再降 0.85M。
 - profile（sample 0，24.21M，268 ms）：FULLY_CONNECTED 14.37M（59.3%，其中 NPU `compute` 10.02M、`load_a` 4.78M → 3.31M、`load_b` 0.56M、`write_c` 0.06M）、ADD（17 組 LN_NPU）5.03M（20.7%，`ln.run` 3.41M、`ln.rows` 0.86M）、MUL 1.92M（7.9%，`sm.run` 0.66M）、BATCH_MATMUL 1.51M（6.2%，`bmm.run` 1.21M）、TANH 0.50M、GATHER 0.39M。
+
+## TANH 查表（software，陳彥儒）
+
+**改了什麼：** 新增 `Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/tanh.cc`，是 TFLM 原檔加三處：
+
+- `OpData` 多一張 `int8_t lut[256]`（`TanhInit` 用 `sizeof(OpData)` 配 persistent buffer，所以不用另外配）。
+- `TanhPrepare` 算完原本的參數後，把 −128…127 排成一個 256 個元素的陣列，用原本的 `reference_integer_ops::Tanh` 和同一組參數算一次，結果寫進表：`lut[k]` 就是輸入 `k − 128` 的輸出。
+- `TanhEval` 的 int8 分支改成 `out[i] = lut[in[i] + 128]`。
+
+**為什麼結果一樣：** int8 TANH 每個元素的輸出只取決於它自己的值和 Prepare 算好的參數。表的每一格都是原本的函數在同一組參數下算出來的，所以對任何輸入都和 reference 逐 bit 相同。建表在 Prepare，不計時（README 的「Extra work in `Prepare`」有寫）。
+
+**為什麼：** Opt J 的 profile 裡 TANH（op 356，pooler，1 × 512）每筆 0.50M：每個元素都跑一次 gemmlowp 的定點 tanh，約 1,000 cycles。
+
+**驗證（2026-12-19，host model，`HOST_DEFINES=-DNPU_SW_EMU=1`，和 optJ 原版比）：**
+
+- golden 5/5，logits 每個 bit 都一樣。
+- 400 筆隨機輸入（seed 1、7）每個 bit 都一樣。
+- `--dump` 比每個 op 的輸出：12 筆隨機輸入（seed 3）4,308/4,308、golden sample 4 359/359 都一樣，TANH 那一層的 512 個值也一樣。
+
+**上板（2026-12-19，陳彥儒的板子，90 MHz）：** bitstream 是從 optJ（`074583b`）乾淨 clone 重新 build 的，WNS +0.182 ns、WHS +0.007 ns，和 Opt J 一樣。同一塊板子、同一份 bitstream 前後比，選單 `t` 五筆都 PASS：
+
+| | optJ | optJ + TANH 查表 | 差 |
+|---|---|---|---|
+| sample 0 | 26,603,518 | 26,108,358 | −0.50M |
+| sample 1–4 平均 | 24,241,796 | 23,741,406 | −0.50M（−2.1%） |
+| 五筆合計 | 123,570,700（1,373 ms） | 121,073,983（1,345 ms） | −2.50M（−2.0%，−28 ms） |
+
+- 劉冠璘的板子上 optJ 五筆是 123.71M（1,374 ms），兩塊板子差約 0.1%。
+- profile（sample 0，先跑 `t` 再 profile，23.73M）：TANH 0.50M → 13,352 cycles；FULLY_CONNECTED 14.37M（60.5%）、ADD（LN）5.01M（21.1%）、MUL 1.93M（8.1%）、BATCH_MATMUL 1.51M（6.3%）、GATHER 0.38M（1.6%）。
 
 ---
 

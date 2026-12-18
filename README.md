@@ -66,7 +66,12 @@ Seven patched kernels (`ADD`, `SUB`, `MUL`, `SQUARED_DIFFERENCE`, `RSQRT`,
 `MEAN`, `SOFTMAX`) first run the stock TFLM `Prepare`, then copy the
 quantization parameters it computed (offsets, multipliers, shifts, activation
 range) into a per-node table for the fusion code (`aaml_fusion_register_*` in
-`Platform/sw/project/fusion.cc`). Nothing else is done in `Prepare`: no weight
+`Platform/sw/project/fusion.cc`). The patched `TANH` kernel
+(`Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/tanh.cc`) also builds
+a 256-entry int8 table in `Prepare`: it runs the stock
+`reference_integer_ops::Tanh` once on all 256 int8 input values with the same
+parameters, and `Eval` looks each element up, so the output is bit-identical to
+the reference for any input. Nothing else is done in `Prepare`: no weight
 pre-packing and no extra tensors, and the `FULLY_CONNECTED` and `BATCH_MATMUL`
 `Prepare` are unchanged. The fusion plan (which op chains are fused, and the
 constant-score check above) is built in the first `Eval` call, so its cost is
