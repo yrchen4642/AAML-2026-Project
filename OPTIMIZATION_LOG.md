@@ -24,6 +24,7 @@
 | v3 Opt E | attention 的 softmax 搬進 NPU（funct7 = 4）：MUL、mask ADD、ADD 疊成的 LUT 和 softmax 一起算，結果直接寫成下一個 BMM 的排列 | 0.038G | 0.028G | 0.010G | 上板 5/5 PASS（`hw-v3` `05d03dd`，firmware 是 `integration-v3` `23c4c36`），完整 SoC post-route（60 MHz）WNS +0.245 ns |
 | v3 Opt F + Opt G | Opt F：bias 照 vector 索引，V FC 直接寫出 Vᵀ；Opt G：算的時候先把下一個 A tile 讀進另一個 A bank（funct7 = 8） | 0.030G | 0.020G | 0.010G | 上板 5/5 PASS（`hw-v3` `e8efc18`，firmware 是 `integration-v3` `e79f7aa`），完整 SoC post-route（60 MHz）WNS +0.228 ns |
 | v3 Opt H + Opt I | Opt H：CPU 一條指令 clean / inval 一整段（custom-1），D-cache 一個 cycle 掃一個 set；Opt I：LayerNorm 每一列的 MEAN、VAR 在 NPU 量化，CPU 只補判斷不了的列 | 0.025G | 0.017G | 0.008G | 上板 5/5 PASS（`hw-v3` `31abf31`，firmware 是 `integration-v3` `eddfcf5`），完整 SoC post-route（60 MHz）WNS +0.044 ns |
+| v3 Opt J | NPU 改用 AXI 4-outstanding burst 與 full-tail prefetch；CPU 與 NPU 切開 critical path、整理 reset tree，clock 拉到 90 MHz，指令和 driver 不變 | 0.024G | 0.016G | 0.008G | 上板 5/5 PASS（`hw-v3`，90 MHz 每筆 0.270 s、五筆合計 1.374 s），完整 SoC post-route（90 MHz）WNS +0.182 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -840,6 +841,36 @@ profile（sample 0，29.83M）：BATCH_MATMUL 7.28M → 1.65M，FULLY_CONNECTED 
 - Opt H 約 −2.9M：cbo 的 line 數不變，FC 的 cbo 時間 2.02M → 0.14M，LN 的 setup 和 out 0.93M → 0.11M，BMM 和 softmax 一共少 0.22M。
 - Opt I 約 −1.78M：LN 每一列的 CPU 時間 2.42M → 0.64M，3,754 列裡 CPU 只補 269 列。
 - profile（sample 0，24.83M）：FULLY_CONNECTED 15.92M（64%，NPU compute 10.02M、`load_a` 4.78M）、ADD（LN）4.76M、MUL 1.67M、BATCH_MATMUL 1.39M。
+
+## v3 Opt J：AXI 4-outstanding burst 與 90 MHz timing 優化
+
+細節在 `Platform/sw/project/NPU_README.md` 第 26 節。這輪不改 ISA、不改 NPU 指令 interface，現有 `integration-v3` firmware 只要把 `PLATFORM_CLOCK_HZ` 調成相同頻率就能直接跑。
+
+- **NPU（`axi_read_engine.v`、`axi_write_engine.v`、`gemm_engine.v`、`dot_array.v`、`ln_engine.v`、`NPU.v`）：**
+  - `axi_read_engine` 和 `axi_write_engine` 從單筆阻塞改成最多 4 筆 outstanding AXI4 burst，gemm、LN、softmax 三個引擎共用這項改動。`gemm_engine` 的 prefetch 在 token 進行中每次發 1,024 bytes，最後一個 token 讀完 B 後把剩下的 prefetch 一次送完。
+  - `NPU.v` 把 `a_chunks` 與 `pf_chunks` 的乘法範圍檢查延遲 1 cycle 到 `STATE_CHECK`。`dot_array.v` 複製 S1 控制與 offset register，`gemm_engine.v` 複製 4 份 BRAM 寫入資料 register，`ln_engine.v` 在 `LN_SET` 輸入端補 1 個 register 並簡化範圍比較。
+- **CPU（19 個 RTL 檔，分四輪收斂 90 MHz timing，不改 ISA、memory map 與 AXI interface）：**
+  - Opt J2（12 檔）：`Register.v` 改成 posedge 寫入加 WB 到 ID 的 bypass；`DIV_Reg.v` 移除約 6,405 個資料 register 的 async reset，`SRTDivider.v` 進出端各補 1 個 register；`ALU.v`、`ALU_top.v`、`BranchUnit.v` 共用加減法與 33-bit 比較鏈；`Exec.v`、`EX_MEM_Reg.v`、`MEM.v` 預先算好 `mem_fast_elig`；`Backend_top.v` 停用 combinational 的 `mem_confirmed_hit_i`；`CPU.v` 把 Backend 到 Frontend 的 redirect、invalidate、resolve 延遲 1 cycle 並用 `~fe_redirect_valid_r` 擋住 `inst_rdy_i`；`tag_block19bx256.v` 輸出端加 1 個 register。第一輪 90 MHz post-route：NPU 內 0 violation，CPU WNS −1.387 ns（2,499 endpoints）。
+  - Opt J3（5 檔）：`PipelineCtrl.v` 的 `req_inst_o` 拿掉 `~redirect_flush`，`lB_queue.v` 的 `accept` 改成 `~full` 並把 `ram_q` 寫入從 async reset 分開；`dcache_pro.v` 新增 `LOOKUP` 與 `CL_RD` 兩個 state 把 LUTRAM 讀取與 tag、`cbo range` 比對拆成 2 個 cycle，`cpu_data_o` 改用 registered `data_o_sel`；`CPU.v` 兩側改用 2 個串聯的同步 reset register，`NPU.v` top 與三個子引擎各加 1 個同步 reset register（`cpu_psr` 扇出從 785 降到 6）。第二輪 90 MHz post-route：WNS −0.343 ns（229 endpoints，全在 `m_RAS/stack_reg`）。
+  - Opt J4（3 檔）：`RAS.v` 把 256 個 `stack` register 寫入條件改為 `en & ~hold & is_call`（`sp` 仍看 `fire = en & ~clear`，行為完全一致）；`Exec.v` 讓單 cycle 的 `BranchUnit` 直接吃 `current_fwd_data1/2`，並從 9 組純資料 register 移除多餘的 `clear`；`ID_Reg.v` 移除 `reg_pc`、`reg_pc4` 的 `clear`。第三輪 90 MHz post-route：WNS −0.084 ns（50 endpoints：46 個在 `m_DSP_Multiplier`，4 個在 `EX_clear → reg_is_npu`）。
+  - Opt J5（4 檔）：`DSP_Multiplier.v` 改成 3 個 stage 的管線化 33 × 33 乘法器（4 顆並行 DSP48E1、datapath 不接 async reset，仍用 4 顆 DSP）；`BranchUnit.v` 化簡 7-input case；`ForwardUnit.v` 改輸出獨立的 1-bit `EX_fwd*_mem` / `EX_fwd*_wb` 並限制 `max_fanout = 16`；`Exec.v` 再移除 15 個已由 `pc_valid_o` 保護的非 hazard register 的 `clear`。
+- **驗證（2026-12-18）：**
+  - Verilator `--lint-only`（`NPU` 與 `CPU`）：0 新增 warning。
+  - NPU：`NPU_tb` 683 次 RUN（含同步 reset 重測 prefetch 93 次 RUN）、`ln_tb` 171 case、`sm_tb` 132 case、`axi_read_engine_tb` 1,154 runs（測 slave depth 1 與 4）、`axi_write_engine_tb` 204 runs、`dot_array_tb`（P = 4、32、64、128）、`requant_unit_tb` 590,400 outputs 全部 PASS。`npu_out4_tb` 模擬外部 DDR 延遲時，FFN down tile 在 60 MHz 少 17.5%、100 MHz 少 24.6%，`load_a` bus 效率 99.9%。
+  - CPU：`DSP_Multiplier` 單元測試 21,024 筆（4 種 opcode × 256 組極端邊界值 + 20,000 筆隨機）PASS；全 CPU 隨機差異測試 `cpu_diff_tb.v` 12 個 seed × 300 blocks 對比 `HEAD` 原版 CPU 結果 12/12 PASS（x1–x31、DRAM、MMIO log 每個 bit 一致）；`cbo_range_tb` 對比 `e8efc18` 全數 PASS。
+- **合成（90 MHz post-route，2026-12-18，`make prog`）：** WNS **+0.182 ns**（0 / 173,600 failing endpoints）、WHS **+0.007 ns**（`clk_out2` 為 +0.086 ns，0 violation）。整個 SoC 46,801 LUT（73.8%，比 60 MHz Opt H + I 少 998 LUT）、44,405 FF（35.0%）、115 BRAM（85.2%）、202 DSP（84.2%）；其中 NPU 18,731 LUT、14,564 FF、80 RAMB36 + 32 RAMB18、198 DSP。
+
+**上板（2026-12-18，90 MHz）：** `l → a` 全部 PASS（CPU 16/16、NPU interface v8 全部 PASS），選單 `t` 五筆 Golden Test 全部 PASS，logits 與 60 MHz Opt H + I 一致。
+
+| | Opt H + I（60 MHz） | Opt J（90 MHz） | 差 |
+|---|---|---|---|
+| sample 0 | 27.22M（0.454 s） | 26.64M（0.295 s） | −0.58M（−35.0% 時間） |
+| sample 1–4 平均 | 25.12M（0.419 s） | 24.27M（0.270 s） | −0.85M（−35.6% 時間） |
+| 五筆合計 | 2,128 ms | 1,374 ms | −754 ms（−35.4%） |
+
+- 每一筆：26.64M（295 ms）、24.06M（267 ms）、24.18M（268 ms）、24.33M（270 ms）、24.50M（272 ms），五筆合計 123.71M cycles（1,374 ms）。
+- 即使時脈從 60 MHz 拉到 90 MHz（DDR 延遲換算成 CPU cycle 增加 1.5 倍）且 `dcache_pro` 多 1 cycle `LOOKUP`，4-outstanding burst 仍讓每筆 cycles 再降 0.85M。
+- profile（sample 0，24.21M，268 ms）：FULLY_CONNECTED 14.37M（59.3%，其中 NPU `compute` 10.02M、`load_a` 4.78M → 3.31M、`load_b` 0.56M、`write_c` 0.06M）、ADD（17 組 LN_NPU）5.03M（20.7%，`ln.run` 3.41M、`ln.rows` 0.86M）、MUL 1.92M（7.9%，`sm.run` 0.66M）、BATCH_MATMUL 1.51M（6.2%，`bmm.run` 1.21M）、TANH 0.50M、GATHER 0.39M。
 
 ---
 

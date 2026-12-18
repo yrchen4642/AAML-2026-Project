@@ -39,13 +39,13 @@ row, so the result does not depend on Q or K.
 - Details: `Platform/sw/project/NPU_README.md` section 16. Switch:
   `APP_DEFINES += -DAAML_NO_CONST_ATTN`.
 
-### Clock: 60 MHz
-`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h` is set to 60 MHz
-(changed only through this setting, as the spec allows). With the v3 NPU
-(128 MACs per cycle) the full SoC misses timing at 65 MHz: the failing path is
-inside the CPU (D-cache hit -> stall -> instruction buffer), not in the NPU.
-At 60 MHz the post-route WNS is +0.103 ns with v3 Opt B, +0.246 ns with
-v3 Opt D, +0.245 ns with v3 Opt E, +0.228 ns with v3 Opt G and +0.044 ns with
-the current design (v3 Opt I). The worst path is again that CPU path; the
-cbo range instruction of v3 Opt H added one decode on it. Details:
-`Platform/sw/project/NPU_README.md` sections 18–25.
+### Clock: 90 MHz
+`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h` is set to 90 MHz
+(changed only through this setting, in 5 MHz increments as the spec allows).
+In v3 Opt J, internal CPU and NPU critical paths were pipelined and reset
+fanout was localized (without changing the ISA, memory map, AXI interfaces,
+`build_SoC.tcl`, or `.xdc`), raising the full-SoC post-route frequency from
+60 MHz to 90 MHz with WNS = +0.182 ns and WHS = +0.007 ns (0 failing endpoints).
+Combined with 4-outstanding AXI4 bursts and full-tail prefetch, average
+inference time drops to 0.270 s (24.27M cycles, 5-sample total 1,374 ms,
+5/5 golden PASS). Details: `Platform/sw/project/NPU_README.md` sections 18–26.
