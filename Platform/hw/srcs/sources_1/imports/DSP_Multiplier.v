@@ -29,27 +29,62 @@ module DSP_Multiplier (
     wire signed [32:0] a = {unsigned_a ? 1'b0 : multiplicand[31], multiplicand};
     wire signed [32:0] b = {unsigned_b ? 1'b0 : multiplier[31],   multiplier};
 
-    // dsp_p IS the EX/MEM pipeline register for multiplies.
-    //
-    // The multiply array now sits in the EX cycle, between the forwarding
-    // muxes and this register, instead of after it. That is what lets Exec.v
-    // report done at start: the product is guaranteed to be in dsp_p on the
-    // next cycle, where Backend_top.v's MEM slot picks it up. Vivado absorbs
-    // this into the DSP48's own P register, so it costs no fabric flops.
-    (* use_dsp = "yes" *) reg signed [65:0] dsp_p;
-    reg high;
+    // v3 Opt J: 3-stage pipelined 33x33 signed multiply using 4 parallel
+    // single-DSP48E1 partial products (no PCIN cascade, no async reset on
+    // datapath flops) to cut the 9.74ns Forward -> DSP48E1 path (-0.071ns @ 90 MHz)
+    // down to ~3.5ns while keeping exact 4-DSP usage and bit-exact results.
+    reg signed [32:0] a_r, b_r;
+    reg               s1_valid, s1_high;
+    reg               s2_valid, s2_high;
+    reg               high;
 
+    wire [16:0]       a_lo = a_r[16:0];
+    wire signed [15:0] a_hi = a_r[32:17];
+    wire [16:0]       b_lo = b_r[16:0];
+    wire signed [15:0] b_hi = b_r[32:17];
+
+    (* use_dsp = "yes" *) reg signed [35:0] p_ll_r;
+    (* use_dsp = "yes" *) reg signed [33:0] p_hl_r;
+    (* use_dsp = "yes" *) reg signed [33:0] p_lh_r;
+    (* use_dsp = "yes" *) reg signed [31:0] p_hh_r;
+    reg signed [65:0] dsp_p;
+
+    // Control pipeline (async reset)
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            dsp_p    <= 66'sd0;
+            s1_valid <= 1'b0;
+            s1_high  <= 1'b0;
+            s2_valid <= 1'b0;
+            s2_high  <= 1'b0;
             high     <= 1'b0;
             MUL_done <= 1'b0;
-        end else if (start) begin
-            dsp_p    <= a * b;
-            high     <= (MUL_DIV_ctrl != MUL);
-            MUL_done <= 1'b1;
         end else begin
-            MUL_done <= 1'b0;
+            s1_valid <= start;
+            if (start)
+                s1_high <= (MUL_DIV_ctrl != MUL);
+            s2_valid <= s1_valid;
+            s2_high  <= s1_high;
+            MUL_done <= s2_valid;
+            if (s2_valid)
+                high <= s2_high;
+        end
+    end
+
+    // Datapath pipeline (no async reset so Vivado absorbs AREG/BREG/PREG in DSP48E1)
+    always @(posedge clk) begin
+        if (start) begin
+            a_r <= a;
+            b_r <= b;
+        end
+        p_ll_r <= $signed({1'b0, a_lo}) * $signed({1'b0, b_lo});
+        p_hl_r <= a_hi * $signed({1'b0, b_lo});
+        p_lh_r <= $signed({1'b0, a_lo}) * b_hi;
+        p_hh_r <= a_hi * b_hi;
+        if (s2_valid) begin
+            dsp_p <= {{30{p_ll_r[35]}}, p_ll_r}
+                   + ({{32{p_hl_r[33]}}, p_hl_r} <<< 17)
+                   + ({{32{p_lh_r[33]}}, p_lh_r} <<< 17)
+                   + ({{34{p_hh_r[31]}}, p_hh_r} <<< 34);
         end
     end
 

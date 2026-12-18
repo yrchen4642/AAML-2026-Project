@@ -14,10 +14,13 @@ module Register #(parameter sp_init = 65536) (
 );
     reg [31:0] regs [0:31];
     
-    assign rd_data1_o = regs[rs1];
-    assign rd_data2_o = regs[rs2];
+    // v3 Opt J: posedge write with WB->ID bypass replaces negedge write,
+    // doubling both setup and reset-recovery timing budgets while staying
+    // cycle-for-cycle identical at every posedge clk.
+    assign rd_data1_o = (wr_en && (rd != 5'd0) && (rd == rs1)) ? data_i : regs[rs1];
+    assign rd_data2_o = (wr_en && (rd != 5'd0) && (rd == rs2)) ? data_i : regs[rs2];
 
-    always @(negedge clk, negedge rst_n) begin
+    always @(posedge clk or negedge rst_n) begin
         if(~rst_n) begin
             regs[0] <= 0; regs[1] <= 0; regs[2] <= sp_init; regs[3] <= 0;
             regs[4] <= 0; regs[5] <= 0; regs[6] <= 0; regs[7] <= 0;
@@ -28,8 +31,8 @@ module Register #(parameter sp_init = 65536) (
             regs[24] <= 0; regs[25] <= 0; regs[26] <= 0; regs[27] <= 0;
             regs[28] <= 0; regs[29] <= 0; regs[30] <= 0; regs[31] <= 0;
         end
-        else if(wr_en)
-            regs[rd] <= (rd == 0) ? 0 : data_i;
+        else if(wr_en && (rd != 5'd0))
+            regs[rd] <= data_i;
     end
 
 endmodule

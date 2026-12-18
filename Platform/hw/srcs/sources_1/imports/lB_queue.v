@@ -33,7 +33,9 @@ reg [CNT_WIDTH-1:0] count;
 
 wire empty = (count == 0);
 wire full  = (count == DEPTH);
-wire accept = ~full | pop_i;
+// v3 Opt J: decouple push enable from pop_i (Fetch_ctrl already stops at
+// almost_full = DEPTH - 2) so req_inst_o never drives the 1,040-bit ram_q CE.
+wire accept = ~full;
 wire valid  = ~empty;
 
 integer i;
@@ -43,31 +45,37 @@ assign is_full = full;
 assign is_empty = empty;
 assign count_o = count;
 
+// Separate ram_q write from async reset/flush so Vivado maps ram_q cleanly
+// without 1,040 async-reset FFs or high-fanout CE paths.
+initial begin
+    for (i = 0; i < DEPTH; i = i + 1)
+        ram_q[i] = {DATASIZE{1'b0}};
+end
+
+always @(posedge clk_i) begin
+    if (accept && push_i)
+        ram_q[wr_ptr] <= data_i;
+end
+
 always @(posedge clk_i or negedge rst_n) begin
     if (~rst_n) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
-        for (i = 0; i < DEPTH; i = i + 1) begin
-            ram_q[i] <= 0;
-        end
-    end else if (flush_i)begin // flush
-		wr_ptr <= 0;
-		rd_ptr <= 0;
-		count  <= 0;
-	end else begin
-        // Push
+    end else if (flush_i) begin // flush
+        wr_ptr <= 0;
+        rd_ptr <= 0;
+        count  <= 0;
+    end else begin
+        // Push pointer
         if (accept && push_i) begin
-            ram_q[wr_ptr] <= data_i;
             wr_ptr <= (wr_ptr == DEPTH - 1) ? 0 : wr_ptr + 1;
         end
 
-        // Pop
+        // Pop pointer
         if (valid && pop_i) begin
             rd_ptr <= (rd_ptr == DEPTH - 1) ? 0 : rd_ptr + 1;
         end
-		
-
 
         // Count Element
         case ({accept && push_i, valid && pop_i})
@@ -75,7 +83,6 @@ always @(posedge clk_i or negedge rst_n) begin
             2'b01: count <= count - 1;
             default: count <= count;
         endcase
-
     end
 end
 

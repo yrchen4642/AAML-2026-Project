@@ -22,20 +22,17 @@ module ForwardUnit (
     input wire [4:0] WB_rd,
     input wire       WB_reg_wr_en,
 
-    output reg [1:0] EX_fwd_sel1,   // 0 = WB, 1 = regfile, 2 = MEM
-    output reg [1:0] EX_fwd_sel2
+    output wire      EX_fwd1_mem,
+    output wire      EX_fwd1_wb,
+    output wire      EX_fwd2_mem,
+    output wire      EX_fwd2_wb
 );
 
-localparam SEL_WB = 2'd0, SEL_REG = 2'd1, SEL_MEM = 2'd2;
-
-always @(*) begin
-    EX_fwd_sel1 = SEL_REG;
-    if (MEM_reg_wr_en && (MEM_rd != 5'd0) && (MEM_rd == EX_rs1))     EX_fwd_sel1 = SEL_MEM;
-    else if (WB_reg_wr_en && (WB_rd != 5'd0) && (WB_rd == EX_rs1))   EX_fwd_sel1 = SEL_WB;
-
-    EX_fwd_sel2 = SEL_REG;
-    if (MEM_reg_wr_en && (MEM_rd != 5'd0) && (MEM_rd == EX_rs2))     EX_fwd_sel2 = SEL_MEM;
-    else if (WB_reg_wr_en && (WB_rd != 5'd0) && (WB_rd == EX_rs2))   EX_fwd_sel2 = SEL_WB;
-end
+// v3 Opt J: emit independent 1-bit MEM/WB hit flags (priority handled directly
+// inside each 32-bit LUT5 mux in Exec.v) so MEM and WB compares never chain.
+assign EX_fwd1_mem = MEM_reg_wr_en && (MEM_rd != 5'd0) && (MEM_rd == EX_rs1);
+assign EX_fwd1_wb  = WB_reg_wr_en  && (WB_rd  != 5'd0) && (WB_rd  == EX_rs1);
+assign EX_fwd2_mem = MEM_reg_wr_en && (MEM_rd != 5'd0) && (MEM_rd == EX_rs2);
+assign EX_fwd2_wb  = WB_reg_wr_en  && (WB_rd  != 5'd0) && (WB_rd  == EX_rs2);
 
 endmodule
