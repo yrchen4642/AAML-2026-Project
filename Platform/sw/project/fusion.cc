@@ -1187,6 +1187,40 @@ bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
   return false;              // the 11 ops run one by one
 }
 
+// AAML: run_attn's tables depend only on the group's quantization parameters
+// (fixed after Prepare), the constants k1, k2 and the mask row. Each ATTN group
+// keeps its last tables and rebuilds them only when k1, k2 or the mask changes,
+// so the result is the same as rebuilding every time, for any input.
+struct AttnCache {
+  bool used;                         // this slot belongs to a group
+  bool valid;                        // the tables below match k1, k2, c, mask
+  int32_t out;                       // the group's output tensor
+  int8_t k1, k2;
+  int c;                             // length of the mask row
+  int nvals;                         // distinct mask values = tables in luts
+  int8_t mask[kMaxDepth];
+  uint8_t lut_of_col[kMaxDepth];
+  int8_t luts[kMaxMaskValues][256];
+};
+const int kMaxAttnCache = 8;                  // BERT-Medium has 8 ATTN groups
+AttnCache g_attn_cache[kMaxAttnCache + 1];    // zero-filled; the last is scratch
+
+AttnCache& attn_cache_for(int32_t out) {
+  for (int i = 0; i < kMaxAttnCache; ++i) {
+    AttnCache& e = g_attn_cache[i];
+    if (e.used && e.out == out) return e;
+    if (!e.used) {
+      e.used = true;
+      e.valid = false;
+      e.out = out;
+      return e;
+    }
+  }
+  AttnCache& s = g_attn_cache[kMaxAttnCache];  // all slots taken: never reused
+  s.valid = false;
+  return s;
+}
+
 bool run_attn(TfLiteContext* ctx, const Group& g) {
   TfLiteEvalTensor *ex = T(ctx, g.x), *ek1 = T(ctx, g.k1), *emk = T(ctx, g.mask),
                    *ek2 = T(ctx, g.k2), *eo = T(ctx, g.out);
@@ -1202,40 +1236,52 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
   const Reg& r3 = *reg_of(g.m14, kAamlAdd);
   const Reg& rsm = *reg_of(g.out, kAamlSoftmax);
 
-  // MUL by k1 and ADD of k2: int8 -> int8 tables (TFLM's functions).
   const int8_t k1 = *(const int8_t*)ek1->data.raw;
   const int8_t k2 = *(const int8_t*)ek2->data.raw;
-  int8_t f1[256], f3[256];
-  int32_t s_k2 = scaled_in(r3, g.add2_a2_pos == 1 ? 2 : 1, k2);
-  for (int v = -128; v <= 127; ++v) {
-    f1[v + 128] = (int8_t)(g.mul_x_pos == 1 ? ref_mul(r1, v, k1) : ref_mul(r1, k1, v));
-    const int32_t sv = scaled_in(r3, g.add2_a2_pos, v);
-    f3[v + 128] = (int8_t)ref_addlike_out(r3, g.add2_a2_pos == 1 ? sv + s_k2 : s_k2 + sv);
-  }
-  // ADD of the mask: one composite table per distinct mask value.
-  static int8_t mask_l[kMaxDepth];
-  static uint8_t lut_of_col[kMaxDepth];
-  static int8_t luts[kMaxMaskValues][256];
-  int8_t vals[kMaxMaskValues];
-  int nvals = 0;
-  memcpy(mask_l, emk->data.raw, (size_t)C);
-  int32_t t_a1[256];
-  build_scaled(t_a1, r2, g.add_a1_pos);
-  const int mask_pos = g.add_a1_pos == 1 ? 2 : 1;
-  for (int c = 0; c < C; ++c) {
-    int j = 0;
-    while (j < nvals && vals[j] != mask_l[c]) ++j;
-    if (j == nvals) {
-      if (nvals == kMaxMaskValues) return false;   // nothing written yet
-      vals[nvals++] = mask_l[c];
-      const int32_t sm = scaled_in(r2, mask_pos, mask_l[c]);
-      for (int v = 0; v < 256; ++v) {
-        const int32_t a2 = ref_addlike_out(r2, t_a1[f1[v] + 128] + sm);   // a1 + mask, ADD's sum
-        luts[j][v] = f3[a2 + 128];
-      }
+  // AAML: reuse this group's tables while k1, k2 and the mask row are unchanged.
+  AttnCache& e = attn_cache_for(g.out);
+  int8_t* mask_l = e.mask;
+  uint8_t* lut_of_col = e.lut_of_col;
+  int8_t (*luts)[256] = e.luts;
+  int& nvals = e.nvals;
+  const bool hit = e.valid && e.k1 == k1 && e.k2 == k2 && e.c == C &&
+                   memcmp(mask_l, emk->data.raw, (size_t)C) == 0;
+  if (!hit) {
+    e.valid = false;
+    // MUL by k1 and ADD of k2: int8 -> int8 tables (TFLM's functions).
+    int8_t f1[256], f3[256];
+    int32_t s_k2 = scaled_in(r3, g.add2_a2_pos == 1 ? 2 : 1, k2);
+    for (int v = -128; v <= 127; ++v) {
+      f1[v + 128] = (int8_t)(g.mul_x_pos == 1 ? ref_mul(r1, v, k1) : ref_mul(r1, k1, v));
+      const int32_t sv = scaled_in(r3, g.add2_a2_pos, v);
+      f3[v + 128] = (int8_t)ref_addlike_out(r3, g.add2_a2_pos == 1 ? sv + s_k2 : s_k2 + sv);
     }
-    lut_of_col[c] = (uint8_t)j;
-  }
+    // ADD of the mask: one composite table per distinct mask value.
+    int8_t vals[kMaxMaskValues];
+    nvals = 0;
+    memcpy(mask_l, emk->data.raw, (size_t)C);
+    int32_t t_a1[256];
+    build_scaled(t_a1, r2, g.add_a1_pos);
+    const int mask_pos = g.add_a1_pos == 1 ? 2 : 1;
+    for (int c = 0; c < C; ++c) {
+      int j = 0;
+      while (j < nvals && vals[j] != mask_l[c]) ++j;
+      if (j == nvals) {
+        if (nvals == kMaxMaskValues) return false;   // nothing written yet
+        vals[nvals++] = mask_l[c];
+        const int32_t sm = scaled_in(r2, mask_pos, mask_l[c]);
+        for (int v = 0; v < 256; ++v) {
+          const int32_t a2 = ref_addlike_out(r2, t_a1[f1[v] + 128] + sm);   // a1 + mask, ADD's sum
+          luts[j][v] = f3[a2 + 128];
+        }
+      }
+      lut_of_col[c] = (uint8_t)j;
+    }
+    e.k1 = k1;
+    e.k2 = k2;
+    e.c = C;
+    e.valid = true;
+  }  // !hit
 
   tflite::SoftmaxParams sp = {};
   sp.input_multiplier = rsm.sm_mult;

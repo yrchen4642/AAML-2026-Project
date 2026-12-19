@@ -27,6 +27,7 @@
 | v3 Opt H + Opt I | Opt H：CPU 一條指令 clean / inval 一整段（custom-1），D-cache 一個 cycle 掃一個 set；Opt I：LayerNorm 每一列的 MEAN、VAR 在 NPU 量化，CPU 只補判斷不了的列 | 0.025G | 0.017G | 0.008G | 上板 5/5 PASS（`hw-v3` `31abf31`，firmware 是 `integration-v3` `eddfcf5`），完整 SoC post-route（60 MHz）WNS +0.044 ns |
 | v3 Opt J | NPU 改用 AXI 4-outstanding burst 與 full-tail prefetch；CPU 與 NPU 切開 critical path、整理 reset tree，clock 拉到 90 MHz，指令和 driver 不變 | 0.024G | 0.016G | 0.008G | 上板 5/5 PASS（`hw-v3`，90 MHz 每筆 0.270 s、五筆合計 1.374 s），完整 SoC post-route（90 MHz）WNS +0.182 ns |
 | TANH 查表 | software（陳彥儒）：pooler 的 int8 TANH 在 Prepare 用原本的 reference 把 256 種輸入算成一張表，Eval 只查表 | 0.0237G | 0.016G | 0.008G | 上板 5/5 PASS（`integration-v3`，bitstream 和 Opt J 同一份 RTL），五筆合計 1.345 s（同一塊板子上 Opt J 是 1.373 s） |
+| ATTN 表快取 | software（陳彥儒）：`run_attn` 每組 ATTN 記住上次建好的 MUL／mask ADD／ADD 合成表，k1、k2 和 mask 都沒變就沿用，不再每次 Eval 重建 | 0.0227G | 0.016G | 0.007G | 上板 5/5 PASS（`integration-v3`，同一份 optJ bitstream），五筆合計 1.298 s（同一塊板子上 TANH 查表是 1.345 s） |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -941,6 +942,35 @@ profile（sample 0，29.83M）：BATCH_MATMUL 7.28M → 1.65M，FULLY_CONNECTED 
 
 - 劉冠璘的板子上 optJ 五筆是 123.71M（1,374 ms），兩塊板子差約 0.1%。
 - profile（sample 0，先跑 `t` 再 profile，23.73M）：TANH 0.50M → 13,352 cycles；FULLY_CONNECTED 14.37M（60.5%）、ADD（LN）5.01M（21.1%）、MUL 1.93M（8.1%）、BATCH_MATMUL 1.51M（6.3%）、GATHER 0.38M（1.6%）。
+
+## ATTN 表快取（software，陳彥儒）
+
+**改了什麼：** 只改 `Platform/sw/project/fusion.cc` 的 `run_attn`。
+
+- 新增 `struct AttnCache`：每組 ATTN 一格，存上次建好的 `mask`、`lut_of_col`、`luts`、`nvals`，以及當時的 `k1`、`k2`、`c`（mask 長度）和 `valid`。用 group 的輸出 tensor `g.out` 當名字找格子（`attn_cache_for`），BERT 8 組正好 8 格，另有一格備用格，每次都標成無效、永遠不沿用。陣列在 .bss，開機全 0 就是「空格」，不靠全域建構子。
+- `run_attn` 讀完 k1、k2 後先查格子：`valid`、k1、k2、C 和 mask 的 C 個 byte 都和上次一樣就算命中，跳過 f1、f3、t_a1 和合成表的整段建表；不命中就照原本的程式重建（寫進格子），建完才記下 k1、k2、C 並設 `valid`。
+- 原本的 `static` 陣列 `mask_l`、`lut_of_col`、`luts` 和區域變數 `nvals` 改成指向格子的指標／參考，後面送 NPU 和 CPU 迴圈的程式不用改。
+
+**為什麼結果一樣：** 這些表只取決於三個 op 的量化參數（Prepare 從同一個模型算出，不會變）、group 的固定欄位、k1、k2 和 mask 的值。後兩者每次都比對，命中時重建出來的表和存著的完全相同，所以對任何輸入都和每次重建逐 bit 相同。重建前先把 `valid` 設成 false：建到一半遇到超過 16 種 mask 值而 `return false` 時，這格不會被當成可用。重建只用到 `lut_of_col` 前 C 格和 `luts` 前 `nvals` 張，這兩段每次都整段重寫，不會讀到上次留下的資料。
+
+**為什麼：** Opt E 那節推測 `run_attn` 每層每次重建表約 0.12M；TANH 查表後的 profile 裡 MUL（8 組 ATTN 都記在 MUL 上）每筆 1.93M。
+
+**驗證（2026-12-19，host model，`HOST_DEFINES=-DNPU_SW_EMU=1`，和 TANH 查表版 `7900268` 比）：**
+
+- golden 5/5，logits 每個 bit 都一樣。
+- 400 筆隨機輸入（seed 1、7）每個 bit 都一樣。
+- `--dump` 比每個 op 的輸出：12 筆隨機輸入（seed 3）4,308/4,308、golden sample 4 359/359 都一樣。
+
+**上板（2026-12-19，陳彥儒的板子，90 MHz，同一份 optJ bitstream）：** 選單 `t` 五筆都 PASS：
+
+| | TANH 查表 | + ATTN 表快取 | 差 |
+|---|---|---|---|
+| sample 0 | 26,108,358 | 26,052,430 | −0.06M |
+| sample 1–4 平均 | 23,741,406 | 22,714,158 | −1.03M（−4.3%） |
+| 五筆合計 | 121,073,983（1,345 ms） | 116,909,063（1,298 ms） | −4.16M（−3.4%，−47 ms） |
+
+- sample 0 是開機後第一次 inference，8 個格子都是空的，表還是要各建一次，所以幾乎沒省；sample 1 起全部命中。現在 sample 0 比其他筆多約 3.5M（建融合計畫、FC 權重第一次 clean、第一次建表），是下一個可以看的地方。
+- profile（sample 0，先跑 `t` 再 profile，表已經存好，22.66M）：每組 ATTN 的 MUL 約省 0.13M（例如 op 108：219,823 → 92,971），MUL 合計 1.93M → 0.92M（4.0%）；FULLY_CONNECTED 14.36M（63.3%）、ADD（LN）4.99M（22.0%）、BATCH_MATMUL 1.51M（6.6%）、GATHER 0.38M（1.6%）。
 
 ---
 
