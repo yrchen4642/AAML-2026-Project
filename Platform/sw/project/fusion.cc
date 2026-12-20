@@ -100,7 +100,7 @@ int16_t g_reg_of_tensor[kMaxTensors];
 
 // Small scalars live in one struct on purpose: a lone int or bool goes to
 // .sbss, which crt0 does not zero on the board (runtime/linker.ld clears
-// .bss/.bss.*/COMMON only); a struct this size goes to .bss.
+// .bss/.bss.*/COMMON only; main() clears .sbss); a struct this size goes to .bss.
 struct State {
   int num_regs;
   int num_groups;

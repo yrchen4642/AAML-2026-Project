@@ -621,7 +621,7 @@ LN_TAIL 第一版每個元素做 5 次 requantize（一個大迴圈），上板�
 - **提早寫輸出**：memory planner 只可能讓最後輸出的 buffer 和「生命在這組裡結束」的 tensor 重疊，也就是這組自己的輸入和中間結果。中間結果不寫；每列一個值的輸入（rs、mean、mask）先複製到 stack；整個 tensor 的輸入一次讀一列到 local buffer 再寫輸出那一列，依兩者位址決定往前或往後走（和 memmove 一樣）。
 - **數值**：每一步的 int8 rounding 都照 reference kernel：每個輸入的 scaled 值用 TFLM 自己的函式建 256 格的表，`MultiplyByQuantizedMultiplier` 用 `fast_math.h`（bit-exact，見第 7.5 節），只在 `fast_mbqm_init` 接受的參數範圍用；MEAN 的浮點部分照抄 `QuantizedMeanOrSum`（`fast_mean_quantize`）。
 - 找組時任何條件不符（op 不連續、shape、型別、參數範圍、mask 超過 16 種值……）就不融合，照原本一個一個算。
-- 小的全域變數放在同一個 struct：單獨的 int、bool 會進 `.sbss`，板子開機不會清零（`linker.ld` 只清 `.bss`、`.bss.*`、COMMON）。
+- 小的全域變數放在同一個 struct：單獨的 int、bool 會進 `.sbss`，板子開機不會清零（`crt0` 只清 `.bss`、`.bss.*`、COMMON）。2026-12-20 起 `main()` 的第一行會把 `.sbss` 也清成 0。
 
 ### 13.5 測試
 

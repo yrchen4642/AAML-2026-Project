@@ -1007,7 +1007,9 @@ profile（sample 0，29.83M）：BATCH_MATMUL 7.28M → 1.65M，FULLY_CONNECTED 
 - profile（sample 0，16.99M）：FULLY_CONNECTED 9.53M（56.1%）、ADD（含 LayerNorm）5.03M（29.6%）、BATCH_MATMUL 0.98M（5.8%）、MUL 0.55M（3.2%）、GATHER 0.38M（2.3%）。
 - 第二個 FC 8 層合計 1.42M cycles（估計的範圍是 1.13–1.84M）。`RUN_SP` 32 次，fallback 0，error 0。
 - 選單 `a` 的 NPU 測試這次沒有跑。
-- log 裡 `%.6f` 印出的 logit 有一部分變成 NUL，尚待確認原因。12-12 起的好幾份舊 log 也有，是不是出現和 firmware 的版本有關。PASS 是直接比 float，不受影響。
+- log 裡 `%.6f` 印出的 logit 有一部分變成 NUL，12-12 起的好幾份舊 log 也有。PASS 是直接比 float，不受影響。
+  - 原因：newlib 的 `__malloc_top_pad` 在 `.sbss`，`crt0` 只清 `.bss`，所以它是 DDR 的殘值。值很大時 `malloc` 回 NULL，數字字串寫到位址 0。
+  - 修法（這次上板之後）：`main.cc` 的 `main()` 第一行把 `_bss_end` 到 `_heap_start` 清成 0。在指令模擬器裡先填垃圾值，確認進選單前都清成 0、`malloc` 正常。上板尚待確認。
 
 firmware 一定要配新的 bitstream：Opt J 的 bitstream 不認得 `RUN_SP` 但會回 0，結果會錯。
 

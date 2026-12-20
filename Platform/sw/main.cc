@@ -45,9 +45,24 @@ const Menu kMainMenu = {
     kMainItems,
 };
 
+// crt0 zeroes .bss only. gcc puts small zero-initialized variables in .sbss,
+// which the linker places between _bss_end and _heap_start, so they would
+// start with whatever DDR held. One of them is newlib's __malloc_top_pad: a
+// large leftover makes malloc return NULL, and then printf("%f") loses digits.
+// Must run before the first printf (stdout's buffer comes from malloc).
+#ifdef __riscv
+extern "C" char _bss_end[], _heap_start[];
+inline void clear_sbss(void) {
+  for (volatile char* p = _bss_end; p < _heap_start; ++p) *p = 0;
+}
+#else
+inline void clear_sbss(void) {}
+#endif
+
 }  // namespace
 
 int main(void) {
+  clear_sbss();
   menu_run(&kMainMenu);
   return 0;
 }
