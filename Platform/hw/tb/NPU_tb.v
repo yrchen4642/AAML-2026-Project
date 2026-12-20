@@ -1081,17 +1081,23 @@ module NPU_tb;
         end
     endtask
 
-    // v3 Opt G：cur_pf_on = 1 時送 SET_PF；1/4 的機率另外送一個 funct7[3] = 1、funct3 = 1–6 的指令（不做事、rd = 0）
+    // v3 Opt G：cur_pf_on = 1 時送 SET_PF；1/4 的機率另外送一個 funct7[3] = 1、funct3 = 3–6 的指令（不做事、rd = 0），
+    // 或亂數的 SP_CAP（v3 Opt K，funct3 = 1：下一筆 RUN 的結果、beats、cycles 都不能變）。RUN_SP 由 sp_tb 測
     task pf_ops;
         reg [31:0] r;
+        reg [ 3:0] f3;
         begin
             if (cur_pf_on) begin
                 cpu_pf(4'd0, cur_pf_addr, cur_pf_m, r);
                 expect_eq("SET_PF rd", r, 0);
             end
             if (($random(seed) & 3) == 0) begin
-                cpu_pf(4'd1 + $unsigned($random(seed)) % 6, $random(seed), $random(seed), r);
-                expect_eq("funct7[3] funct3 1-6 rd", r, 0);
+                f3 = 4'd2 + $unsigned($random(seed)) % 5;
+                if (f3 == 4'd2)
+                    cpu_pf(4'd1, ($random(seed) & 1) ? 1 + ($unsigned($random(seed)) % 8) : $random(seed), $random(seed), r);
+                else
+                    cpu_pf(f3, $random(seed), $random(seed), r);
+                expect_eq("funct7[3] funct3 1, 3-6 rd", r, 0);
             end
         end
     endtask

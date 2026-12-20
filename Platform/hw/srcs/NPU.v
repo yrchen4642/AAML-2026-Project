@@ -55,7 +55,11 @@
 //
 // v3 Opt G（sw/project/NPU_README.md 第 23 節）：funct7 的 bit 3 = 1 時（不看 bit 0–2）：
 //   funct3 = 0  SET_PF  rs1 = 下一個 A tile 的 byte address（0 = 不 prefetch），rs2 = 下一個 tile 的 M   rd = 0
-//   funct3 = 1–6 不做事，rd = 0；funct3 = 7 不管 funct7 都是 READ_CNT。
+//   funct3 = 1  SP_CAP  rs1 = tile + 1（0 = 不記錄），下一筆 RUN_Q8 記下不是 −128 的輸出     rd = 0（v3 Opt K）
+//   funct3 = 2  RUN_SP  用記下來的值算 FC，跳過 0，blocking                                rd = status（v3 Opt K）
+//   funct3 = 3–6 不做事，rd = 0；funct3 = 7 不管 funct7 都是 READ_CNT。
+// RUN_SP（第 27 節）要有完整的 list、M ≤ 128、K 和 N 等於 list 的、a_off = 0、b_off = 128、A 對齊 128 bytes、
+//   bias 照 m 索引，其他和 RUN_Q8 一樣檢查，不符合回 status 2。
 // SET_PF 只給下一筆 RUN / RUN_Q8 用：RUN、RUN_Q8 收到時（不管參數對不對）就清成 0。
 // rs1 ≠ 0 時 RUN 另外檢查 rs1 word aligned、1 ≤ rs2 ≤ 256、rs2·ceil(K/128) ≤ 1024（K 是這次 RUN 的 K）。
 // 這次 RUN 讀、算、寫時，gemm_engine 把那個 tile 讀進另一個 A bank；下一筆 RUN 的 A、M、K 都一樣時就不用讀 A。
@@ -164,6 +168,8 @@ module NPU (
     localparam FUNCT3_READ_CNT = 3'd7;
 
     localparam FUNCT3_PF_SET      = 3'd0;     // funct7[3] = 1
+    localparam FUNCT3_SP_CAP      = 3'd1;     // v3 Opt K
+    localparam FUNCT3_RUN_SP      = 3'd2;
 
     localparam FUNCT3_LN_SET      = 3'd0;     // funct7[1] = 1
     localparam FUNCT3_LN_RUN      = 3'd1;
@@ -202,6 +208,7 @@ module NPU (
     reg [31:0] bias_mode_r;     // v3 Opt F：SET_BIAS 的 rs2
     reg [31:0] pf_addr_r;       // v3 Opt G：SET_PF
     reg [31:0] pf_m_r;
+    reg [31:0] cap_r;           // v3 Opt K：SP_CAP 的 rs1
     reg [31:0] qm_mult_r;
     reg [31:0] qm_shift_r;
     reg [31:0] qo_off_r;
@@ -214,6 +221,9 @@ module NPU (
     reg        chk_pf_en_r;
     reg        chk_other_ok_r;
     reg        chk_q8_r;
+    reg        chk_sp_r;        // v3 Opt K：這次是 RUN_SP
+    reg        cmd_sp_r;
+    reg        sp_inval_r;
     reg        ln_valid_r;
     reg [ 1:0] ln_pass_r;
     reg        ln_sel_r;        // 1：AXI 接 ln_engine
@@ -251,6 +261,19 @@ module NPU (
     wire        out_off_ok = ($signed(qo_off_r) >= -32'sd128) && ($signed(qo_off_r) <= 32'sd127);
     wire        act_ok     = (act_min >= -16'sd128) && (act_max <= 16'sd127) && (act_min <= act_max);
     wire        params_ok_q8 = common_ok && bias_ok && mult_ok && shift_ok && out_off_ok && act_ok;
+
+    // v3 Opt K：RUN_SP。list 的狀態由 gemm_engine 裡的 sparse_unit 給
+    wire        sp_ok;
+    wire [ 3:0] sp_tiles;
+    wire [ 7:0] sp_n;
+    wire        params_ok_sp = sp_ok && (m_r != 32'd0) && (m_r <= 32'd128) &&
+                               (k_r == {20'd0, sp_tiles, 8'd0}) && (k_r != 32'd0) &&
+                               (n_r == {24'd0, sp_n}) && ldc_ok &&
+                               (a_off_r == 32'd0) && (b_off_r == 32'd128) && (a_addr_r[6:0] == 7'd0) &&
+                               (bias_addr_r[1:0] == 2'b00) && (bias_mode_r == 32'd0) &&
+                               mult_ok && shift_ok && out_off_ok && act_ok;
+    wire [31:0] cap_tile     = cap_r - 32'd1;
+
     /* verilator lint_off UNUSEDSIGNAL */
     wire [31:0] rshift     = 32'd0 - qm_shift_r;                        // -shift，檢查過時是 0–31
     /* verilator lint_on UNUSEDSIGNAL */
@@ -295,6 +318,16 @@ module NPU (
         rst_sm_n   <= rst_n;
     end
 
+    // v3 Opt K：sparse_unit ↔ ln_engine 的 X buffer。讀的 address 低 2 bits 由 sparse_unit 自己選 byte
+    wire        x_sel;
+    wire        x_we;
+    wire [15:0] x_waddr;
+    wire [ 7:0] x_wdata;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [15:0] x_raddr;
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [31:0] x_rdata;
+
     /* verilator lint_off PINCONNECTEMPTY */
     gemm_engine #(
         .P (NPU_P)
@@ -324,6 +357,20 @@ module NPU (
         .cmd_out_off_i (qo_off_r[7:0]),
         .cmd_act_min_i (qo_act_r[7:0]),
         .cmd_act_max_i (qo_act_r[23:16]),
+        .cmd_sp_i      (cmd_sp_r),
+        .cmd_cap_i     (cap_r != 32'd0),
+        .cmd_cap_ok_i  (cap_tile[31:3] == 29'd0),
+        .cmd_cap_tile_i(cap_tile[2:0]),
+        .sp_inval_i    (sp_inval_r),
+        .sp_ok_o       (sp_ok),
+        .sp_tiles_o    (sp_tiles),
+        .sp_n_o        (sp_n),
+        .x_sel_o       (x_sel),
+        .x_we_o        (x_we),
+        .x_waddr_o     (x_waddr),
+        .x_wdata_o     (x_wdata),
+        .x_raddr_o     (x_raddr),
+        .x_rdata_i     (x_rdata),
         .busy_o        (),
         .phase_o       (phase),
         .rsp_valid_o   (rsp_valid),
@@ -396,6 +443,12 @@ module NPU (
         .sum_o         (ln_sum),
         .q_o           (ln_q),
         .params_ok_o   (ln_params_ok),
+        .ext_we_i      (x_we),
+        .ext_waddr_i   (x_waddr),
+        .ext_wdata_i   (x_wdata),
+        .ext_sel_i     (x_sel),
+        .ext_raddr_i   (x_raddr[15:2]),
+        .ext_rdata_o   (x_rdata),
         .cmd_valid_i   (ln_valid_r),
         .cmd_pass_i    (ln_pass_r),
         .cmd_ready_o   (),
@@ -550,6 +603,10 @@ module NPU (
             bias_mode_r <= 32'd0;
             pf_addr_r   <= 32'd0;
             pf_m_r      <= 32'd0;
+            cap_r       <= 32'd0;
+            chk_sp_r    <= 1'b0;
+            cmd_sp_r    <= 1'b0;
+            sp_inval_r  <= 1'b0;
             qm_mult_r   <= 32'd0;
             qm_shift_r  <= 32'd0;
             qo_off_r    <= 32'd0;
@@ -575,11 +632,13 @@ module NPU (
             if (cmd_valid_r && cmd_ready) begin
                 cmd_valid_r <= 1'b0;
                 pf_addr_r   <= 32'd0;
+                cap_r       <= 32'd0;
             end
 
             // ln_engine、softmax_engine 在 IDLE 時一定接收，所以只拉一個 cycle
             ln_valid_r <= 1'b0;
             sm_valid_r <= 1'b0;
+            sp_inval_r <= 1'b0;
 
             case (state_r)
                 STATE_IDLE: begin
@@ -594,6 +653,16 @@ module NPU (
                             if (funct3_i[2:0] == FUNCT3_PF_SET) begin
                                 pf_addr_r <= rs1_i;
                                 pf_m_r    <= rs2_i;
+                            end else if (funct3_i[2:0] == FUNCT3_SP_CAP) begin
+                                cap_r <= rs1_i;
+                            end else if (funct3_i[2:0] == FUNCT3_RUN_SP) begin
+                                NPU_done       <= 1'b0;
+                                chk_a_chunks_r <= 14'd0;
+                                chk_pf_en_r    <= 1'b0;
+                                chk_other_ok_r <= params_ok_sp;
+                                chk_q8_r       <= 1'b1;
+                                chk_sp_r       <= 1'b1;
+                                state_r        <= STATE_CHECK;
                             end
                         end else if (f7_sm) begin
                             // SM_SET 由 softmax_engine 在同一個 edge 寫入
@@ -634,6 +703,7 @@ module NPU (
                                         ln_valid_r <= 1'b1;
                                         ln_pass_r  <= rs1_i[1:0];
                                         ln_sel_r   <= 1'b1;
+                                        sp_inval_r <= 1'b1;     // X buffer 會被蓋掉
                                         sm_sel_r   <= 1'b0;
                                         state_r    <= STATE_LN_RUN;
                                     end else begin
@@ -690,6 +760,7 @@ module NPU (
                                 chk_pf_en_r     <= (pf_addr_r != 32'd0);
                                 chk_other_ok_r  <= f7_q8 ? params_ok_q8 : params_ok;
                                 chk_q8_r        <= f7_q8;
+                                chk_sp_r        <= 1'b0;
                                 state_r         <= STATE_CHECK;
                             end
                             default: ;
@@ -704,6 +775,7 @@ module NPU (
                         (!chk_pf_en_r || (chk_pf_chunks_r <= 14'd1024))) begin
                         cmd_valid_r <= 1'b1;
                         cmd_q8_r    <= chk_q8_r;
+                        cmd_sp_r    <= chk_sp_r;
                         ln_sel_r    <= 1'b0;
                         sm_sel_r    <= 1'b0;
                         state_r     <= STATE_RUN;
@@ -711,6 +783,9 @@ module NPU (
                         NPU_out   <= STATUS_PARAM_ERR;
                         NPU_done  <= 1'b1;
                         pf_addr_r <= 32'd0;
+                        cap_r     <= 32'd0;
+                        if (cap_r != 32'd0)
+                            sp_inval_r <= 1'b1;
                         state_r   <= STATE_IDLE;
                     end
                 end

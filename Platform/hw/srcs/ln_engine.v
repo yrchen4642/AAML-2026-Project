@@ -44,6 +44,14 @@ module ln_engine (
 
     output              params_ok_o,
 
+    // v3 Opt K：FC 的時候 X buffer 借給 sparse_unit 放非 0 的值（這時 ln_engine 一定是 idle）
+    input               ext_we_i,
+    input      [15:0]   ext_waddr_i,    // byte
+    input      [ 7:0]   ext_wdata_i,
+    input               ext_sel_i,      // 讀 address 用 ext_raddr_i
+    input      [13:0]   ext_raddr_i,    // word，下一個 cycle 的 ext_rdata_o
+    output     [31:0]   ext_rdata_o,
+
     // internal command interface
     input               cmd_valid_i,
     input      [ 1:0]   cmd_pass_i,     // 1、2、3
@@ -476,15 +484,15 @@ module ln_engine (
     wire [ 7:0] wb_q;
     wire        x_we_word = in_x_run && beat_v_r;
     wire        x_we_byte = wb_v && in_loop && !pass2;
-    wire [13:0] x_wr_addr = x_we_word ? ld_cnt_r[13:0] : wb_e_r[15:2];
-    wire [ 3:0] x_lane_we = x_we_word ? 4'b1111 : (x_we_byte ? (4'b0001 << wb_e_r[1:0]) : 4'b0000);
-    wire [31:0] x_wr_data = x_we_word ? beat_d_r : {4{wb_q}};
+    wire [13:0] x_wr_addr = ext_we_i ? ext_waddr_i[15:2] : (x_we_word ? ld_cnt_r[13:0] : wb_e_r[15:2]);
+    wire [ 3:0] x_lane_we = ext_we_i ? (4'b0001 << ext_waddr_i[1:0]) : x_we_word ? 4'b1111 : (x_we_byte ? (4'b0001 << wb_e_r[1:0]) : 4'b0000);
+    wire [31:0] x_wr_data = ext_we_i ? {4{ext_wdata_i}} : x_we_word ? beat_d_r : {4{wb_q}};
 
     reg  [13:0] rd_idx_r;           // 寫回 out 時，X 的讀出口上正放著的 word
     wire        wdata_ready;
     wire        w_fire    = in_w_run && wdata_ready;
     wire        in_w      = in_w_start || in_w_run;
-    wire [13:0] x_rd_addr = in_w ? (w_fire ? rd_idx_r + 14'd1 : rd_idx_r) : e_r[15:2];
+    wire [13:0] x_rd_addr = ext_sel_i ? ext_raddr_i : in_w ? (w_fire ? rd_idx_r + 14'd1 : rd_idx_r) : e_r[15:2];
     wire [31:0] x_word;
 
     generate
@@ -501,6 +509,8 @@ module ln_engine (
             assign x_word[8*gl +: 8] = x_rd_r;
         end
     endgenerate
+
+    assign ext_rdata_o = x_word;
 
     wire [7:0] x_b = x_word[8*lane_d1 +: 8];
 

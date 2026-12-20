@@ -35,7 +35,7 @@ Bias 和 requantize 還是 software 做。
 
 ## 2. CFU 指令
 
-呼叫方式不變：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`。這一節的指令 funct7 送 0；funct7 = 1 是 Opt 3 的指令，見第 12 節；funct7 = 2 是 Opt 5 的 LayerNorm 指令，見第 14 節；funct7 = 4 是 v3 Opt E 的 softmax 指令，見第 21 節；funct7 = 8 是 v3 Opt G 的 `SET_PF`，見第 23 節。
+呼叫方式不變：`rd = cfu_raw_op(funct3, funct7, rs1, rs2)`。這一節的指令 funct7 送 0；funct7 = 1 是 Opt 3 的指令，見第 12 節；funct7 = 2 是 Opt 5 的 LayerNorm 指令，見第 14 節；funct7 = 4 是 v3 Opt E 的 softmax 指令，見第 21 節；funct7 = 8 是 v3 Opt G 的 `SET_PF`（第 23 節）和 v3 Opt K 的 `SP_CAP`、`RUN_SP`（第 27 節）。
 
 | funct3 | 名稱 | rs1 | rs2 | rd |
 |---|---|---|---|---|
@@ -1566,7 +1566,8 @@ Opt E 上板的 profile（sample 0）：FC 的 NPU RUN 18.07M，其中 LOAD_A 6.
 | funct3 | 名稱 | rs1 | rs2 | rd |
 |---|---|---|---|---|
 | 0 | `SET_PF` | 下一個 A tile 第 0 列的 byte address，0 = 不 prefetch | 那個 tile 的 M | 0 |
-| 1–6 | 不做事 | – | – | 0 |
+| 1、2 | `SP_CAP`、`RUN_SP`（v3 Opt K，第 27 節） | | | |
+| 3–6 | 不做事 | – | – | 0 |
 | 7 | `READ_CNT`（不管 funct7） | counter 編號 | – | counter 的值 |
 
 - `SET_PF` 只給下一筆 `RUN` / `RUN_Q8` 用：RUN 收到時就清掉，回 status 2 也一樣。
@@ -1812,4 +1813,61 @@ Opt H + Opt I 在 60 MHz 上板是 25.12M cycles（0.419 s）。當時 SoC 頻�
 
 - profile（sample 0，24.21M，268 ms）：FULLY_CONNECTED 14.37M（59.3%，NPU `compute` 10.02M、`load_a` 4.78M → 3.31M、`load_b` 0.56M、`write_c` 0.06M）、ADD（17 組 LN_NPU）5.03M（20.7%，`ln.run` 3.41M、`ln.rows` 0.86M）、MUL 1.92M（7.9%，`sm.run` 0.66M）、BATCH_MATMUL 1.51M（6.2%，`bmm.run` 1.21M）、TANH 0.50M、GATHER 0.39M。
 
+## 27. v3 Opt K：FFN 第二個 FC 跳過 0（funct7 = 8，`sparse_unit.v`、`dsp_lane.v`、`dot_array.v`、`gemm_engine.v`）
 
+FFN 是兩個 FC：up（512 → 2048，後面接 ReLU）和 down（2048 → 512）。ReLU 之後大部分是 0，0 乘權重不影響結果。這一節讓 NPU 在算 up 的時候記下哪些輸出不是 0，算 down 的時候只讀、只算用得到的權重。
+
+### 27.1 為什麼
+
+- down 的輸入 zero point 在 8 層都是 −128，權重的 zero point 是 0，所以輸入是 −128 的那一項 `(x + 128) · w` 剛好是 0。跳過它對任何輸入都和完整計算一樣，不是近似。
+- 五筆 golden sample 平均只有約 8% 的輸入不是 0：第 0 層約 23–25%，第 1 層約 12–14%，其他層 3–8%。隨機輸入也差不多。
+- 有些 k 在 125 個 token 裡都是 0，那一個 k 的權重連讀都不用讀。五筆平均約 39% 的 k 用得到。
+- 原本 down 每層要讀 1 MB 權重、每個 token 算 4,096 cycles，8 層理想值約 4.7M cycles。
+
+### 27.2 指令（funct7 bit 3 = 1）
+
+| funct3 | 名稱 | rs1 | rs2 | rd |
+|---|---|---|---|---|
+| 1 | `SP_CAP` | tile 編號 + 1（1–8），0 = 不記錄 | – | 0 |
+| 2 | `RUN_SP` | – | – | status |
+
+**`SP_CAP`** 只給下一筆 `RUN` / `RUN_Q8` / `RUN_SP` 用，收到時就清掉。下一筆 `RUN_Q8` 照常算、照常寫 C，另外把不是 −128 的輸出記進 NPU，第 n 個 token 的第 m 個輸出記成 k = 256 · tile + m。
+
+- 記錄的條件：`RUN_Q8`、tile 0–7、M = 256、N ≤ 128，而且 tile 照順序、N 都一樣。tile 0 開始一份新的記錄。
+- 下面任何一種情況都會丟掉整份記錄：條件不符、那筆 RUN 回 status 1 或 2、不是 0 的值超過 65,536 個。RUN 本身的結果和 status 不受影響。
+- 參數合法的 `LN_RUN` 也會丟掉記錄，因為值放在 LayerNorm 的 X buffer。
+
+**`RUN_SP`** 是 blocking，算 M 個輸出（M ≤ 128）：
+
+`C[n·ldc + m] = requant(Σ_k WT[k][m] · (x[n][k] + 128) + bias[m])`
+
+- `SET_A` 給轉置後的權重 `WT`，int8 `[K][128]`，一個 k 一列 128 bytes，要對齊 128 bytes。M 不到 128 時每列還是 128 bytes。
+- `SET_C`、`SET_MK`、`SET_NL`、`SET_BIAS`、`SET_QM`、`SET_QO` 和 `RUN_Q8` 一樣。`SET_B` 用不到。
+- 回 status 2 的條件：沒有記錄、1 ≤ M ≤ 128 不成立、K 不等於 256 × 記錄的 tile 數、N 和記錄不同、a_off ≠ 0、b_off ≠ 128、A 沒有對齊、bias 不是照 m 索引，或不符合 `RUN_Q8` 的 ldc、bias、multiplier、shift、output offset、activation 限制。
+- 記錄在 `RUN_SP` 之後還在，所以 512 個輸出就送 4 筆 `RUN_SP`。
+- `RUN_SP` 會蓋掉兩個 A bank，之前 prefetch 的 tile 不能再用。
+- `READ_CNT`：讀權重和 bias 算 LOAD_A，從第一個 token 到最後一個 token 算完是 COMPUTE，剩下等寫回的是 WRITE_C，LOAD_B 不會增加。C model 的 COMPUTE 是不是 0 的個數。
+- `npu_cmd.h`：`npu_sp_cap(tile)`、`npu_run_sp()`，`NPU_IF_VERSION` = 9。這兩個指令在 Opt J 的 bitstream 不做事而且回 0，所以新的 firmware 一定要配新的 bitstream。
+
+### 27.3 Hardware
+
+- **記錄**（`sparse_unit.v`）：`requant_unit` 每個 cycle 出一個 int8，一邊寫 C buffer 一邊記錄，不多花時間。
+  - 值：一個 byte 一個，依序寫進 `ln_engine` 的 64 KB X buffer。FC 的時候 LayerNorm 沒有在跑。
+  - bitmap：2048 bits × 128 個 token（8 個 RAMB36）。
+  - 每個 token、每個 tile 的第一個值放在哪裡：1024 × 16 bits。
+  - 每個 k 有沒有任何一個 token 不是 0：2048 × 1 bit（LUTRAM）。
+- **讀權重**：從 k = 0 掃到 K − 1，用得到的 k 才發一筆 32 beats 的 burst，最多 8 筆 outstanding。兩個 A bank 接起來放，最多 2048 列，另外記下每個 k 放在第幾列（2048 × 11 bits）。
+- **算**：每個 cycle 從 bitmap 找下一個不是 0 的 k，讀出它的權重和值。`dot_array` 的 128 個 DSP 把同一個值乘 128 個輸出的權重，各自累加。
+- **累加在 DSP 裡做**（`dsp_lane.v`）：DSP48E1 的 Z 輸入用 OPMODE 選 C（固定 2^15，原本 pack 兩列用的）或 P（累加），不用多的 LUT。合成時直接放 DSP48E1，simulation 用行為描述。
+- **輸出**：一個 token 送完之後，128 個和存進另一組 register，DSP 馬上算下一個 token。和一個 cycle 讀出一個，走原本的 bias、requantize、C buffer、寫回。
+- 一筆 `RUN_SP` 的時間約是 32 × 用得到的 k + Σ_token max(不是 0 的個數, 約 139) cycles。
+
+### 27.4 驗證
+
+- C model（`npu_emu.cc`）：`npu_model_test` 加了 `SP_CAP` / `RUN_SP` 的測試，和不跳過 0 的加總比，另外檢查每一個限制和每一種丟掉記錄的情況。4 個新的 `MUT_SP_*` 都抓到。
+- `tb/gen_sp_vectors.cc` 用 C model 產生測資（同時和不跳過 0 的 `RUN_Q8` 比），`tb/sp_tb.v` 用 Verilator 跑整個 NPU：一般大小 133 筆 `RUN_SP`（含 43 筆要被拒絕、12 次 AXI 錯誤、每個 channel 隨機停），BERT 大小（K = 2048、N = 125）12 筆，C 的內容、status、讀寫的 beats 都和 C model 一樣。
+- `tb/dsp_lane_tb.v`：DSP48E1 用 Xilinx 的 unisims model 跑 50,000 cycles，和行為描述每個 cycle 都一樣。
+- 故意改錯 RTL 的 15 種修改：13 種 `sp_tb` 抓到。另外 2 種改完結果不會變：一種是多餘的 register，已經拿掉；一種是 `RUN_SP` 期間多送的 valid，輸出本來就不看。
+- `sp_tb` 和 `NPU_tb` 的 register、memory 初始值用亂數跑（Verilator `+verilator+rand+reset+2`），`sp_tb` 兩個 seed 都 PASS。
+- `run_v2_sim.sh`：`NPU_tb` 678 次 RUN（73 + 32 個 RUN、118 + 24 個 RUN_Q8 的 C model case，67 次 pack、42 次 prefetch hit，RUN 之間隨機插入 `SP_CAP`）、`ln_tb` 171 個 case、`sm_tb` 132 個 case、`dot_array_tb`（P = 4、32、64、128）、`axi_read_engine_tb`、`axi_write_engine_tb`、`requant_unit_tb` 都 PASS，整個 NPU 的 Verilator lint 沒有 warning。`NPU_tb` 改用 Verilator 跑，iverilog 要 40 分鐘以上。
+- 合成和上板：尚待確認。BRAM 估計多約 9.5 個 tile（115 → 124.5，共 135）。

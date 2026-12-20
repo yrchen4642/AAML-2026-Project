@@ -17,6 +17,9 @@
 // and K all match, a hit reads the copy (LOAD_A = 0), the copy is dropped by
 // any RUN that passes its checks, PARAM_ERR keeps it but uses up SET_PF, and
 // every prefetch limit on both sides.
+// v3 Opt K SP_CAP / RUN_SP (NPU_README.md section 27): RUN_SP on the recorded
+// list against a full sum over the tensor the RUN_Q8s wrote, its counts, and
+// everything that has to drop the list or be refused.
 // Build/run: bash project_tests/run_host_test.sh   (from Platform/sw)
 // =============================================================================
 #include <cmath>
@@ -1250,6 +1253,121 @@ static void test_ln_mq() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// v3 Opt K: SP_CAP + RUN_SP
+// ---------------------------------------------------------------------------
+struct SpTest {
+  std::vector<int8_t> x, wt, out;      // x [128][2048] as RUN_Q8 wrote it, wt [2048][128]
+  std::vector<int32_t> bias;
+  std::vector<int8_t> raw;
+  SpTest() : x(129 * 2048), out(128 * 160), bias(256), raw(2048 * 128 + 128) {}
+  int8_t* w() { return (int8_t*)(((uintptr_t)raw.data() + 127) & ~(uintptr_t)127); }
+
+  // One recorded tile: K = 4, A = 0, so every output is the bias' (zero % of
+  // the columns at -128 for all tokens, the rest depend on the token).
+  uint32_t capture(int t, int n, int zero, uint32_t cap, int m = NPU_SP_TILE) {
+    Buf8 A(256 * 4), B(n * 4);
+    fill_i8(A.p(), 256 * 4);
+    fill_i8(B.p(), n * 4);
+    for (int i = 0; i < 256; ++i) bias[i] = rnd(0, 99) < zero ? -400000 : zero ? rnd(-9000, 9000) : 400000;
+    npu_emu_sp_cap(cap);
+    return run_q8(A.p(), B.p(), x.data() + t * 256, bias.data(), m, 4, n, 2048, 0, 5,
+                  q8_of(1 << 30, -5, -128, -128, 127));
+  }
+  uint32_t sp(int m, int K, int n, int ldc, const void* b, const Q8& q) {
+    return run_sp_at(w(), m, K, n, ldc, 0, 128, b, NPU_BIAS_ROW, q);
+  }
+  uint32_t run_sp_at(const void* a, uint32_t m, uint32_t K, uint32_t n, uint32_t ldc, int ao, int bo,
+                     const void* b, uint32_t mode, const Q8& q) {
+    npu_set_a(a); npu_set_c(out.data());
+    npu_emu_set_mk(m, K); npu_emu_set_nl(n, ldc); npu_set_ofs(ao, bo);
+    npu_emu_set_bias(b, mode);
+    npu_emu_set_qm(q.mult, q.shift);
+    npu_emu_set_qo(q.ofs, q.act);
+    return npu_run_sp();
+  }
+};
+
+static void test_sp() {
+  printf("== SP_CAP / RUN_SP\n");
+  SpTest t;
+  const Q8 q = q8_of(1518500250, -10, 3, -128, 127);
+  check(t.sp(128, 256, 1, 128, nullptr, q) == NPU_STATUS_PARAM_ERR, "SP: no list yet");
+  for (int r = 0; r < 24; ++r) {
+    const int tiles = r == 0 ? 8 : rnd(1, 4), n = r == 1 ? 128 : rnd(1, 20), K = tiles * 256;
+    bool ok = true;
+    for (int i = 0; i < tiles; ++i) ok = ok && t.capture(i, n, r == 2 ? 100 : rnd(1, 99), i + 1) == NPU_STATUS_OK;
+    for (int j = 0; j < 2; ++j) {                     // the list can be read more than once
+      const int m = j ? rnd(1, 128) : 128, ldc = m + rnd(0, 32);
+      fill_i8(t.w(), (size_t)K * 128);
+      for (int i = 0; i < 128; ++i) t.bias[i] = rnd_bias();
+      fill_i8(t.out.data(), t.out.size());
+      std::vector<int8_t> want = t.out;
+      uint32_t nz = 0, live = 0;
+      for (int k = 0; k < K; ++k) {
+        bool any = false;
+        for (int b = 0; b < n; ++b) { const bool z = t.x[b * 2048 + k] != -128; nz += z; any |= z; }
+        live += any;
+      }
+      for (int b = 0; b < n; ++b)
+        for (int i = 0; i < m; ++i) {
+          int64_t acc = 0;
+          for (int k = 0; k < K; ++k) acc += (int64_t)t.w()[k * 128 + i] * (t.x[b * 2048 + k] + 128);
+          want[b * ldc + i] = ref_q8(acc, t.bias[i], q);
+        }
+      npu_cnt_t c0, c1;
+      npu_read_cnts(&c0);
+      ok = ok && t.sp(m, K, n, ldc, t.bias.data(), q) == NPU_STATUS_OK && t.out == want;
+      npu_read_cnts(&c1);
+      const npu_cnt_t d = cnt_delta(c0, c1);
+      ok = ok && d.c[NPU_CNT_LOAD_A] == live * 32 + m && d.c[NPU_CNT_LOAD_B] == 0 && d.c[NPU_CNT_COMPUTE] == nz;
+    }
+    char what[80];
+    snprintf(what, sizeof(what), "SP tiles=%d N=%d", tiles, n);
+    check(ok, what);
+  }
+
+  // limits: one wrong value at a time, the list survives a refused RUN_SP
+  fill_i8(t.w(), 512 * 128);
+  for (int i = 0; i < 2; ++i) t.capture(i, 3, 70, i + 1);
+  const int32_t* b = t.bias.data();
+  const int8_t* w = t.w();
+  check(t.run_sp_at(w, 128, 512, 3, 128, 0, 128, b, 0, q) == 0, "SP good");
+  check(t.run_sp_at(w + 64, 128, 512, 3, 128, 0, 128, b, 0, q) == 2, "SP A not 128-byte aligned");
+  check(t.run_sp_at(w, 129, 512, 3, 129, 0, 128, b, 0, q) == 2, "SP M = 129");
+  check(t.run_sp_at(w, 0, 512, 3, 128, 0, 128, b, 0, q) == 2, "SP M = 0");
+  check(t.run_sp_at(w, 128, 256, 3, 128, 0, 128, b, 0, q) == 2, "SP K below the list");
+  check(t.run_sp_at(w, 128, 768, 3, 128, 0, 128, b, 0, q) == 2, "SP K above the list");
+  check(t.run_sp_at(w, 128, 512, 2, 128, 0, 128, b, 0, q) == 2, "SP N below the list");
+  check(t.run_sp_at(w, 128, 512, 4, 128, 0, 128, b, 0, q) == 2, "SP N above the list");
+  check(t.run_sp_at(w, 128, 512, 3, 127, 0, 128, b, 0, q) == 2, "SP ldc < M");
+  check(t.run_sp_at(w, 128, 512, 3, 128, 1, 128, b, 0, q) == 2, "SP a_off");
+  check(t.run_sp_at(w, 128, 512, 3, 128, 0, 127, b, 0, q) == 2, "SP b_off");
+  check(t.run_sp_at(w, 128, 512, 3, 128, 0, 128, b, 1, q) == 2, "SP bias per vector");
+  check(t.run_sp_at(w, 128, 512, 3, 128, 0, 128, b, 0, q8_of(1 << 30, 1, 0, -128, 127)) == 2, "SP shift");
+  check(t.run_sp_at(w, 128, 512, 3, 128, 0, 128, b, 0, q) == 0, "SP list kept after refused RUN_SPs");
+
+  // what drops the list
+  const auto list = [&](int tiles) { return t.sp(16, tiles * 256, 3, 16, b, q) == NPU_STATUS_OK; };
+  const auto one = [&]() { t.capture(0, 3, 70, 1); };
+  one(); check(list(1), "SP one tile");
+  one(); t.capture(1, 3, 70, 0); check(list(1), "SP_CAP 0: not recorded, list kept");
+  one(); t.capture(1, 3, 70, 2); t.capture(0, 3, 70, 0); check(list(2), "SP_CAP is used once");
+  one(); t.capture(2, 3, 70, 3); check(!list(1) && !list(2) && !list(3), "SP tile skipped");
+  one(); t.capture(1, 4, 70, 2); check(!list(1) && !list(2), "SP N changed");
+  one(); t.capture(0, 129, 70, 1); check(!list(1), "SP N = 129");
+  one(); t.capture(1, 3, 70, 2, 255); check(!list(1) && !list(2), "SP M = 255");
+  one(); t.capture(1, 3, 70, 9); check(!list(1) && !list(2), "SP tile 8");
+  one(); t.capture(1, 3, 70, 2, 257); check(!list(1) && !list(2), "SP recorded RUN refused");
+  one(); ln_good_cfg(); npu_ln_run(4); check(list(1), "SP list kept after a refused LN_RUN");
+  one(); ln_good_cfg(); npu_ln_run(1); check(!list(1), "SP list dropped by LN_RUN");
+  // 65536 nonzeros fit (N = 32, K = 2048), 33 tokens do not
+  for (int n = 32; n <= 33; ++n) {
+    for (int i = 0; i < 8; ++i) t.capture(i, n, 0, i + 1);
+    check((t.sp(16, 2048, n, 16, b, q) == NPU_STATUS_OK) == (n == 32), "SP value buffer limit");
+  }
+}
+
 int main() {
   test_model();
   test_counters();
@@ -1257,6 +1375,7 @@ int main() {
   test_ln();
   test_pf();
   test_ln_mq();
+  test_sp();
   printf("model test: %d / %d passed\n", tests - fails, tests);
   return fails ? 1 : 0;
 }
