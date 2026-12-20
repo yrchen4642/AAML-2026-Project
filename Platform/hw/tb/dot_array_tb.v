@@ -46,6 +46,12 @@ module dot_array_tb;
         .a_off_i        (a_off_i),
         .b_off_i        (b_off_i),
         .pack_i         (pack_i),
+        .sp_i           (1'b0),         // v3 Opt K 由 sp_tb 測
+        .sp_first_i     (1'b0),
+        .sp_snap_i      (1'b0),
+        .sp_snap_valid_o(),
+        .sp_idx_i       (7'd0),
+        .sp_res_o       (),
         .result_o       (result_o),
         .result2_o      (result2_o),
         .result_pair_o  (result_pair_o),

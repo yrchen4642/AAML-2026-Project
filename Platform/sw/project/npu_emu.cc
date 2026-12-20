@@ -40,6 +40,12 @@
 // values, as on the hardware. A hit adds nothing to LOAD_A; the prefetch reads
 // are not counted (the RTL overlaps them with LOAD_B and COMPUTE).
 //
+// v3 Opt K sparse FC (funct7 = 8, NPU_README.md section 27): a RUN_Q8 after
+// SP_CAP copies x + 128 of its outputs into emu_sp_x; RUN_SP multiplies them
+// with the transposed weights. Zero terms are skipped, which cannot change the
+// sum. Its counts: LOAD_A = bias words + 32 beats per column k that has a
+// nonzero in some token, COMPUTE = nonzeros (one per cycle), LOAD_B = 0.
+//
 // v3 Opt E softmax (funct7 = 4, NPU_README.md section 21): SM_LOAD copies the
 // LUT and EXP0 tables in, SM_RUN computes rows (sm_row below). Neither changes
 // the READ_CNT counters.
@@ -76,6 +82,51 @@ static bool      emu_have;
 static uintptr_t emu_have_addr;
 static uint32_t  emu_have_m, emu_have_k;
 static bool      emu_hit;                                              // this RUN uses the copy
+
+// v3 Opt K: SP_CAP (cleared by every RUN) and the recorded outputs
+static uint32_t  emu_cap;                                              // raw rs1
+static uint8_t   emu_sp_x[NPU_SP_MAX_N][NPU_MAX_K];                    // output + 128
+static bool      emu_sp_ok;
+static uint32_t  emu_sp_tiles, emu_sp_n, emu_sp_nz;
+
+void npu_emu_sp_cap(uint32_t tile_p1) { emu_cap = tile_p1; }
+
+// At an accepted RUN / RUN_Q8: does it record? Drops the list when it cannot.
+static bool cap_start(bool q8) {
+  const uint32_t t1 = emu_cap;
+  emu_cap = 0;
+  if (t1 == 0) return false;
+  const bool args = q8 && t1 <= NPU_MAX_K / NPU_SP_TILE && emu_m == NPU_SP_TILE && emu_n <= NPU_SP_MAX_N;
+#ifdef MUT_SP_NO_ORDER
+  const bool seq = t1 == 1 || emu_sp_ok;               // bug: tiles may be skipped, N may change
+#else
+  const bool seq = t1 == 1 || (emu_sp_ok && emu_sp_tiles == t1 - 1 && emu_sp_n == emu_n);
+#endif
+  if (!args || !seq) {
+    emu_sp_ok = false;
+    return false;
+  }
+  if (t1 == 1) {
+    emu_sp_nz = 0;
+    emu_sp_n  = emu_n;
+  }
+  emu_sp_ok    = true;
+  emu_sp_tiles = t1 - 1;                                // +1 when the RUN is done (cap_end)
+  return true;
+}
+
+static void cap_end(void) {
+  ++emu_sp_tiles;
+#ifndef MUT_SP_NO_OVERFLOW
+  if (emu_sp_nz > NPU_SP_MAX_NZ) emu_sp_ok = false;
+#endif
+}
+
+// A RUN that fails its checks uses SP_CAP up and drops the list.
+static void cap_reject(void) {
+  if (emu_cap) emu_sp_ok = false;
+  emu_cap = 0;
+}
 
 void npu_emu_set_a(const void* p) { emu_a = (uintptr_t)p; }
 void npu_emu_set_b(const void* p) { emu_b = (uintptr_t)p; }
@@ -188,8 +239,8 @@ static bool params_ok(void) { return params_ok_common() && (emu_c & 3u) == 0; }
 static int32_t q_act_min(void) { return (int16_t)(emu_qo_act & 0xFFFFu); }
 static int32_t q_act_max(void) { return (int16_t)(emu_qo_act >> 16); }
 
-static bool params_ok_q8(void) {
-  if (!params_ok_common()) return false;
+// The bias and requantization part, shared with RUN_SP.
+static bool params_ok_rq(void) {
   if (emu_bias & 3u) return false;
 #ifndef MUT_BIAS_VEC_NO_N_CHECK
   if (emu_bias_mode > NPU_BIAS_VEC) return false;
@@ -212,6 +263,8 @@ static bool params_ok_q8(void) {
   return true;
 }
 
+static bool params_ok_q8(void) { return params_ok_common() && params_ok_rq(); }
+
 uint32_t npu_emu_run(void) {
 #ifdef MUT_CNT_ON_ERR
   count_run();                    // bug: a rejected RUN also counts
@@ -222,11 +275,13 @@ uint32_t npu_emu_run(void) {
            (unsigned long)emu_ldc, (long)emu_ao, (long)emu_bo, (void*)emu_pf_addr,
            (unsigned long)emu_pf_m);
     emu_pf_addr = 0;              // SET_PF used up; the copy in the other bank stays
+    cap_reject();
     return NPU_STATUS_PARAM_ERR;  // no memory access, C untouched, counters unchanged
   }
   const int M = (int)emu_m, K = (int)emu_k, N = (int)emu_n;
   const int K4 = npu_k4(K);
   const int8_t* A = pf_start((uint32_t)K4);
+  cap_start(false);
 #ifndef MUT_CNT_ON_ERR
   count_run();
 #endif
@@ -291,11 +346,13 @@ uint32_t npu_emu_run_q8(void) {
            (long)(int32_t)emu_qo_ofs, (unsigned long)emu_qo_act, (void*)emu_bias,
            (unsigned long)emu_bias_mode);
     emu_pf_addr = 0;              // SET_PF used up; the copy in the other bank stays
+    cap_reject();
     return NPU_STATUS_PARAM_ERR;  // no memory access, C untouched, counters unchanged
   }
   const int M = (int)emu_m, K = (int)emu_k, N = (int)emu_n;
   const int K4 = npu_k4(K);
   const int8_t* A = pf_start((uint32_t)K4);
+  const bool cap = cap_start(true);
   count_run_q8();
 #ifdef MUT_Q8_LDC_WORDS
   const size_t ldc = (size_t)emu_ldc * 4;   // bug: ldc in words like RUN
@@ -335,11 +392,83 @@ uint32_t npu_emu_run_q8(void) {
       (void)lo; (void)hi;
 #endif
       C[(size_t)n * ldc + m] = (int8_t)y;   // MUT_Q8_NO_CLAMP: wraps like a plain cast
+      if (cap) {
+        const uint8_t x1 = (uint8_t)((int8_t)y + 128);
+        emu_sp_x[n][emu_sp_tiles * NPU_SP_TILE + m] = x1;
+        emu_sp_nz += x1 != 0;
+      }
     }
   }
+  if (cap) cap_end();
   pf_take();
   return NPU_STATUS_OK;
 }
+
+// ---------------------------------------------------------------------------
+// v3 Opt K: RUN_SP
+// ---------------------------------------------------------------------------
+static bool params_ok_sp(void) {
+  if (!emu_sp_ok || emu_sp_tiles < 1) return false;
+  if (emu_m < 1 || emu_m > NPU_SP_ROW) return false;
+#ifndef MUT_SP_NO_K_CHECK
+  if (emu_k != emu_sp_tiles * NPU_SP_TILE) return false;
+#endif
+  if (emu_n != emu_sp_n) return false;
+  if (emu_ldc < emu_m || emu_ldc > NPU_MAX_LDC) return false;
+  if (emu_ao != 0 || emu_bo != 128) return false;
+  if (emu_a & (NPU_SP_ROW - 1u)) return false;
+  if (emu_bias_mode != NPU_BIAS_ROW) return false;
+  return params_ok_rq();
+}
+
+uint32_t npu_emu_run_sp(void) {
+  if (!params_ok_sp()) {
+    printf("[NPU EMU] RUN_SP limit violated M=%lu K=%lu N=%lu ldc=%lu list=%d,%lu,%lu\n",
+           (unsigned long)emu_m, (unsigned long)emu_k, (unsigned long)emu_n,
+           (unsigned long)emu_ldc, (int)emu_sp_ok, (unsigned long)emu_sp_tiles,
+           (unsigned long)emu_sp_n);
+    emu_pf_addr = 0;
+    cap_reject();
+    return NPU_STATUS_PARAM_ERR;
+  }
+  emu_pf_addr = 0;                // not used, and both A banks are overwritten
+  emu_cap = 0;
+  emu_have = false;
+  const int M = (int)emu_m, K = (int)emu_k, N = (int)emu_n;
+  const int8_t*  WT   = (const int8_t*)emu_a;
+  const int32_t* bias = (const int32_t*)emu_bias;
+  int8_t*        C    = (int8_t*)emu_c;
+  const int32_t  lo = q_act_min(), hi = q_act_max();
+  uint32_t live = 0, nz = 0;
+  for (int k = 0; k < K; ++k) {
+    bool any = false;
+    for (int n = 0; n < N; ++n) any |= emu_sp_x[n][k] != 0;
+    live += any;
+  }
+  for (int n = 0; n < N; ++n) {
+    int32_t acc[NPU_SP_ROW] = {0};
+    for (int k = 0; k < K; ++k) {
+      const int32_t x = emu_sp_x[n][k];
+      if (x == 0) continue;
+      ++nz;
+      for (int m = 0; m < M; ++m) acc[m] += WT[(size_t)k * NPU_SP_ROW + m] * x;
+    }
+    for (int m = 0; m < M; ++m) {
+      const int32_t x = (int32_t)((uint32_t)acc[m] + (uint32_t)(bias ? bias[m] : 0));
+      int32_t y = (int32_t)((uint32_t)emu_mbqm(x, (int32_t)emu_qm_mult, (int32_t)emu_qm_shift) +
+                            emu_qo_ofs);
+      y = y < lo ? lo : y;
+      y = y > hi ? hi : y;
+      C[(size_t)n * emu_ldc + m] = (int8_t)y;
+    }
+    emu_cnt[NPU_CNT_WRITE_C] +=
+        ((uint32_t)((emu_c + (uintptr_t)n * emu_ldc) & 3u) + emu_m + 3u) / 4u;
+  }
+  emu_cnt[NPU_CNT_LOAD_A]  += live * (NPU_SP_ROW / 4u) + (bias ? emu_m : 0u);
+  emu_cnt[NPU_CNT_COMPUTE] += nz;
+  return NPU_STATUS_OK;
+}
+
 // ---------------------------------------------------------------------------
 // Opt 5: LayerNorm
 // ---------------------------------------------------------------------------
@@ -509,6 +638,9 @@ uint32_t npu_emu_ln_run(uint32_t pass) {
            (unsigned long)emu_ln_rows, (unsigned long)emu_ln_cols, (unsigned long)emu_ln_flags);
     return NPU_STATUS_PARAM_ERR;  // no memory access, X / S unchanged
   }
+#ifndef MUT_SP_LN_KEEPS
+  emu_sp_ok = false;              // v3 Opt K: the recorded values live in the X buffer
+#endif
   const int R = (int)emu_ln_rows, C = (int)emu_ln_cols;
   if (pass == 1) {
     const int8_t* in1 = (const int8_t*)emu_ln_addr[NPU_LN_IN1];

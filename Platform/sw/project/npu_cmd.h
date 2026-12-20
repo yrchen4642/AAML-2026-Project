@@ -25,14 +25,19 @@
 // v3 Opt I: at the end of LN pass 1 / 2 the NPU quantizes each row's S to
 // MEAN / VAR with mean_quant's Q32 test; rows it cannot decide are left to
 // the CPU (NPU_README.md section 25).
+// v3 Opt K (funct7 = 8, funct3 = 1, 2): SP_CAP makes a RUN_Q8 also record its
+// nonzero outputs inside the NPU; RUN_SP is the FC that reads them, and only
+// loads and multiplies the weight columns that meet a nonzero
+// (NPU_README.md section 27).
 // =============================================================================
 #ifndef NPU_CMD_H
 #define NPU_CMD_H
 
 #include <stdint.h>
 
-#define NPU_IF_VERSION 8   // 2 + funct7 = 1 (Opt 3) + funct7 = 2 (Opt 5) + funct7 = 4 (v3 Opt E)
+#define NPU_IF_VERSION 9   // 2 + funct7 = 1 (Opt 3) + funct7 = 2 (Opt 5) + funct7 = 4 (v3 Opt E)
                            // + SET_BIAS rs2 (v3 Opt F) + funct7 = 8 (v3 Opt G) + LN_RD_Q (v3 Opt I)
+                           // + SP_CAP, RUN_SP (v3 Opt K)
 
 // ---- Commands: cfu_raw_op(funct3, funct7 = 0, rs1, rs2) -> rd ---------------
 #define NPU_F3_SET_A   0   // rs1 = byte address of A tile row 0         rd = 0
@@ -148,7 +153,7 @@
 
 // ---- v3 Opt G command (A prefetch): cfu_raw_op(funct3, funct7 = 8, rs1, rs2) --
 // funct7 bit 3 selects it (bits 0 to 2 are then ignored). funct3 = 7 stays
-// READ_CNT; funct3 = 1 to 6 do nothing and return 0.
+// READ_CNT; funct3 = 1, 2 are v3 Opt K (below); 3 to 6 do nothing and return 0.
 #define NPU_F7_PF        8
 #define NPU_F3_SET_PF    0  // rs1 = byte address of the next A tile (0 = none), rs2 = its M   rd = 0
 // SET_PF is used by the next RUN / RUN_Q8 only: that RUN clears it, even when it
@@ -160,6 +165,31 @@
 // with an AXI error keeps no copy. A RUN with PARAM_ERR, LN and softmax
 // commands keep it. SW must not change the tile between the two RUNs, and the
 // tile must not overlap the C of the RUN that reads it.
+
+// ---- v3 Opt K commands (sparse FC): cfu_raw_op(funct3, funct7 = 8, rs1, rs2) --
+#define NPU_F3_SP_CAP    1  // rs1 = tile + 1 (0 = do not record)                rd = 0
+#define NPU_F3_RUN_SP    2  // BLOCKING                                          rd = status
+// SP_CAP is used by the next RUN / RUN_Q8 / RUN_SP only, which clears it. A
+// RUN_Q8 with rs1 = t + 1 runs as usual and also records every output byte that
+// is not -128, as column k = 256 * t + m of token n. Recording needs t in 0..7,
+// M = 256, N <= 128, and tiles in order with one N: t = 0 starts a new list,
+// t > 0 needs tiles 0..t-1 already in it. Anything else, an AXI error, more than
+// NPU_SP_MAX_NZ nonzeros or a rejected RUN drops the list (the RUN itself is not
+// affected); so does every accepted LN_RUN (the values live in the LN X buffer).
+//
+// RUN_SP, with x[n][k] the recorded bytes (K = 256 * recorded tiles):
+//   C[n*ldc + m] = requant(sum_{k<K} WT[k][m] * (x[n][k] + 128) + bias[m])
+// SET_A = WT, int8 [K][NPU_SP_ROW] (the weights transposed, one 128-byte row per
+// k), NPU_SP_ROW-byte aligned; SET_C, SET_MK, SET_NL, SET_BIAS, SET_QM, SET_QO
+// as for RUN_Q8. It returns PARAM_ERR unless there is a list, M <= NPU_SP_ROW,
+// K and N are the list's, SET_OFS is (0, 128), the bias index is NPU_BIAS_ROW
+// and the RUN_Q8 limits hold (SET_B is not used, SET_PF is dropped). The list
+// stays, so the next 128 outputs are one more RUN_SP. Both A banks are
+// overwritten: a prefetched tile is lost.
+#define NPU_SP_ROW        128
+#define NPU_SP_TILE       256
+#define NPU_SP_MAX_N      128
+#define NPU_SP_MAX_NZ     65536
 
 #define NPU_LN_MAX_ROWS   128
 #define NPU_LN_MAX_COLS   512
@@ -237,6 +267,8 @@ void     npu_emu_set_pf(const void* p, uint32_t m);        // raw rs2
 void     npu_emu_set_qm(uint32_t mult, uint32_t shift);   // raw 32-bit rs1, rs2
 void     npu_emu_set_qo(uint32_t ofs, uint32_t act);      // raw 32-bit rs1, rs2
 uint32_t npu_emu_run_q8(void);
+void     npu_emu_sp_cap(uint32_t tile_p1);                 // raw rs1
+uint32_t npu_emu_run_sp(void);
 void     npu_emu_ln_set(uint32_t idx, uint32_t val);       // raw rs1, rs2
 void     npu_emu_ln_set_ptr(uint32_t idx, const void* p);  // idx 0-4 (host pointers)
 uint32_t npu_emu_ln_run(uint32_t pass);
@@ -270,6 +302,8 @@ static inline void npu_set_qo(int32_t ofs, int32_t act_min, int32_t act_max) {
   npu_emu_set_qo((uint32_t)ofs, npu_qo_rs2(act_min, act_max));
 }
 static inline uint32_t npu_run_q8(void)                      { return npu_emu_run_q8(); }
+static inline void     npu_sp_cap(int tile)                  { npu_emu_sp_cap((uint32_t)(tile + 1)); }
+static inline uint32_t npu_run_sp(void)                      { return npu_emu_run_sp(); }
 static inline void     npu_ln_set(uint32_t idx, int32_t v)   { npu_emu_ln_set(idx, (uint32_t)v); }
 static inline void     npu_ln_set_ptr(uint32_t idx, const void* p) { npu_emu_ln_set_ptr(idx, p); }
 static inline uint32_t npu_ln_run(int pass)                  { return npu_emu_ln_run((uint32_t)pass); }
@@ -327,6 +361,12 @@ static inline void npu_set_qo(int32_t ofs, int32_t act_min, int32_t act_max) {
 }
 static inline uint32_t npu_run_q8(void) {
   return cfu_raw_op(NPU_F3_RUN_Q8, NPU_F7_Q8, 0, 0);
+}
+static inline void npu_sp_cap(int tile) {   // tile = -1: do not record
+  cfu_raw_op(NPU_F3_SP_CAP, NPU_F7_PF, (uint32_t)(tile + 1), 0);
+}
+static inline uint32_t npu_run_sp(void) {
+  return cfu_raw_op(NPU_F3_RUN_SP, NPU_F7_PF, 0, 0);
 }
 static inline void npu_ln_set(uint32_t idx, int32_t v) {
   cfu_raw_op(NPU_F3_LN_SET, NPU_F7_LN, idx, (uint32_t)v);

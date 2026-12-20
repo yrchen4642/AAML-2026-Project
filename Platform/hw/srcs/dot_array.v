@@ -26,6 +26,13 @@
 //   S6：剩下的 1 層加上兩個 accumulator，last 時存下來
 //   S7：pack_i = 0 時兩個 field 合起來，輸出
 // result_valid_o 在 valid_i 之後第 7 個 cycle（P = 64、128 時第 8 個），每個 cycle 都可以送新的 entry。
+//
+// v3 Opt K：RUN_SP（sp_i = 1，只有 P = 128 有）改成每個 lane 各自累加，不用 adder tree：
+//   a_entry_i 是權重轉置之後的一列（第 l 個 byte 是第 l 個輸出的權重），b_off_i 放這個 cycle 的 x（0–255），
+//   所有 lanes 乘同一個 x；b 的 S1 register 清成 0，所以 b + b_off 就是 x，不用另外的 mux。
+//   sp_first_i = 1：這個 cycle 開始重新累加。sp_snap_i = 1：同時把到上一個 cycle 為止的 128 個和存進 snapshot。
+//   x = 0 的 cycle 不影響和，所以沒有 valid。|和| ≤ 2048·128·255 < 2^26，存 27 bits。
+//   sp_snap_valid_o 之後 sp_idx_i 選一個和，3 個 cycle 後在 sp_res_o。
 module dot_array #(
     parameter P = 32                        // lanes，2 的次方，4–128
 ) (
@@ -43,6 +50,13 @@ module dot_array #(
     input      signed [8:0]     a_off_i,    // [-128, 128]，RUN 期間不變
     input      signed [8:0]     b_off_i,
     input                       pack_i,     // RUN 期間不變
+
+    input                       sp_i,       // v3 Opt K，RUN 期間不變
+    input                       sp_first_i,
+    input                       sp_snap_i,
+    output                      sp_snap_valid_o,
+    input      [ 6:0]           sp_idx_i,
+    output     signed [31:0]    sp_res_o,
 
     output reg signed [31:0]    result_o,
     output reg signed [31:0]    result2_o,  // pack_i = 1 時第二列的結果
@@ -70,13 +84,15 @@ module dot_array #(
     always @(posedge clk) begin
         a_s1  <= a_entry_i;
         a2_s1 <= a2_entry_i;
-        b_s1  <= b_entry_i;
+        b_s1  <= sp_i ? {(8*P){1'b0}} : b_entry_i;
     end
 
     wire signed [8:0] a_off_s1 [0:N_GRP-1];
     wire signed [8:0] b_off_s1 [0:N_GRP-1];
     wire [LANE_W-1:0] lanes_s1 [0:N_GRP-1];
     wire              hi_s1    [0:N_GRP-1];
+    wire              acc_s1   [0:N_GRP-1];
+    wire              snap_s2  [0:N_GRP-1];
 
     generate
         for (g = 0; g < N_GRP; g = g + 1) begin : g_grp
@@ -84,18 +100,26 @@ module dot_array #(
             (* equivalent_register_removal = "no" *) (* keep = "true" *) reg signed [8:0] b_off_g_r;
             (* equivalent_register_removal = "no" *) (* keep = "true" *) reg [LANE_W-1:0] lanes_g_r;
             (* equivalent_register_removal = "no" *) (* keep = "true" *) reg              hi_g_r;
+            (* equivalent_register_removal = "no" *) (* keep = "true" *) reg              acc_g_r;
+            (* equivalent_register_removal = "no" *) (* keep = "true" *) reg              snap1_g_r;
+            (* equivalent_register_removal = "no" *) (* keep = "true" *) reg              snap2_g_r;
 
             always @(posedge clk) begin
                 a_off_g_r <= a_off_i;
                 b_off_g_r <= b_off_i;
                 lanes_g_r <= lanes_i;
                 hi_g_r    <= pack_i && pair_i;
+                acc_g_r   <= sp_i && !sp_first_i;
+                snap1_g_r <= sp_i && sp_snap_i;
+                snap2_g_r <= snap1_g_r;
             end
 
             assign a_off_s1[g] = a_off_g_r;
             assign b_off_s1[g] = b_off_g_r;
             assign lanes_s1[g] = lanes_g_r;
             assign hi_s1[g]    = hi_g_r;
+            assign acc_s1[g]   = acc_g_r;
+            assign snap_s2[g]  = snap2_g_r;
         end
     endgenerate
 
@@ -104,6 +128,10 @@ module dot_array #(
     // reset 後的內容不會被用到，accumulator 只在對應的 valid 時更新。
     wire signed [TREE_LO-1:0] node_lo [0:2*P-2];
     wire signed [TREE_HI-1:0] node_hi [0:2*P-2];
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [27*P-1:0] sp_q;               // snapshot，P = 128 才有用
+    /* verilator lint_on UNUSEDSIGNAL */
 
     generate
         for (l = 0; l < P; l = l + 1) begin : g_lane
@@ -114,17 +142,34 @@ module dot_array #(
 
             wire signed [8:0] ax0 = a + a_off_s1[G];
 
-            reg signed [24:0] ax_s2;
-            reg signed [8:0]  bx_s2;
+            wire signed [24:0] ax = {a1[7], a1, 16'h0000} + {{16{ax0[8]}}, ax0};
+            wire signed [8:0]  bx = b + b_off_s1[G];
             // |ax·bx + 2^15| < 2^32，bit 33 和 bit 32 一樣，只用到 [32:0]
             /* verilator lint_off UNUSEDSIGNAL */
-            (* use_dsp = "yes" *) reg signed [33:0] q_s3;
+            wire signed [33:0] q_s3;
             /* verilator lint_on UNUSEDSIGNAL */
 
-            always @(posedge clk) begin
-                ax_s2 <= (l < lanes_s1[G]) ? ({a1[7], a1, 16'h0000} + {{16{ax0[8]}}, ax0}) : 25'sd0;
-                bx_s2 <= (l < lanes_s1[G]) ? (b + b_off_s1[G]) : 9'sd0;
-                q_s3  <= ax_s2 * bx_s2 + 34'sd32768;
+            // S2（DSP 的 A、B register）、S3（P register）
+            dsp_lane u_dsp_lane (
+                .clk   (clk),
+                .clr_i (l >= lanes_s1[G]),
+                .acc_i (acc_s1[G]),
+                .a_i   (ax),
+                .b_i   (bx),
+                .q_o   (q_s3)
+            );
+
+            if (P == 128) begin : g_snap        // v3 Opt K，l / 16 是讀的時候的組
+                reg [26:0] snap_r;
+
+                always @(posedge clk) begin
+                    if (snap_s2[l / 16])
+                        snap_r <= q_s3[26:0];
+                end
+
+                assign sp_q[27*l +: 27] = snap_r;
+            end else begin : g_no_snap
+                assign sp_q[27*l +: 27] = 27'd0;
             end
 
             // leaf：heap 的 index P-1 .. 2P-2。lo = q[15:0] - 2^15，就是把 bit 15 反過來當 sign。
@@ -158,6 +203,47 @@ module dot_array #(
                 assign node_lo[n] = sum_lo;
                 assign node_hi[n] = sum_hi;
             end
+        end
+    endgenerate
+
+    // ---------------- v3 Opt K：snapshot ----------------
+    // boundary 到 S2 的 cycle，DSP 的 P 是前一個 token 的和，同一個 edge P 重新開始、snapshot 存下來。
+    // 讀：第一級把 sp_idx_i 複製 8 份，第二級 8 組各自 16 選 1，第三級 8 選 1 再減掉 2^15。
+    generate
+        if (P == 128) begin : g_sp
+            reg        snap_v_r;
+            reg [2:0]  grp1_r;
+            reg [2:0]  grp2_r;
+            reg signed [31:0] res_r;
+            wire [26:0] mid [0:7];
+
+            for (g = 0; g < 8; g = g + 1) begin : g_mid
+                (* equivalent_register_removal = "no" *) (* keep = "true" *) reg [3:0] idx_r;
+                reg [26:0]      mid_r;
+
+                always @(posedge clk) begin
+                    idx_r <= sp_idx_i[3:0];
+                    mid_r <= sp_q[27*(16*g + idx_r) +: 27];
+                end
+
+                assign mid[g] = mid_r;
+            end
+
+            always @(posedge clk) begin
+                snap_v_r <= snap_s2[0];
+                grp1_r   <= sp_idx_i[6:4];
+                grp2_r   <= grp1_r;
+                res_r    <= {{5{mid[grp2_r][26]}}, mid[grp2_r]} - 32'sd32768;
+            end
+
+            assign sp_snap_valid_o = snap_v_r;
+            assign sp_res_o        = res_r;
+        end else begin : g_no_sp
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire unused_sp = &{1'b0, sp_idx_i, sp_q};
+            /* verilator lint_on UNUSEDSIGNAL */
+            assign sp_snap_valid_o = 1'b0;
+            assign sp_res_o        = 32'sd0;
         end
     endgenerate
 
