@@ -497,16 +497,21 @@ bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
   const bool to_merged = aaml_fusion_bmm_target(context, node, &merged, &heads) &&
                          heads == batches;
   // ATTN hand-off (fusion.cc): LHS already padded to the NPU's stride.
-  if (staged && (staged_stride != ((K + 3) & ~3) || staged_rows != batches * R)) return false;
+  // One row per head instead of R (plan_row0): all R rows of a head are equal,
+  // and so are the output's, whose one reader takes row 0 (merged layout only).
+  const bool row0 = staged && R > 1 && staged_rows == batches;
+  if (row0 && !to_merged) return false;
+  const int Rn = row0 ? 1 : R;
+  if (staged && (staged_stride != ((K + 3) & ~3) || staged_rows != batches * Rn)) return false;
   // v3 Opt F hand-off: RHS already transposed ([batches * C][K], rows vt_ld
   // apart), the tensor was not written.
   if (vt && vt_ld != ((K + 3) & ~3)) return false;
-  if (!npu_bmm_int8_kn_batch(x, y, to_merged ? merged : out, batches, R, C, K, q,
+  if (!npu_bmm_int8_kn_batch(x, y, to_merged ? merged : out, batches, Rn, C, K, q,
                              to_merged ? (size_t)C : (size_t)R * C,
                              to_merged ? batches * C : 0, to_merged, staged,
                              staged_npu, vt))
     return false;
-  if (to_merged) aaml_fusion_bmm_done(node);
+  if (to_merged) aaml_fusion_bmm_done(node, row0);
   return true;
 }
 

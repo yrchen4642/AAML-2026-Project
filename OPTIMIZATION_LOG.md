@@ -28,6 +28,7 @@
 | v3 Opt J | NPU 改用 AXI 4-outstanding burst 與 full-tail prefetch；CPU 與 NPU 切開 critical path、整理 reset tree，clock 拉到 90 MHz，指令和 driver 不變 | 0.024G | 0.016G | 0.008G | 上板 5/5 PASS（`hw-v3`，90 MHz 每筆 0.270 s、五筆合計 1.374 s），完整 SoC post-route（90 MHz）WNS +0.182 ns |
 | TANH 查表 | software（陳彥儒）：pooler 的 int8 TANH 在 Prepare 用原本的 reference 把 256 種輸入算成一張表，Eval 只查表 | 0.0237G | 0.016G | 0.008G | 上板 5/5 PASS（`integration-v3`，bitstream 和 Opt J 同一份 RTL），五筆合計 1.345 s（同一塊板子上 Opt J 是 1.373 s） |
 | ATTN 表快取 | software（陳彥儒）：`run_attn` 每組 ATTN 記住上次建好的 MUL／mask ADD／ADD 合成表，k1、k2 和 mask 都沒變就沿用，不再每次 Eval 重建 | 0.0227G | 0.016G | 0.007G | 上板 5/5 PASS（`integration-v3`，同一份 optJ bitstream），五筆合計 1.298 s（同一塊板子上 TANH 查表是 1.345 s） |
+| 2c 的 P·V、O FC 只算一列 | software：2c 的 5 層裡 125 列都一樣，P·V 和 O FC 只算第 0 列，再由 NPU 複製成 125 列（`NPU_README.md` 第 16.6 節） | 尚待上板 | – | – | host 和隨機輸入測試通過，bitstream 和 Opt J 相同 |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 

@@ -376,6 +376,50 @@ static void test_fc_vt(int N, int K, int M, int w_off, int buf_off, bool want_us
   report(ok, true, msg);
 }
 
+// npu_fc_int8_repeat: every input row equals row 0, against the original FC on
+// the full input. All int8 output values appear in the copy step. alias: the
+// output starts at the input's row 0 (the memory planner may overlap them).
+static void test_fc_repeat(int N, int K, int M, int buf_off, bool want_used, bool alias = false) {
+  FullyConnectedParams p = rand_params(rnd(0, 1) == 0);
+  Buf8 in((size_t)N * K, buf_off), w((size_t)M * K, buf_off);
+  fill_i8(in.p(), (size_t)K);
+  for (int n = 1; n < N; ++n) memcpy(in.p() + (size_t)n * K, in.p(), (size_t)K);
+  fill_i8(w.p(), (size_t)M * K);
+  std::vector<int32_t> bias(M);
+  for (auto& x : bias) x = rnd(-60000, 60000);
+  const bool with_bias = rnd(0, 3) != 0;
+  const int df[2] = {M, K}, dout[2] = {N, M};
+  RuntimeShape fs(2, df), os(2, dout);
+  std::vector<int8_t> want((size_t)N * M);
+  orig_fc(p, fs, os, in.p(), w.p(), with_bias ? bias.data() : nullptr, want.data());
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  for (int n = 1; n < N; ++n) memset(in.p() + (size_t)n * K, 0x5a, (size_t)K);  // must not be read
+  OutBuf out((size_t)N * M, rnd(0, 3));
+  Buf8 both((size_t)N * (K > M ? K : M), 0);
+  memcpy(both.p(), in.p(), (size_t)K);
+  const NpuOpStats s0 = npu_stats.fc;
+  const bool used = npu_fc_int8_repeat(alias ? both.p() : in.p(), w.p(),
+                                       with_bias ? bias.data() : nullptr,
+                                       alias ? both.p() : out.p(), N, K, M, q);
+  const NpuOpStats d = op_delta(s0, npu_stats.fc);
+  const std::vector<int8_t> got =
+      alias ? std::vector<int8_t>(both.p(), both.p() + (size_t)N * M) : out.vec();
+  // The copy is always RUN_Q8; row 0 is too unless its shift is positive.
+  const unsigned long copy_runs = (unsigned long)(M + NPU_MAX_M - 1) / NPU_MAX_M;
+  const bool same = got == want;
+  const bool ok = used == want_used && out.guards_ok() &&
+                  (!used || (same && d.fallbacks == 0 &&
+                             (!npu_use_q8 ||
+                              d.q8_runs == (p.output_shift > 0 ? copy_runs : d.runs))));
+  char msg[200];
+  snprintf(msg, sizeof msg,
+           "FC repeat N=%d K=%d M=%d buf+%d alias=%d shift=%d -> %s runs=%lu q8=%lu data %s", N, K,
+           M, buf_off, (int)alias, p.output_shift, used ? "npu" : "not used",
+           (unsigned long)d.runs, (unsigned long)d.q8_runs, !used || same ? "same" : "DIFFERENT");
+  report(ok, true, msg);
+}
+
 // v3 Opt G: an FC with several A tiles sends SET_PF for every tile but the
 // first, so only the first tile is read in LOAD_A (C model counters). The
 // weights are then changed and the FC run again: the C model keeps the copy a
@@ -712,6 +756,19 @@ int main(int argc, char** argv) {
   npu_use_sm = false;
   test_softmax(4, 8, 8, false, 1.0f, false);            // switched off
   npu_use_sm = true;
+
+  // ---- one-row FC repeated (plan_row0) ------------------------------------
+  for (int pass = 0; pass < 2; ++pass) {
+    npu_use_q8 = pass == 0;                              // pass 1: RUN + CPU requantize
+    test_fc_repeat(125, 512, 512, 0, true);              // BERT's output FC
+    test_fc_repeat(125, 512, 512, 0, true, true);
+    for (int i = 0; i < 30; ++i)
+      test_fc_repeat(rnd(1, 200), rnd(1, 300), rnd(1, 300), rnd(0, 3), true);
+    test_fc_repeat(512, 8, 512, 0, true);
+    test_fc_repeat(513, 8, 16, 0, false);                // too many rows / columns
+    test_fc_repeat(4, 8, 513, 0, false);
+  }
+  npu_use_q8 = true;
 
   // ---- BERT-Medium (seq 125, hidden 512, 8 heads x 64, FFN 2048) ----------
   // RUNs per call from NPU_README.md section 7.1, first with RUN_Q8 (Opt 3),

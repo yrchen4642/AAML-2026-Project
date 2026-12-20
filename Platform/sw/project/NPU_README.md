@@ -1092,7 +1092,7 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
   - `aaml_fusion_fc`：`dead` 的 FC 直接回傳 true，設 `g.done`，同組的 RESHAPE、TRANSPOSE 照 13.3 的機制跳過。
   - `aaml_fusion_eval`：角色 3 的 op 直接回傳 true。`batch_matmul.cc` 的 Eval 開頭多一行 `aaml_fusion_eval`，其他 BMM 都拿到 false，照原本的方式跑。
   - `run_attn`：查表結果對任何分數都一樣，所以只用 `luts[lut_of_col[c]][0]` 算第 0 列的 softmax，其他列直接複製。交給 P·V 的 `g_staged`（13.11）也一樣，第 0 列照算、其他列複製，padding 不動。
-- P·V 和 FC(O) 照常在 NPU 上跑 125 列。每次 inference FC 50 → 38 次、BMM 128 → 80 次、`RUN_Q8` 613 → 469 次，全部走 NPU。
+- P·V 和 FC(O) 照常在 NPU 上跑 125 列（2026-12-20 起只算一列，見 16.6）。每次 inference FC 50 → 38 次、BMM 128 → 80 次、`RUN_Q8` 613 → 469 次，全部走 NPU。
 
 ### 16.3 為什麼安全
 
@@ -1119,6 +1119,27 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
   - MUL 幾乎都是 ATTN：layer 1、4 各 8.33M，2c 的 5 層各約 0.72M，最後一層 0.13M。
 - 和 Opt 5 一樣用第一次 inference 的 profile 比：176.9M → 128.15M。FC 84.5M → 73.4M、MUL 58.3M → 20.5M、BMM 12.5M → 10.3M。
 - Opt 4 的 bitstream 上（2026-12-14，沒有 LN_NPU、原模型）：平均 420.75M → 360.62M（−14.3%）。
+
+### 16.6 P·V 和 O FC 也只算一列（2026-12-20，`plan_row0`）
+
+2c 的層裡，同一個 head 的 125 列機率都一樣，所以 P·V 的 125 列一樣，O FC 的 125 列也一樣。這只靠 16.1 的條件，對任何輸入都成立。layer 7 只算 token 0（第 15 節），本來就是一列，所以用在 5 層。
+
+**做法**
+- `plan_row0()`（在 `plan_const_attn()` 之後）：`const_row` 的 ATTN → BMM_OUT → FULLY_CONNECTED，而且 RESHAPE 的輸出只有這個 FC 讀，才標記。`aaml_fusion_stats.row0` 是標記了幾層。
+- `run_attn`：`g_staged` 只寫每個 head 一列（8 列，原本 1,000 列）。
+- `batch_matmul.cc`：每個 head 只算第 0 列，RESHAPE 的輸出只寫第 0 列（512 bytes）。
+- `npu_fc_int8_repeat`（`npu_api.cc`）：先用 N = 1 的 `RUN_Q8` 算出一列，再用兩筆 `RUN_Q8` 把它寫到 125 列。複製的 RUN 用 K = 4、A 和 B 都是 0，`bias[m] = 2 · row[m]`，multiplier 2^30、shift 0（剛好乘 1/2），所以輸出就是 `row[m]`。不用改 hardware。
+
+**退回的路徑**：BMM 不能用時 `aaml_fusion_staged_release` 把那一列寫滿整個機率 tensor；FC 不能用時 `fc_row0` 先把輸入的其他列補滿，再跑原本的 FC；複製的 RUN 失敗時由 CPU 複製。`APP_DEFINES += -DAAML_NO_ROW0` 可以關掉。
+
+**測試**
+- host model（和 `2cccd3a` 比）：golden 5/5，400 筆隨機輸入（seed 1、7）每個 bit 都一樣。一筆 inference FC 38 → 43 次、`RUN_Q8` 267 → 277 次，fallback 0、error 0。
+- 每個 op 的輸出（sample 4）：359 個裡 339 個一樣。不一樣的 20 個是這 5 層的 BMM、RESHAPE（只有第 0 列有寫），以及 LN_NPU 裡本來就不寫的 ADD、MUL（buffer 殘值）。O FC 和 LayerNorm 的輸出都一樣。
+- 三條退回的路徑和 softmax 改在 CPU 算（`npu_use_sm = false`）各跑一次 golden，logits 不變；拿掉補滿的步驟，兩種都會 FAIL。
+- `host_test`：`npu_fc_int8_repeat` 70 個 case，包含輸出和輸入重疊。`run_host_test.sh` 全部 PASS，21 個 mutant 都抓到。
+- RTL simulation（Opt J 的 RTL，M = 256、K = 4、N = 125 兩筆，值包含全部 256 種 int8）：DDR latency 4 和 80 cycles 的結果都正確，沒有寫到範圍外。兩筆一共 69,449 cycles（latency 80），因為 `requant_unit` 一個 cycle 出一個值；算一列的兩個 tile 是 66,780 cycles。
+
+**上板**：尚待上板。
 
 ## 17. v3 Opt A：讀 B、算、寫 C 重疊（`gemm_engine.v`）
 

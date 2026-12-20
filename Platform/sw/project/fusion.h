@@ -74,7 +74,9 @@ bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
 // (TRANSPOSE and RESHAPE then skip). false: write the BMM output as usual.
 bool aaml_fusion_bmm_target(TfLiteContext* context, const TfLiteNode* node, int8_t** out,
                             int* heads);
-void aaml_fusion_bmm_done(const TfLiteNode* node);
+// row0_only: only row 0 of that output was written (ATTN handed over one row
+// per head); the FC that reads it fills or replaces the rest (aaml_fusion_fc).
+void aaml_fusion_bmm_done(const TfLiteNode* node, bool row0_only = false);
 
 // ATTN -> BATCH_MATMUL hand-off: when an ATTN chain's output is read only by
 // a BATCH_MATMUL (first input), ATTN writes it to an internal buffer with rows
@@ -83,6 +85,8 @@ void aaml_fusion_bmm_done(const TfLiteNode* node);
 // aaml_fusion_staged_release(used): used = false writes the tensor first.
 // *npu_written (if given): true when the NPU wrote all of it (no dirty
 // cache line, the BMM need not clean it).
+// *rows = heads instead of heads * N: every row of a head is the same and only
+// one per head is there (plan_row0); the BMM computes row 0 alone.
 const int8_t* aaml_fusion_staged_input(TfLiteContext* context, const TfLiteNode* node,
                                        int* row_stride, int* rows, bool* npu_written = nullptr);
 void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, bool used);
@@ -104,6 +108,7 @@ struct AamlFusionStats {
   uint32_t ln_lost;                   // of those, pass 3 failed: result invalid, since reset
   uint32_t fused_calls, skipped_ops;  // since the last reset
   uint32_t const_attn;   // 2c: ATTN chains with constant scores (Q, K, QK^T not run)
+  uint32_t row0;         // of those, P x V and the output FC compute one row (plan_row0)
   uint32_t vt;           // v3 Opt F: FC_HEADS whose output only feeds a BMM's second input
 };
 extern AamlFusionStats aaml_fusion_stats;

@@ -790,6 +790,33 @@ void npu_fc_vt_unpack(int8_t* dst, int heads, int N, int H) {
 
 void npu_fc_vt_cache_reset(void) { g_vtc.n = 0; }
 
+// -----------------------------------------------------------------------------
+// fully_connected with equal input rows: compute row 0, copy it on the NPU.
+// The copy is RUN_Q8 with K = 4 on g_zero (A rows and B vectors all 0, offsets
+// 0): x = 0 + bias[m], bias[m] = 2 * row[m], and multiplier 2^30 with shift 0 is
+// exactly 1/2 in TFLM's rounding, so it writes row[m] to every output row.
+// -----------------------------------------------------------------------------
+#define NPU_REP_MAX (NPU_MAX_K / 4)   // M rows of A and N vectors of B, 4 bytes each, in g_zero
+static int8_t  g_rep_row[NPU_REP_MAX] __attribute__((aligned(NPU_CACHE_LINE)));
+static int32_t g_rep_bias[NPU_REP_MAX] __attribute__((aligned(NPU_CACHE_LINE)));
+
+bool npu_fc_int8_repeat(const int8_t* input, const int8_t* filter, const int32_t* bias,
+                        int8_t* output, int rows, int K, int M, const NpuQuant& q) {
+  if (rows < 1 || rows > NPU_REP_MAX || M < 1 || M > NPU_REP_MAX) return false;
+  NpuOpStats& st = npu_stats.fc;
+  if (!run_op(st, filter, bias, M, K, input, 1, g_rep_row, q)) return false;
+  for (int m = 0; m < M; ++m) g_rep_bias[m] = 2 * g_rep_row[m];
+  if (!g_vtc.zero_clean) {                       // .bss: crt0 may have left dirty lines
+    st.clean_lines += cache_clean(g_zero, sizeof(g_zero));
+    g_vtc.zero_clean = true;
+  }
+  const NpuQuant one = {0, 0, 0, 1 << 30, 0, -128, 127};
+  if (!run_op(st, (const int8_t*)g_zero, g_rep_bias, M, 4, (const int8_t*)g_zero, rows, output,
+              one, 0, kPadA | kPadB))
+    for (int r = 0; r < rows; ++r) memcpy(output + (size_t)r * M, g_rep_row, (size_t)M);
+  return true;
+}
+
 void npu_cache_drop(void* p, uint32_t bytes) { npu_stats.sm.inval_lines += cache_inval(p, bytes); }
 
 bool npu_fc_int8_vt(const int8_t* input, const int8_t* filter, const int32_t* bias,

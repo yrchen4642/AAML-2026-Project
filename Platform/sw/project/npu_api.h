@@ -52,6 +52,15 @@ bool npu_fc_int8(const int8_t* input, const int8_t* filter, const int32_t* bias,
 bool npu_fc_int8_heads(const int8_t* input, const int8_t* filter, const int32_t* bias,
                        int8_t* output, int batches, int K, int M, int H, const NpuQuant& q);
 
+// fully_connected whose `rows` input rows are all equal: reads only row 0
+// ([K]) and writes output [rows][M], every row the same. The NPU computes one
+// row, then copies it: RUN_Q8 with A = B = 0 and bias[m] = 2 * that row
+// (requantize by exactly 1/2), so no weight is read and no row is computed twice.
+// Needs M <= 512 and rows <= 512. The output may overlap the input. false:
+// output not written (a failed copy is finished by the CPU, not reported).
+bool npu_fc_int8_repeat(const int8_t* input, const int8_t* filter, const int32_t* bias,
+                        int8_t* output, int rows, int K, int M, const NpuQuant& q);
+
 // batch_matmul slice: lhs [lhs_rows][K], rhs [rhs_cols][K],
 //                     out[j * lhs_rows + i]
 bool npu_bmm_int8(const int8_t* lhs, const int8_t* rhs, int8_t* out,
