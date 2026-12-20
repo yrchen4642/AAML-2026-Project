@@ -1871,3 +1871,20 @@ FFN 是兩個 FC：up（512 → 2048，後面接 ReLU）和 down（2048 → 512�
 - `sp_tb` 和 `NPU_tb` 的 register、memory 初始值用亂數跑（Verilator `+verilator+rand+reset+2`），`sp_tb` 兩個 seed 都 PASS。
 - `run_v2_sim.sh`：`NPU_tb` 678 次 RUN（73 + 32 個 RUN、118 + 24 個 RUN_Q8 的 C model case，67 次 pack、42 次 prefetch hit，RUN 之間隨機插入 `SP_CAP`）、`ln_tb` 171 個 case、`sm_tb` 132 個 case、`dot_array_tb`（P = 4、32、64、128）、`axi_read_engine_tb`、`axi_write_engine_tb`、`requant_unit_tb` 都 PASS，整個 NPU 的 Verilator lint 沒有 warning。`NPU_tb` 改用 Verilator 跑，iverilog 要 40 分鐘以上。
 - 合成和上板：尚待確認。BRAM 估計多約 9.5 個 tile（115 → 124.5，共 135）。
+
+### 27.5 Driver（`integration-v3`）
+
+- `plan_fc_sp`（`fusion.cc`）：第 i 個和第 i + 1 個 op 都是 FULLY_CONNECTED，而且後者的輸入就是前者的輸出，才標記成一組。兩個 op 連著執行，中間沒有別的 op 會改 tensor 或 NPU 的記錄。8 層的 FFN 都符合（`aaml_fusion_stats.fc_sp` = 8）。
+- 第一個 FC：`npu_fc_int8_cap`，和原本的 FC 一樣，另外每筆 `RUN_Q8` 前送 `SP_CAP`。輸出照常寫到 tensor。
+- 第二個 FC：`npu_fc_int8_sp`，4 筆 `RUN_SP`。driver 記住記錄是哪個 tensor、N、K，之後任何一次 `npu_*` 呼叫都會清掉，對不上就不用。
+- 轉置的權重：`npu_sp_pack` 在 FULLY_CONNECTED 的 `Prepare` 做，條件是權重是常數、zero point 是 0、輸入 zero point 是 −128。排法是 `[M / 128][K][128]`，8 個 FC 共 8 MB，放在 `.bss`。原本的權重還在，退回原本的 FC 時會用到。
+- **退回的路徑**：沒有記錄、沒有轉置的權重、`RUN_SP` 回 status 2（例如不是 0 的值超過 65,536 個）或 AXI 出錯時，跑原本的 `npu_fc_int8`，結果一樣。五筆 sample 最多的是 sample 4 的第 0 層，64,428 個，離上限很近，所以有些輸入的第 0 層會退回。
+- 開關：`npu_use_sp = false`（執行時）或 `APP_DEFINES += -DAAML_NO_FC_SP`。
+- `npu_stats.fc.sp_runs` 是 `RUN_SP` 的次數。選單 `a` 的 NPU 測試多一項 `SP_CAP + RUN_SP`，bitstream 太舊時會 FAIL。
+
+**測試（host，和 `315d93c` 比）**
+- host model：golden 5/5，400 筆隨機輸入（seed 11、12）的 logits 每個 bit 都一樣。一筆 inference 有 32 筆 `RUN_SP`，fallback 0、error 0。
+- `host_test` 952/952：`FC -> FC` 17 個 case，包含 BERT 的大小、全部是 0、超過 65,536 個、中間插別的 FC 或 LayerNorm、輸入不是記錄的 tensor、權重沒有轉置、開關關掉。
+- `run_host_test.sh`（`NPU_EMU_P=128`）全部 PASS，ASan/UBSan 沒有錯，25 個 mutant 都抓到。
+
+**估計（目前推測）**：用五筆 sample 的實際輸入和 27.3 的公式算，第二個 FC 8 層合計 4.73M → 1.13–1.84M cycles，每筆省 2.9–3.6M。

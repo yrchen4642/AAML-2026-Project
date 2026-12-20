@@ -729,6 +729,62 @@ static void print_u64_table(const char* name, uint64_t fc, uint64_t bmm) {
   printf("   %-8s %12llu %12llu\n", name, (unsigned long long)fc, (unsigned long long)bmm);
 }
 
+// ---- v3 Opt K: FC with a ReLU -> FC that skips the zeros ----------------------
+// Up [M][K] with bias chosen so that `zero` % of the outputs are -128, down
+// [D][M]. sparse: the second FC must use RUN_SP; else it must refuse and the
+// dense FC give the same bytes. what: 1 = another call in between, 2 = other
+// input tensor, 3 = filter not packed, 4 = LN_RUN in between.
+static void test_fc_sp(int N, int K, int M, int D, int zero, bool sparse, int what = 0,
+                       int down_in_offset = 128) {
+  npu_sp_reset();
+  Buf8 in((size_t)N * K), w1((size_t)M * K), w2((size_t)D * M), mid((size_t)N * M),
+      out((size_t)N * D + 64);
+  fill_i8(in.p(), (size_t)N * K);
+  fill_i8(w1.p(), (size_t)M * K);
+  fill_i8(w2.p(), (size_t)D * M);
+  std::vector<int32_t> b1(M), b2(D);
+  for (int m = 0; m < M; ++m) b1[m] = rnd(0, 99) < zero ? -(1 << 24) : rnd(-60000, 60000);
+  for (int d = 0; d < D; ++d) b2[d] = rnd(-40000, 40000);
+  const NpuQuant q1 = {0, rnd(-5, 5), -128, 1518500250, -9, -128, 127};
+  const NpuQuant q2 = {0, down_in_offset, rnd(-20, 20), 1718500250, -11, -128, 127};
+  if (what != 3) npu_sp_pack(w2.p(), D, M);
+  const uint32_t r0 = npu_stats.fc.sp_runs, e0 = npu_stats.fc.run_errors;
+  bool ok = npu_fc_int8_cap(in.p(), w1.p(), b1.data(), mid.p(), N, K, M, q1);
+  // the first FC is the plain FC
+  FullyConnectedParams p;
+  const auto params = [&p](const NpuQuant& q) {
+    p.input_offset = q.b_offset; p.weights_offset = q.a_offset; p.output_offset = q.output_offset;
+    p.output_multiplier = q.output_multiplier; p.output_shift = q.output_shift;
+    p.quantized_activation_min = q.act_min; p.quantized_activation_max = q.act_max;
+  };
+  const auto shape = [](int a, int c) { const int32_t d[2] = {a, c}; return RuntimeShape(2, d); };
+  std::vector<int8_t> g1((size_t)N * M), g2((size_t)N * D);
+  params(q1);
+  orig_fc(p, shape(M, K), shape(N, M), in.p(), w1.p(), b1.data(), g1.data());
+  ok = ok && memcmp(g1.data(), mid.p(), g1.size()) == 0;
+  Buf8 other((size_t)N * M);
+  memcpy(other.p(), mid.p(), (size_t)N * M);
+  if (what == 1) {
+    Buf8 t(64);
+    npu_fc_int8(in.p(), w1.p(), b1.data(), t.p(), 1, 4, 4, q1);
+  }
+  if (what == 4) npu_layernorm(NpuLnJob());
+  const int8_t* x = what == 2 ? other.p() : mid.p();
+  memset(out.p(), 0x5a, (size_t)N * D + 64);
+  const bool used = npu_fc_int8_sp(x, w2.p(), b2.data(), out.p(), N, M, D, q2);
+  ok = ok && used == sparse && npu_stats.fc.run_errors == e0 &&
+       (!sparse || npu_stats.fc.sp_runs - r0 == (uint32_t)(D + 127) / 128);
+  if (!used) ok = ok && npu_fc_int8(x, w2.p(), b2.data(), out.p(), N, M, D, q2);
+  params(q2);
+  orig_fc(p, shape(D, M), shape(N, D), mid.p(), w2.p(), b2.data(), g2.data());
+  ok = ok && memcmp(g2.data(), out.p(), g2.size()) == 0;
+  for (int i = 0; i < 64; ++i) ok = ok && out.p()[(size_t)N * D + i] == 0x5a;
+  char msg[128];
+  snprintf(msg, sizeof msg, "FC -> FC N=%d K=%d M=%d D=%d zero=%d%% case %d: %s", N, K, M, D, zero,
+           what, sparse ? "sparse" : "dense");
+  report(ok, true, msg);
+}
+
 int main(int argc, char** argv) {
   g_verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
   npu_reset_stats();
@@ -973,6 +1029,33 @@ int main(int argc, char** argv) {
       report(n == 7, true, msg);
     }
     g_bert_quant = bq;
+  }
+
+  // ---- v3 Opt K: the second FC skips the zeros of the first one's ReLU --------
+  printf("== FC -> FC, zeros skipped (v3 Opt K)\n");
+  {
+    test_fc_sp(125, 512, 2048, 512, 90, true);      // BERT FFN
+    test_fc_sp(125, 512, 2048, 512, 50, true);
+    test_fc_sp(1, 512, 2048, 512, 92, true);
+    test_fc_sp(128, 64, 256, 128, 80, true);
+    test_fc_sp(9, 64, 768, 300, 70, true);          // last block of 44 outputs
+    test_fc_sp(9, 64, 512, 4, 100, true);           // everything zero
+    test_fc_sp(125, 512, 2048, 512, 0, false);      // more than 65536 nonzeros
+    test_fc_sp(129, 64, 256, 128, 80, false);       // N > 128
+    test_fc_sp(9, 64, 300, 128, 80, false);         // M % 256 != 0
+    test_fc_sp(9, 64, 512, 130, 80, false);         // D % 4 != 0: not packed
+    test_fc_sp(9, 64, 512, 128, 80, false, 1);      // another FC in between
+    test_fc_sp(9, 64, 512, 128, 80, false, 2);      // not the recorded tensor
+    test_fc_sp(9, 64, 512, 128, 80, false, 3);      // filter not packed
+    test_fc_sp(9, 64, 512, 128, 80, false, 4);      // LayerNorm in between
+    test_fc_sp(9, 64, 512, 128, 80, false, 0, 127); // input offset not 128
+    npu_use_sp = false;
+    test_fc_sp(125, 512, 2048, 512, 90, false);     // switched off
+    npu_use_sp = true;
+    npu_use_q8 = false;
+    test_fc_sp(9, 64, 512, 128, 80, false);         // RUN_Q8 off
+    npu_use_q8 = true;
+    npu_sp_reset();
   }
 
   // ---- BMM with the second operand [K][C] (attention probs x V) -------------

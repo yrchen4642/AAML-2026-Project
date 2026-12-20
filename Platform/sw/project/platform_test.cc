@@ -169,6 +169,86 @@ namespace
         return pass ? 0 : 1;
     }
 
+    // v3 Opt K (NPU_README.md section 27): RUN_SP with a K no list can have is
+    // refused (an older bitstream ignores the command and returns 0), then one
+    // recorded RUN_Q8 (M = 256, K = 4, N = 4) and one RUN_SP on it.
+    unsigned npu_sp_case(void)
+    {
+        const unsigned N = 4, M = 256, D = 128;
+        alignas(32) static int8_t x[N * M + 32];
+        alignas(32) static int32_t bias[M];
+        alignas(128) static int8_t wt[M * NPU_SP_ROW];
+        alignas(32) static int8_t out[N * D + 32];
+        for (unsigned i = 0; i < M * 4; ++i) npu_a[i] = lcg_i8();
+        for (unsigned i = 0; i < N * 4; ++i) npu_b[i] = lcg_i8();
+        for (unsigned i = 0; i < M; ++i) bias[i] = (i % 8 == 0) ? lcg_i8() * 64 : -400000;
+        for (unsigned i = 0; i < M * NPU_SP_ROW; ++i) wt[i] = lcg_i8();
+        for (unsigned i = 0; i < sizeof(out); ++i) out[i] = 0x5A;
+        clean_range(npu_a, M * 4);
+        clean_range(npu_b, N * 4);
+        clean_range(bias, sizeof(bias));
+        clean_range(wt, sizeof(wt));
+        clean_range(out, sizeof(out));
+        clean_range(x, sizeof(x));
+        inval_range(x, sizeof(x));
+
+        npu_set_ofs(0, 128);
+        npu_set_mk((int)D, 4);
+        npu_set_nl((int)N, (int)D);
+        npu_set_a(wt);
+        npu_set_c(out);
+        npu_set_bias(bias);
+        npu_set_qm(1 << 30, -8);
+        npu_set_qo(3, -128, 127);
+        const uint32_t refused = npu_run_sp();
+
+        npu_set_a(npu_a);
+        npu_set_b(npu_b);
+        npu_set_c(x);
+        npu_set_mk((int)M, 4);
+        npu_set_nl((int)N, (int)M);
+        npu_set_ofs(0, 0);
+        npu_set_qo(-128, -128, 127);
+        npu_sp_cap(0);
+        const uint32_t s1 = npu_run_q8();
+
+        npu_set_a(wt);
+        npu_set_c(out);
+        npu_set_bias(nullptr);
+        npu_set_mk((int)D, (int)M);
+        npu_set_nl((int)N, (int)D);
+        npu_set_ofs(0, 128);
+        npu_set_qo(3, -128, 127);
+        const uint32_t s2 = npu_run_sp();
+        inval_range(x, sizeof(x));
+        inval_range(out, sizeof(out));
+
+        unsigned bad = 0, nz = 0;
+        for (unsigned n = 0; n < N; ++n)
+        {
+            for (unsigned k = 0; k < M; ++k) nz += x[n * M + k] != -128;
+            for (unsigned d = 0; d < D; ++d)
+            {
+                int32_t acc = 0;
+                for (unsigned k = 0; k < M; ++k)
+                    acc += (int32_t)wt[k * NPU_SP_ROW + d] * ((int32_t)x[n * M + k] + 128);
+                // multiplier 2^30, shift -8: halve with ties up, then / 256 with ties away from 0
+                const int32_t h = (int32_t)(((int64_t)acc * 2 + 2) >> 2);
+                const int32_t rem = h & 255, thr = 127 + (h < 0 ? 1 : 0);
+                int32_t y = (h >> 8) + (rem > thr ? 1 : 0) + 3;
+                y = y < -128 ? -128 : y > 127 ? 127 : y;
+                bad += out[n * D + d] != (int8_t)y;
+            }
+        }
+        for (unsigned i = N * D; i < sizeof(out); ++i) bad += out[i] != 0x5A;
+        const bool pass = refused == NPU_STATUS_PARAM_ERR && s1 == NPU_STATUS_OK &&
+                          s2 == NPU_STATUS_OK && bad == 0 && nz > 0;
+        printf("[%s] NPU SP_CAP + RUN_SP: status=%lu/%lu/%lu nonzeros=%u bad=%u%s\n",
+               pass ? "PASS" : "FAIL", (unsigned long)refused, (unsigned long)s1, (unsigned long)s2,
+               nz, bad, refused == NPU_STATUS_OK ? " (bitstream older than interface v9?)" : "");
+        return pass ? 0 : 1;
+    }
+
 } // namespace
 
 void platform_test(void)
@@ -198,6 +278,7 @@ void platform_test(void)
     npu_failures += npu_run_case(32, 2048, 2, 32, -128, -128, 1);  // worst case 2^27
     npu_failures += npu_param_err_case();
     npu_failures += npu_read_cnt_case();
+    npu_failures += npu_sp_case();
     printf("[NPU] %s (%u failing cases)\n", npu_failures ? "FAIL" : "ALL PASS", npu_failures);
     failures += npu_failures;
 

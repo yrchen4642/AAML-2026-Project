@@ -973,6 +973,24 @@ profile（sample 0，29.83M）：BATCH_MATMUL 7.28M → 1.65M，FULLY_CONNECTED 
 - sample 0 是開機後第一次 inference，8 個格子都是空的，表還是要各建一次，所以幾乎沒省；sample 1 起全部命中。現在 sample 0 比其他筆多約 3.5M（建融合計畫、FC 權重第一次 clean、第一次建表），是下一個可以看的地方。
 - profile（sample 0，先跑 `t` 再 profile，表已經存好，22.66M）：每組 ATTN 的 MUL 約省 0.13M（例如 op 108：219,823 → 92,971），MUL 合計 1.93M → 0.92M（4.0%）；FULLY_CONNECTED 14.36M（63.3%）、ADD（LN）4.99M（22.0%）、BATCH_MATMUL 1.51M（6.6%）、GATHER 0.38M（1.6%）。
 
+## v3 Opt K：FFN 第二個 FC 跳過 0（hardware + driver）
+
+**改了什麼：**
+
+- Hardware（`hw-v3`）：新的 `sparse_unit.v`、`dsp_lane.v`，改 `dot_array.v`、`gemm_engine.v`、`ln_engine.v`、`NPU.v`。新指令 `SP_CAP`、`RUN_SP`（`NPU_README.md` 第 27 節）。`NPU_IF_VERSION` 8 → 9。
+- Driver（`npu_api.cc`）：`npu_fc_int8_cap` 算第一個 FC 並記錄不是 0 的輸出，`npu_fc_int8_sp` 用 4 筆 `RUN_SP` 算第二個 FC，`npu_sp_pack` 在 `Prepare` 把第二個 FC 的權重轉置（8 層共 8 MB）。
+- `fusion.cc`：`plan_fc_sp` 找出連續兩個 FC，8 層都有。`fully_connected.cc` 的 `Prepare` 多一個呼叫。
+
+**為什麼：** FFN 第二個 FC 的輸入是 ReLU 的輸出，五筆 golden sample 平均約 92% 是 0。這些項乘出來剛好是 0，跳過它對任何輸入都和完整計算一樣。
+
+**估計（目前推測）：** 用五筆 sample 的實際輸入算，這個 FC 8 層合計 4.73M → 1.13–1.84M cycles，每筆省 2.9–3.6M。`Prepare` 多一次權重轉置，不在 inference 的時間裡，時間尚待確認。
+
+**什麼時候不用新的路徑：** 不是 0 的值超過 65,536 個時，NPU 丟掉記錄，那一層改走原本的 FC，結果一樣。五筆 sample 裡最多的是 64,428 個（sample 4 的第 0 層），所以有些輸入的第 0 層會走原本的路徑，那一層約慢 0.1M cycles。
+
+**驗證：** 見 `NPU_README.md` 27.4、27.5。
+
+**合成、上板：** 尚待確認。firmware 一定要配新的 bitstream：Opt J 的 bitstream 不認得 `RUN_SP` 但會回 0，結果會錯。
+
 ---
 
 ## 怎麼重現
@@ -988,6 +1006,7 @@ cd Platform/sw && NPU_EMU_P=128 bash project_tests/run_host_test.sh  # 同上，
 # Opt 5：run_v2_sim.sh 已經包含 ln_tb 和 gen_ln_vectors 的測資；host test 的 npu_model_test 包含 LayerNorm
 # v3 Opt E：run_v2_sim.sh 已經包含 sm_tb 和 gen_sm_vectors 的測資（gen_sm_vectors 要 tflite-micro 的 header）
 # v3 Opt I：run_v2_sim.sh 的 ln_tb 包含 NPU 量化 MEAN、VAR 的 case；host test 的 npu_model_test 和 TFLM 比
+# v3 Opt K：run_v2_sim.sh 包含 sp_tb、dsp_lane_tb；host test 的 npu_model_test 和 host_test 包含 SP_CAP / RUN_SP
 cd Platform/hw && bash tb/run_cbo_eq.sh                              # v3 Opt H：cbo range 指令和每個 line 一條 cbo 的等價檢查
 cd Platform && make sw_build -j12                                    # 先產生 host model 要用的 TFLM tree（套好 tflm_patches）
 cd Platform/sw && make -C project_tests/host_model -j12 HOST_DEFINES=-DNPU_SW_EMU=1 && ../build/sw/host/host_model --golden

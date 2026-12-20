@@ -61,6 +61,26 @@ bool npu_fc_int8_heads(const int8_t* input, const int8_t* filter, const int32_t*
 bool npu_fc_int8_repeat(const int8_t* input, const int8_t* filter, const int32_t* bias,
                         int8_t* output, int rows, int K, int M, const NpuQuant& q);
 
+// v3 Opt K (NPU_README.md section 27): two fully_connected in a row, the first
+// with a ReLU (output zero point -128), the second reading its output.
+//   npu_sp_pack     (Prepare, once per filter): keeps a transposed copy of the
+//                   second FC's filter, [ceil(M / 128)][K][128]. false: not
+//                   packed (shape or no room), the FC just runs as before.
+//   npu_fc_int8_cap: npu_fc_int8 that also records which outputs are not -128.
+//   npu_fc_int8_sp : the second FC, from that record; its input tensor is only
+//                   used to check that the record is of it. false: no record or
+//                   no packed filter, or the NPU reported an error (output
+//                   possibly partly written): run npu_fc_int8.
+// The caller runs the second FC right after the first (the record is of the
+// tensor as the first FC wrote it); every other npu_* call drops the record.
+bool npu_sp_pack(const int8_t* filter, int M, int K);
+bool npu_fc_int8_cap(const int8_t* input, const int8_t* filter, const int32_t* bias,
+                     int8_t* output, int batches, int K, int M, const NpuQuant& q);
+bool npu_fc_int8_sp(const int8_t* input, const int8_t* filter, const int32_t* bias,
+                    int8_t* output, int batches, int K, int M, const NpuQuant& q);
+// Forget every packed filter. Tests that reuse memory clear it, as above.
+void npu_sp_reset(void);
+
 // batch_matmul slice: lhs [lhs_rows][K], rhs [rhs_cols][K],
 //                     out[j * lhs_rows + i]
 bool npu_bmm_int8(const int8_t* lhs, const int8_t* rhs, int8_t* out,
@@ -176,6 +196,7 @@ struct NpuOpStats {
   uint32_t q8_runs;                // RUNs done as RUN_Q8 (also counted in runs)
   uint32_t a_copies, b_copies;     // calls that copied A / B to a K4-stride buffer
   uint32_t prefetches;             // RUNs sent with SET_PF (v3 Opt G)
+  uint32_t sp_runs;                // fc: RUN_SP (also counted in runs, v3 Opt K)
   uint32_t mq_rows, mq_cpu_rows;   // ln: rows quantized by the NPU / of those left to the CPU (v3 Opt I)
   uint64_t cycles, run_cycles, requant_cycles;
   uint64_t clean_lines, inval_lines;
@@ -207,6 +228,9 @@ extern bool npu_use_cbo_range;
 // v3 Opt I: true (default): LayerNorm lets the NPU quantize the MEAN and VAR
 // of each row (needs the Opt I bitstream). false: the CPU does every row.
 extern bool npu_use_ln_mq;
+// v3 Opt K: true (default): npu_fc_int8_cap records and npu_fc_int8_sp uses it
+// (needs the Opt K bitstream). false: both FCs run as plain npu_fc_int8.
+extern bool npu_use_sp;
 void npu_reset_stats(void);
 void npu_print_stats(void);
 

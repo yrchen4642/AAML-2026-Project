@@ -40,6 +40,7 @@ void aaml_fusion_register_arith(const TfLiteNode*, AamlOpKind, const tflite::Ari
 void aaml_fusion_register_softmax(const TfLiteNode*, const tflite::SoftmaxParams&) {}
 void aaml_fusion_register_mean(const TfLiteNode*, int32_t, float, int32_t, float, int) {}
 void aaml_fusion_register_rsqrt(const TfLiteNode*, int32_t, int32_t, int32_t, int) {}
+void aaml_fusion_register_fc(const int8_t*, int, int, int32_t, int32_t) {}
 bool aaml_fusion_eval(TfLiteContext*, const TfLiteNode*) { return false; }
 bool aaml_fusion_fc(TfLiteContext*, const TfLiteNode*, const tflite::FullyConnectedParams&) {
   return false;
@@ -263,6 +264,7 @@ int8_t g_role[kMaxOps];       // 0 none, 1 head, 2 member, 3 dead (2c)
 constexpr int8_t kRoleDead = 3;
 int16_t g_group_of_op[kMaxOps];
 int16_t g_op_of_out[kMaxTensors];
+int8_t g_fc_sp[kMaxOps];      // v3 Opt K: 1 = record the output, 2 = read that record
 
 struct Graph {
   const tflite::SubGraph* sg;
@@ -840,8 +842,31 @@ void plan_vt() {
   }
 }
 
+// v3 Opt K: FULLY_CONNECTED at op i, read by the FULLY_CONNECTED at op i + 1, so
+// nothing can change the tensor or the NPU's record in between. Neither may
+// belong to another group. Whether the values suit it (zero points, a packed
+// filter) is checked at run time: a wrong guess only costs the SP_CAPs.
+void plan_fc_sp() {
+#ifndef AAML_NO_FC_SP
+  using namespace tflite;
+  for (int i = 0; i + 1 < g_graph.nops; ++i) {
+    if (opcode(i) != BuiltinOperator_FULLY_CONNECTED ||
+        opcode(i + 1) != BuiltinOperator_FULLY_CONNECTED || g_role[i] != 0 || g_role[i + 1] != 0 ||
+        g_fc_sp[i] != 0 || n_out(i) != 1 || n_in(i + 1) < 2 || n_out(i + 1) != 1)
+      continue;
+    const int x = out_t(i), w = in_t(i + 1, 1);
+    if (in_t(i + 1, 0) != x || !is_int8(x) || !is_int8(w) || !is_const(w) || rank(w) != 2) continue;
+    if (dim(w, 1) % NPU_SP_TILE != 0 || dim(w, 1) > NPU_MAX_K) continue;
+    g_fc_sp[i] = 1;
+    g_fc_sp[i + 1] = 2;
+    aaml_fusion_stats.fc_sp++;
+  }
+#endif
+}
+
 void build_plan() {
   g_st.planned = true;
+  memset(g_fc_sp, 0, sizeof(g_fc_sp));
   memset(g_role, 0, sizeof(g_role));
   g_st.num_groups = 0;
   for (int t = 0; t < kMaxTensors; ++t) g_op_of_out[t] = -1;
@@ -883,6 +908,7 @@ void build_plan() {
   plan_const_attn();
   plan_row0();
   plan_vt();
+  plan_fc_sp();
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,6 +1425,16 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
 // ---------------------------------------------------------------------------
 // Registration (from the kernels' Prepare)
 // ---------------------------------------------------------------------------
+void aaml_fusion_register_fc(const int8_t* filter, int M, int K, int32_t filter_offset,
+                             int32_t input_offset) {
+#ifndef AAML_NO_FC_SP
+  if (!kFusionBuilt || filter_offset != 0 || input_offset != 128) return;
+  npu_sp_pack(filter, M, K);          // false: that FC runs dense
+#else
+  (void)filter; (void)M; (void)K; (void)filter_offset; (void)input_offset;
+#endif
+}
+
 void aaml_fusion_register_arith(const TfLiteNode* node, AamlOpKind kind,
                                 const tflite::ArithmeticParams& p) {
   Reg* r = reg_for(node, kind);
@@ -1519,6 +1555,31 @@ bool fc_row0(TfLiteContext* context, const TfLiteNode* node,
 }
 }  // namespace
 
+namespace {
+// FC_SP (v3 Opt K): the two FCs of a pair. false: run the FC as usual.
+bool fc_sp(TfLiteContext* context, const TfLiteNode* node, const tflite::FullyConnectedParams& p,
+           bool second) {
+  TfLiteEvalTensor* ein = T(context, node->inputs->data[0]);
+  TfLiteEvalTensor* ew = T(context, node->inputs->data[1]);
+  TfLiteEvalTensor* eb = node->inputs->size > 2 && node->inputs->data[2] >= 0
+                             ? T(context, node->inputs->data[2]) : nullptr;
+  TfLiteEvalTensor* eo = T(context, node->outputs->data[0]);
+  if (!ein || !ew || !eo || ew->dims == nullptr || ew->dims->size != 2) return false;
+  const int M = ew->dims->data[0], K = ew->dims->data[1];
+  if (M < 1 || K < 1) return false;
+  const long N = eval_flat(ein) / K;
+  if (N < 1 || eval_flat(ein) != N * K || eval_flat(eo) != N * M || (eb && eval_flat(eb) != M))
+    return false;
+  // the first FC only records zeros if its output zero point is -128
+  if (!second && p.output_offset != -128) return false;
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  return (second ? npu_fc_int8_sp : npu_fc_int8_cap)(
+      (const int8_t*)ein->data.raw, (const int8_t*)ew->data.raw,
+      eb ? (const int32_t*)eb->data.raw : nullptr, (int8_t*)eo->data.raw, (int)N, K, M, q);
+}
+}  // namespace
+
 // FC_HEADS: called by the FC kernel's int8 Eval instead of aaml_fusion_eval.
 bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
                     const tflite::FullyConnectedParams& p) {
@@ -1531,6 +1592,8 @@ bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
   if (t < 0 || t >= kMaxTensors) return false;
   if (g_st.row0 && node->inputs->data[0] == g_st.row0_t) return fc_row0(context, node, p);
   const int op = g_op_of_out[t];
+  if (op >= 0 && g_fc_sp[op] != 0 && aaml_fusion_enabled)
+    return fc_sp(context, node, p, g_fc_sp[op] == 2);
   if (op < 0 || g_role[op] != 1) return false;
   Group& g = g_groups[g_group_of_op[op]];
   if (g.kind != kFcHeads) return false;

@@ -13,6 +13,9 @@
 //             the NPU writes the TRANSPOSE output directly (aaml_fusion_fc)
 //   BMM_OUT   BATCH_MATMUL -> TRANSPOSE [0, 2, 1, 3] -> RESHAPE: the NPU writes
 //             the RESHAPE output directly (aaml_fusion_bmm_target)
+//   FC_SP     FULLY_CONNECTED (ReLU) -> FULLY_CONNECTED: not fused, both outputs
+//             are written; the second skips the zeros the first one recorded
+//             in the NPU (v3 Opt K, NPU_README.md section 27)
 //
 // Every intermediate value is rounded to int8 exactly as the TFLM reference
 // kernel does it, with the parameters the kernels computed in their own
@@ -54,6 +57,11 @@ void aaml_fusion_register_mean(const TfLiteNode* node, int32_t input_zp, float i
 // RSQRT int8 (elementwise.cc): OpDataAbsRsqrt's offsets, multiplier, shift.
 void aaml_fusion_register_rsqrt(const TfLiteNode* node, int32_t input_offset,
                                 int32_t output_offset, int32_t multiplier, int shift);
+
+// FULLY_CONNECTED int8 with a constant filter [M][K] (fully_connected.cc): packs
+// the filter for FC_SP when the input can be a ReLU output (input_offset 128).
+void aaml_fusion_register_fc(const int8_t* filter, int M, int K, int32_t filter_offset,
+                             int32_t input_offset);
 
 // Called first thing in each patched kernel's int8 Eval. true: the op is done
 // (it computed its whole chain, or an earlier op of its chain already did);
@@ -109,6 +117,7 @@ struct AamlFusionStats {
   uint32_t fused_calls, skipped_ops;  // since the last reset
   uint32_t const_attn;   // 2c: ATTN chains with constant scores (Q, K, QK^T not run)
   uint32_t row0;         // of those, P x V and the output FC compute one row (plan_row0)
+  uint32_t fc_sp;        // v3 Opt K: FC -> FC pairs whose second FC skips zeros
   uint32_t vt;           // v3 Opt F: FC_HEADS whose output only feeds a BMM's second input
 };
 extern AamlFusionStats aaml_fusion_stats;

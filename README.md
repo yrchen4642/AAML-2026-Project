@@ -25,6 +25,18 @@ builds it. The build generates the C files from the `.tflite`:
   100 MB file limit). Neither is committed: `make prog` / `make run` regenerate
   both from the committed `.tflite` with the provided Makefile rule.
 
+### Custom memory layout
+A **custom memory layout is used** for the filter of the second FFN
+`FULLY_CONNECTED` in each of the 8 encoder layers. The NPU reads a transposed
+copy, int8 `[4][2048][128]` (blocks of 128 outputs, then one 128-byte row per
+input column), instead of the `.tflite` layout `[512][2048]`. The copy (8 MB,
+static) is built from the model's weights in `Prepare`; the `.tflite` is not
+changed by this. Why: the FC's input is a ReLU output, about 92% of it is the
+zero point, and those terms are exactly 0 (filter zero point 0). The NPU only
+reads and multiplies the columns that meet a nonzero, so the result is
+bit-identical for any input. Details: `Platform/sw/project/NPU_README.md`
+section 27. Switch: `APP_DEFINES += -DAAML_NO_FC_SP`.
+
 ### Attention layers with constant scores (skipped work, exact for any input)
 In 6 of the 8 attention layers (layers 0, 2, 3, 5, 6, 7) the score scale `MUL`
 gives the same int8 value for all 256 inputs, given the model's quantization
@@ -71,8 +83,11 @@ range) into a per-node table for the fusion code (`aaml_fusion_register_*` in
 a 256-entry int8 table in `Prepare`: it runs the stock
 `reference_integer_ops::Tanh` once on all 256 int8 input values with the same
 parameters, and `Eval` looks each element up, so the output is bit-identical to
-the reference for any input. Nothing else is done in `Prepare`: no weight
-pre-packing and no extra tensors, and the `FULLY_CONNECTED` and `BATCH_MATMUL`
-`Prepare` are unchanged. The fusion plan (which op chains are fused, and the
+the reference for any input. The patched `FULLY_CONNECTED` `Prepare` runs the
+stock code and then, for a constant int8 filter with zero point 0 whose input
+zero point is -128, builds the transposed copy of the filter described in
+"Custom memory layout" above (`npu_sp_pack` in `Platform/sw/project/npu_api.cc`).
+No other weight is pre-packed, no extra tensors are made, and the
+`BATCH_MATMUL` `Prepare` is unchanged. The fusion plan (which op chains are fused, and the
 constant-score check above) is built in the first `Eval` call, so its cost is
 counted in the first inference.
