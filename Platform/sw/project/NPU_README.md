@@ -1870,7 +1870,8 @@ FFN 是兩個 FC：up（512 → 2048，後面接 ReLU）和 down（2048 → 512�
 - 故意改錯 RTL 的 15 種修改：13 種 `sp_tb` 抓到。另外 2 種改完結果不會變：一種是多餘的 register，已經拿掉；一種是 `RUN_SP` 期間多送的 valid，輸出本來就不看。
 - `sp_tb` 和 `NPU_tb` 的 register、memory 初始值用亂數跑（Verilator `+verilator+rand+reset+2`），`sp_tb` 兩個 seed 都 PASS。
 - `run_v2_sim.sh`：`NPU_tb` 678 次 RUN（73 + 32 個 RUN、118 + 24 個 RUN_Q8 的 C model case，67 次 pack、42 次 prefetch hit，RUN 之間隨機插入 `SP_CAP`）、`ln_tb` 171 個 case、`sm_tb` 132 個 case、`dot_array_tb`（P = 4、32、64、128）、`axi_read_engine_tb`、`axi_write_engine_tb`、`requant_unit_tb` 都 PASS，整個 NPU 的 Verilator lint 沒有 warning。`NPU_tb` 改用 Verilator 跑，iverilog 要 40 分鐘以上。
-- 合成和上板：尚待確認。BRAM 估計多約 9.5 個 tile（115 → 124.5，共 135）。
+- 合成（2026-12-20，90 MHz，完整 SoC post-route）：WNS +0.162 ns、WHS +0.008 ns，0 個違規。48,423 LUT（76.4%）、48,612 FF（38.3%）、124.5 BRAM（92.2%）、202 DSP（84.2%）。`sparse_unit` 是 535 LUT、360 FF、9.5 BRAM。
+- 上板（2026-12-20，90 MHz，firmware `integration-v3` `6931cb0`）：五筆 golden 都 PASS，sample 1–4 平均 17.11M cycles（0.190 s），五筆合計 988 ms。
 
 ### 27.5 Driver（`integration-v3`）
 

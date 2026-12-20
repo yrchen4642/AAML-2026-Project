@@ -28,7 +28,8 @@
 | v3 Opt J | NPU 改用 AXI 4-outstanding burst 與 full-tail prefetch；CPU 與 NPU 切開 critical path、整理 reset tree，clock 拉到 90 MHz，指令和 driver 不變 | 0.024G | 0.016G | 0.008G | 上板 5/5 PASS（`hw-v3`，90 MHz 每筆 0.270 s、五筆合計 1.374 s），完整 SoC post-route（90 MHz）WNS +0.182 ns |
 | TANH 查表 | software（陳彥儒）：pooler 的 int8 TANH 在 Prepare 用原本的 reference 把 256 種輸入算成一張表，Eval 只查表 | 0.0237G | 0.016G | 0.008G | 上板 5/5 PASS（`integration-v3`，bitstream 和 Opt J 同一份 RTL），五筆合計 1.345 s（同一塊板子上 Opt J 是 1.373 s） |
 | ATTN 表快取 | software（陳彥儒）：`run_attn` 每組 ATTN 記住上次建好的 MUL／mask ADD／ADD 合成表，k1、k2 和 mask 都沒變就沿用，不再每次 Eval 重建 | 0.0227G | 0.016G | 0.007G | 上板 5/5 PASS（`integration-v3`，同一份 optJ bitstream），五筆合計 1.298 s（同一塊板子上 TANH 查表是 1.345 s） |
-| 2c 的 P·V、O FC 只算一列 | software：2c 的 5 層裡 125 列都一樣，P·V 和 O FC 只算第 0 列，再由 NPU 複製成 125 列（`NPU_README.md` 第 16.6 節） | 尚待上板 | – | – | host 和隨機輸入測試通過，bitstream 和 Opt J 相同 |
+| 2c 的 P·V、O FC 只算一列 | software：2c 的 5 層裡 125 列都一樣，P·V 和 O FC 只算第 0 列，再由 NPU 複製成 125 列（`NPU_README.md` 第 16.6 節） | 沒有單獨上板 | – | – | 和 Opt K 一起量，bitstream 和 Opt J 相同 |
+| v3 Opt K | FFN 第一個 FC 記下不是 0 的輸出，第二個 FC 只讀、只算這些（`SP_CAP`、`RUN_SP`，`NPU_README.md` 第 27 節） | 0.0171G | 0.0134G | 0.0036G | 上板 5/5 PASS（`hw-v3` `469653c`，firmware 是 `integration-v3` `6931cb0`，包含上一列），每筆 0.190 s、五筆合計 0.988 s，完整 SoC post-route（90 MHz）WNS +0.162 ns |
 
 Baseline 和 Lab 2 的數字來自 `BASELINE_LAB2.md`（2026-12-07 上板）。
 
@@ -989,7 +990,26 @@ profile（sample 0，29.83M）：BATCH_MATMUL 7.28M → 1.65M，FULLY_CONNECTED 
 
 **驗證：** 見 `NPU_README.md` 27.4、27.5。
 
-**合成、上板：** 尚待確認。firmware 一定要配新的 bitstream：Opt J 的 bitstream 不認得 `RUN_SP` 但會回 0，結果會錯。
+**合成（2026-12-20，90 MHz post-route）：** WNS +0.162 ns、WHS +0.008 ns，0 個違規。48,423 LUT（76.4%）、48,612 FF（38.3%）、124.5 BRAM（92.2%）、202 DSP（84.2%）。
+
+**上板（2026-12-20，90 MHz）：** 選單 `t` 五筆都 PASS。前一版是 ATTN 表快取（五筆合計 1.298 s，陳彥儒的板子），差值包含「P·V、O FC 只算一列」，兩個沒有分開量。
+
+| sample | cycles | 時間 |
+|---|---|---|
+| 0（含第一次執行） | 20,503,085 | 227 ms |
+| 1 | 16,533,595 | 183 ms |
+| 2 | 16,961,870 | 188 ms |
+| 3 | 17,271,096 | 191 ms |
+| 4 | 17,690,134 | 196 ms |
+| 1–4 平均 | 17,114,174 | 190 ms |
+| 五筆合計 | 88,959,780 | 988 ms |
+
+- profile（sample 0，16.99M）：FULLY_CONNECTED 9.53M（56.1%）、ADD（含 LayerNorm）5.03M（29.6%）、BATCH_MATMUL 0.98M（5.8%）、MUL 0.55M（3.2%）、GATHER 0.38M（2.3%）。
+- 第二個 FC 8 層合計 1.42M cycles（估計的範圍是 1.13–1.84M）。`RUN_SP` 32 次，fallback 0，error 0。
+- 選單 `a` 的 NPU 測試這次沒有跑。
+- log 裡 `%.6f` 印出的 logit 有一部分變成 NUL，尚待確認原因。12-12 起的好幾份舊 log 也有，是不是出現和 firmware 的版本有關。PASS 是直接比 float，不受影響。
+
+firmware 一定要配新的 bitstream：Opt J 的 bitstream 不認得 `RUN_SP` 但會回 0，結果會錯。
 
 ---
 

@@ -64,7 +64,10 @@ fanout was localized (without changing the ISA, memory map, AXI interfaces,
 60 MHz to 90 MHz with WNS = +0.182 ns and WHS = +0.007 ns (0 failing endpoints).
 Combined with 4-outstanding AXI4 bursts and full-tail prefetch, average
 inference time drops to 0.270 s (24.27M cycles, 5-sample total 1,374 ms,
-5/5 golden PASS). Details: `Platform/sw/project/NPU_README.md` sections 18–26.
+5/5 golden PASS). With v3 Opt K (the second FFN FC skips zero inputs) the
+average is 0.190 s (17.11M cycles, 5-sample total 988 ms, 5/5 golden PASS,
+WNS = +0.162 ns, WHS = +0.008 ns). Details:
+`Platform/sw/project/NPU_README.md` sections 18–27.
 
 ### Build settings: `Platform/sw/project.mk` is committed
 It is added with `git add -f` (allowed by the TAs) so grading builds the same
