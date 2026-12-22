@@ -45,15 +45,21 @@ row, so the result does not depend on Q or K.
 
 - What we skip there: the Q and K `FULLY_CONNECTED` (with their `RESHAPE` /
   `TRANSPOSE`) and the Q*K^T `BATCH_MATMUL`. The scale/mask/softmax chain
-  computes row 0 and copies it to the other rows. P*V and the output projection
-  still run on the NPU. Per inference, 38 FC and 80 BMM calls run, all on the NPU.
+  computes row 0 only.
+- In 5 of these layers (all but the last, which already runs on token 0 only)
+  every row of P*V and of the output projection is equal too. The NPU computes
+  row 0 of both and then copies the projection's row to all 125 rows.
+- Per inference, 38 `FULLY_CONNECTED` operators run, all on the NPU. The driver
+  counter prints 43 FC calls because each of the 5 copies is counted as one
+  more call. `BATCH_MATMUL` takes 80 calls (one per head), also all on the NPU.
 - The check looks only at the quantization parameters and the model constant,
   never at the input, so it holds for any input (hidden cases included). Layers
   1 and 4 do not pass the check and run in full.
 - Checked on the host: 5 public samples plus 400 random inputs give logits
   bit-identical to the original model run with the plain TFLM kernels.
 - Details: `Platform/sw/project/NPU_README.md` section 16. Switch:
-  `APP_DEFINES += -DAAML_NO_CONST_ATTN`.
+  `APP_DEFINES += -DAAML_NO_CONST_ATTN` (`-DAAML_NO_ROW0` turns off only the
+  one-row P*V and output projection).
 
 ### Clock: 90 MHz
 `PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h` is set to 90 MHz
