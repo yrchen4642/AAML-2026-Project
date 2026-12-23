@@ -1,3 +1,43 @@
+# NPU 說明
+
+這份文件照開發順序寫，每一項優化一節：為什麼做、怎麼做、怎麼驗證、上板結果。**最後的版本是 v3 Opt K**（128 個 lane、90 MHz，第 27 節）。同一件事前後寫法不同時，以後面的章節和 `npu_cmd.h` 為準。
+
+架構圖和各版本的結果在根目錄的 [README.md](../../../README.md)，完整的量測紀錄在 [OPTIMIZATION_LOG.md](../../../OPTIMIZATION_LOG.md)。
+
+## 導讀
+
+### 最後版本的指令
+
+NPU 的指令都是 CUSTOM-0，用 funct7 分成五組。`RUN` 開頭的指令、`LN_RUN`、`SM_LOAD`、`SM_RUN` 會讓 CPU 等到 NPU 做完，並回傳 status。
+
+| funct7 | 用途 | 指令 | 章節 |
+|---|---|---|---|
+| 0 | FC、BMM：設定 address、大小、offset，輸出 int32 | `SET_A`、`SET_B`、`SET_C`、`SET_MK`、`SET_NL`、`SET_OFS`、`RUN`、`READ_CNT` | 2 |
+| 1 | FC、BMM：加 bias、requantize，輸出 int8 | `SET_BIAS`、`SET_QM`、`SET_QO`、`RUN_Q8` | 12、22 |
+| 2 | residual ADD + LayerNorm | `LN_SET`、`LN_RUN`、`LN_RD_SUM`、`LN_SET_MEAN`、`LN_SET_RS`、`LN_RD_Q` | 14、25 |
+| 4 | attention 的 softmax | `SM_SET`、`SM_LOAD`、`SM_RUN` | 21 |
+| 8 | prefetch 下一個 A tile、FC 跳過 0 | `SET_PF`、`SP_CAP`、`RUN_SP` | 23、27 |
+
+另外 CPU 多一條 CUSTOM-1 指令，一次 clean 或 inval 一整段 D-cache（第 24 節）。
+
+### 想看什麼，去哪一節
+
+| 想看 | 章節 |
+|---|---|
+| 單次 RUN 的限制、資料格式 | 3、4 |
+| FC、BMM 的 hardware（`gemm_engine`） | 17–20、22、23 |
+| Requantize 的 hardware | 12 |
+| LayerNorm 的 hardware（`ln_engine`） | 14、25 |
+| Softmax 的 hardware（`softmax_engine`） | 21 |
+| 跳過 0、custom memory layout | 27 |
+| AXI burst、90 MHz 的 timing | 26 |
+| Driver、cache coherence | 6、7、24 |
+| Software 的優化 | 10、13、16 |
+| 自訂模型 | 15 |
+| TFLM 改了哪些檔案、`Prepare` 多做的事 | 9、11 |
+| 測試方式 | 8，各節的「驗證」 |
+
+---
 
 ## 1. 概覽：v1 到 v2 改了什麼
 
@@ -12,7 +52,7 @@ v1 一次 RUN 只算一個 token 的一小塊 GEMV tile，一筆 inference 要 9
 | C | `int32[M]` | `int32[N][ldc]`，和 TFLM 輸出的排列一樣 |
 | 每筆 inference 的 RUN 數 | 941,081 | 517 |
 
-Bias 和 requantize 還是 software 做。
+v2 一開始的 bias 和 requantize 由 software 做，Opt 3 起改由 NPU 做（第 12 節）。
 
 ### 檔案
 
@@ -168,7 +208,7 @@ for n in 0..N-1:
 
 ### Software 做的事
 
-C 就是 TFLM reference 內層迴圈的 `acc`，software 只剩：
+這是 `RUN` 的分工，`RUN_Q8` 連這一步也在 NPU 做（第 12 節）。C 就是 TFLM reference 內層迴圈的 `acc`，software 只剩：
 
 ```
 out = clamp( MultiplyByQuantizedMultiplier(C[n][m] + bias[m], multiplier, shift) + output_offset,
