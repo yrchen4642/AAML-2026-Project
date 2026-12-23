@@ -1,8 +1,100 @@
 # Final Project: BERT-Medium Accelerator
 
-## Additional Comment
-Please specify any additional comment you want the TAs to know when grading your project.
+An INT8 BERT-Medium accelerator on the TinyRISC-V SoC (Arty A7-100T). The NPU
+runs all `FULLY_CONNECTED` and `BATCH_MATMUL` work, and also the residual ADD,
+LayerNorm and attention softmax.
 
+**This submission uses a custom model and a custom memory layout.** Both are
+described in [Additional Comment](#additional-comment).
+
+## Final result
+
+| Item | Result |
+|---|---|
+| Latency | **0.190 s** per inference (17.11M cycles, average of samples 1-4) |
+| 5 public samples | 988 ms in total, including the first run (227 ms) |
+| Golden test | 5/5 PASS |
+| Clock | 90 MHz |
+| Timing (post-route, full SoC) | WNS +0.162 ns, WHS +0.008 ns, 0 failing endpoints |
+| LUT | 48,423 (76.4%) |
+| FF | 48,612 (38.3%) |
+| BRAM tile | 124.5 (92.2%) |
+| DSP | 202 (84.2%) |
+
+Built with Vivado 2024.1 and `make prog`, measured on the board on 2026-12-20.
+
+## Hardware architecture
+
+<img src="docs/diagrams/npu_architecture.png" alt="NPU architecture" width="700">
+
+The CPU sets parameters and starts the NPU with custom instructions, then waits
+until the NPU is done. The three engines read and write DDR directly through one
+shared AXI master, and only one engine runs at a time.
+
+| Engine | Work | LUT | BRAM tile | DSP |
+|---|---|---|---|---|
+| `gemm_engine` | FC and BMM: 128 lanes, bias, requantize, int8 write-back, zero skipping | 12,070 | 89.5 | 134 |
+| `ln_engine` | Residual ADD + LayerNorm in three passes, 64 KB buffer | 4,755 | 16 | 43 |
+| `softmax_engine` | Attention score scale, mask and softmax | 3,114 | 0 | 21 |
+
+- `gemm_engine` has two 128 KB A buffers (weights) and a two-bank B buffer
+  (inputs), so it loads the next data while it computes.
+- Every engine gives the same int8 output as the TFLM reference kernels.
+- RTL: `Platform/hw/srcs/`. Driver: `Platform/sw/project/npu_api.cc`.
+
+## Main optimizations
+
+1. **MAC array, 4 to 128 lanes.** In FC, one DSP multiplies two weights by the
+   same input, so the array does up to 256 MACs per cycle.
+2. **Requantize in the NPU.** Bias, requantization and int8 write-back moved
+   from the CPU to a pipeline behind the MAC array.
+3. **Residual ADD, LayerNorm and softmax in the NPU.** After FC and BMM became
+   fast, these ops took most of the time on the CPU.
+4. **Overlapped memory access.** Reading B, computing and writing C overlap, the
+   next A tile is prefetched, and AXI allows 4 outstanding bursts.
+5. **Zero skipping.** The input of the second FFN FC is a ReLU output and about
+   92% of it is zero. The NPU records the nonzero values and their positions
+   while it computes the first FC, then reads and multiplies only the weights
+   it needs.
+6. **CPU changes.** One new custom instruction cleans or invalidates a whole
+   address range of the D-cache. The critical paths of the CPU and the NPU were
+   pipelined, which raised the clock from 60 to 90 MHz.
+7. **Software fusion.** Chains of int8 ops run as one step, and FC and BMM write
+   their outputs directly in the layout the next op needs. `TANH` and the
+   attention score chain use lookup tables.
+8. **Skipped work.** Attention scores that do not depend on the input are not
+   computed, and the last encoder layer runs on token 0 only. The logits do not
+   change (see [Additional Comment](#additional-comment)).
+
+## Results by version
+
+All rows passed the 5 public samples on the board. Timing and utilization are
+post-route numbers of the full SoC.
+
+| Version | Main changes | Clock (MHz) | Time per inference | WNS (ns) | LUT | BRAM tile | DSP |
+|---|---|---|---|---|---|---|---|
+| v1 | First NPU: one token per run, 4 MACs per cycle | 65 | 98.0 s | +0.331 | 29,325 | 19.5 | 12 |
+| v2 | 64 lanes; requantize, residual ADD and LayerNorm in the NPU; op fusion, custom model, constant-score attention | 65 | 1.87 s | +0.151 | 35,856 | 75 | 124 |
+| v3 Opt C | 128 lanes, overlapped read / compute / write, two weights per DSP | 60 | 1.02 s | +0.537 | 41,778 | 83 | 178 |
+| v3 Opt E | A tiles up to 128 KB, attention softmax in the NPU | 60 | 0.637 s | +0.245 | 44,881 | 83 | 198 |
+| v3 Opt G | Prefetch of the next A tile | 60 | 0.498 s | +0.228 | 46,411 | 115 | 199 |
+| v3 Opt I | D-cache range instruction, LayerNorm mean and variance quantized in the NPU | 60 | 0.419 s | +0.044 | 47,799 | 115 | 202 |
+| v3 Opt J | 4 outstanding AXI bursts, 90 MHz | 90 | 0.270 s | +0.182 | 46,801 | 115 | 202 |
+| **v3 Opt K** | Zero skipping in the second FFN FC, `TANH` and attention tables, one-row P*V and output FC | 90 | **0.190 s** | +0.162 | 48,423 | 124.5 | 202 |
+
+- The firmware also changed between rows, so the speedup of a row is not from
+  the hardware alone.
+- Time is sample 0 for v1, the average of samples 0-4 for v2, and the average of
+  samples 1-4 for v3.
+- Each row contains the changes of the versions between it and the row above.
+
+More details (in Chinese): [OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md) has every
+version with its measurements and verification, and
+[NPU_README.md](Platform/sw/project/NPU_README.md) has the instruction set, the
+hardware and the driver. [BASELINE_LAB2.md](BASELINE_LAB2.md) has the Lab 2
+baseline (87.8 s per inference).
+
+## Additional Comment
 ### Custom model
 We use a **modified model** (allowed by the spec's custom model rule):
 `Platform/sw/models/bert_medium_int8.tflite`. It keeps the original file name
@@ -64,16 +156,9 @@ row, so the result does not depend on Q or K.
 ### Clock: 90 MHz
 `PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h` is set to 90 MHz
 (changed only through this setting, in 5 MHz increments as the spec allows).
-In v3 Opt J, internal CPU and NPU critical paths were pipelined and reset
-fanout was localized (without changing the ISA, memory map, AXI interfaces,
-`build_SoC.tcl`, or `.xdc`), raising the full-SoC post-route frequency from
-60 MHz to 90 MHz with WNS = +0.182 ns and WHS = +0.007 ns (0 failing endpoints).
-Combined with 4-outstanding AXI4 bursts and full-tail prefetch, average
-inference time drops to 0.270 s (24.27M cycles, 5-sample total 1,374 ms,
-5/5 golden PASS). With v3 Opt K (the second FFN FC skips zero inputs) the
-average is 0.190 s (17.11M cycles, 5-sample total 988 ms, 5/5 golden PASS,
-WNS = +0.162 ns, WHS = +0.008 ns). Details:
-`Platform/sw/project/NPU_README.md` sections 18–27.
+To reach it we changed the RTL of the CPU and the NPU. The memory map, the AXI
+interfaces, `build_SoC.tcl` and the `.xdc` are not changed. Details:
+`Platform/sw/project/NPU_README.md` section 26.
 
 ### Build settings: `Platform/sw/project.mk` is committed
 It is added with `git add -f` (allowed by the TAs) so grading builds the same
