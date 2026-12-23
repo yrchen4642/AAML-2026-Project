@@ -1,3 +1,43 @@
+# NPU 說明
+
+這份文件照開發順序寫，每一項優化一節：為什麼做、怎麼做、怎麼驗證、上板結果。**最後的版本是 v3 Opt K**（128 個 lane、90 MHz，第 27 節）。同一件事前後寫法不同時，以後面的章節和 `npu_cmd.h` 為準。
+
+架構圖和各版本的結果在根目錄的 [README.md](../../../README.md)，完整的量測紀錄在 [OPTIMIZATION_LOG.md](../../../OPTIMIZATION_LOG.md)。
+
+## 導讀
+
+### 最後版本的指令
+
+NPU 的指令都是 CUSTOM-0，用 funct7 分成五組。`RUN` 開頭的指令、`LN_RUN`、`SM_LOAD`、`SM_RUN` 會讓 CPU 等到 NPU 做完，並回傳 status。
+
+| funct7 | 用途 | 指令 | 章節 |
+|---|---|---|---|
+| 0 | FC、BMM：設定 address、大小、offset，輸出 int32 | `SET_A`、`SET_B`、`SET_C`、`SET_MK`、`SET_NL`、`SET_OFS`、`RUN`、`READ_CNT` | 2 |
+| 1 | FC、BMM：加 bias、requantize，輸出 int8 | `SET_BIAS`、`SET_QM`、`SET_QO`、`RUN_Q8` | 12、22 |
+| 2 | residual ADD + LayerNorm | `LN_SET`、`LN_RUN`、`LN_RD_SUM`、`LN_SET_MEAN`、`LN_SET_RS`、`LN_RD_Q` | 14、25 |
+| 4 | attention 的 softmax | `SM_SET`、`SM_LOAD`、`SM_RUN` | 21 |
+| 8 | prefetch 下一個 A tile、FC 跳過 0 | `SET_PF`、`SP_CAP`、`RUN_SP` | 23、27 |
+
+另外 CPU 多一條 CUSTOM-1 指令，一次 clean 或 inval 一整段 D-cache（第 24 節）。
+
+### 想看什麼，去哪一節
+
+| 想看 | 章節 |
+|---|---|
+| 單次 RUN 的限制、資料格式 | 3、4 |
+| FC、BMM 的 hardware（`gemm_engine`） | 17–20、22、23 |
+| Requantize 的 hardware | 12 |
+| LayerNorm 的 hardware（`ln_engine`） | 14、25 |
+| Softmax 的 hardware（`softmax_engine`） | 21 |
+| 跳過 0、custom memory layout | 27 |
+| AXI burst、90 MHz 的 timing | 26 |
+| Driver、cache coherence | 6、7、24 |
+| Software 的優化 | 10、13、16 |
+| 自訂模型 | 15 |
+| TFLM 改了哪些檔案、`Prepare` 多做的事 | 9、11 |
+| 測試方式 | 8，各節的「驗證」 |
+
+---
 
 ## 1. 概覽：v1 到 v2 改了什麼
 
@@ -12,7 +52,7 @@ v1 一次 RUN 只算一個 token 的一小塊 GEMV tile，一筆 inference 要 9
 | C | `int32[M]` | `int32[N][ldc]`，和 TFLM 輸出的排列一樣 |
 | 每筆 inference 的 RUN 數 | 941,081 | 517 |
 
-Bias 和 requantize 還是 software 做。
+v2 一開始的 bias 和 requantize 由 software 做，Opt 3 起改由 NPU 做（第 12 節）。
 
 ### 檔案
 
@@ -168,7 +208,7 @@ for n in 0..N-1:
 
 ### Software 做的事
 
-C 就是 TFLM reference 內層迴圈的 `acc`，software 只剩：
+這是 `RUN` 的分工，`RUN_Q8` 連這一步也在 NPU 做（第 12 節）。C 就是 TFLM reference 內層迴圈的 `acc`，software 只剩：
 
 ```
 out = clamp( MultiplyByQuantizedMultiplier(C[n][m] + bias[m], multiplier, shift) + output_offset,
@@ -353,7 +393,7 @@ make -C project_tests/host_model golden
 
 ### 8.2 上板
 
-1. **只驗證軟體**（hardware 還沒好時）：`project.mk` 加 `APP_DEFINES += -DNPU_SW_EMU`，只跑一筆測試輸入，確認 golden PASS。C model 跑在 CPU 上，會很慢。
+1. **只驗證軟體**（不用 hardware）：`project.mk` 加 `APP_DEFINES += -DNPU_SW_EMU`，只跑一筆測試輸入，確認 golden PASS。C model 跑在 CPU 上，會很慢。
 2. **NPU 自我測試**：拿掉 `-DNPU_SW_EMU`，選單 `a`。除了 CPU load/store，還會跑 4 個 RUN（K % 4 ≠ 0 且 ldc > M、FC 大小、a_off ≠ b_off、2²⁷ 最壞情況）對照 CPU 算的結果，加上 `PARAM_ERR` 不會改 C 和 counter、`READ_CNT` 讀兩次一樣、未知編號讀到 0。每個 RUN 也印出 mcycle 和 4 個 phase counter 的差。
 3. **跑模型**：`make prog && make run`，跑完 5 筆 golden test。
 4. **確認 NPU 路徑有效、看時間花在哪**：選單 `p` 會在 per-op profile 前印出 `npu_print_stats()`。`fallbacks` 和 `errors` 都要是 0。**交作業前**不要讓評分用的路徑印這些。
@@ -366,6 +406,14 @@ make -C project_tests/host_model golden
 
 - `reference/batch_matmul.h`：`batch_matmul::NpuSlice<T>` 一般版本回傳 false，`int8_t` 特化版呼叫 `npu_bmm_int8`。成功就跳過原本的 j / i / k 迴圈，broadcast 仍由原本的外層迴圈處理。
 - `reference/integer_ops/fully_connected.h`：int8 `FullyConnected` 算完 `batches / output_depth / accum_depth` 之後呼叫 `npu_fc_int8`，成功就 `return`。
+
+`Prepare` 裡多做的事（目前版本）。都在原本的 TFLM `Prepare` 之後做，只看模型，不看輸入：
+
+- `ADD`、`SUB`、`MUL`、`SQUARED_DIFFERENCE`、`RSQRT`、`MEAN`、`SOFTMAX`：把算好的量化參數（offset、multiplier、shift、activation 範圍）登記給 `fusion.cc`（`aaml_fusion_register_*`，第 13.3 節）。
+- `TANH`（`tflm_patches/tensorflow/lite/micro/kernels/tanh.cc`）：用原本的 `reference_integer_ops::Tanh` 和同一組參數，把 256 種 int8 輸入各算一次存成表，`Eval` 只查表，所以對任何輸入都和 reference 一樣。
+- `FULLY_CONNECTED`：filter 是常數 int8、zero point 是 0，而且輸入 zero point 是 −128 時，用 `npu_sp_pack`（`npu_api.cc`）建一份轉置的 filter（第 27.5 節）。
+- 沒有預先排列其他權重，沒有多建 tensor，`BATCH_MATMUL` 的 `Prepare` 沒有改。
+- 融合計畫（哪些 op 合在一起，包含第 16 節的常數分數檢查）在第一次 `Eval` 才建，時間算在第一次 inference 裡。
 
 在 `project.mk` 用 `APP_DEFINES += ...` 設定，只會影響 `app/`、`project/` 的程式：
 
@@ -422,7 +470,7 @@ Lab 2 baseline 上板量到，FC 和 BMM 以外的 op 每筆 inference 就要 3.
 
 目前 4,664 / 4,664 通過，每個輸出 byte 都一樣，ASan/UBSan 沒有錯誤。
 
-### 10.5 預估效果
+### 10.5 效果
 
 依 rv32im 編出來的內層迴圈估計（每個元素：ADD / SUB / SQUARED_DIFFERENCE 約 30 道指令、MUL 約 25、Softmax 約 35、MEAN 約 4、純量查表約 5）：
 
@@ -433,28 +481,22 @@ Lab 2 baseline 上板量到，FC 和 BMM 以外的 op 每筆 inference 就要 3.
 | attention score 的 MUL / ADD / ADD | 0.68G | 約 0.04G |
 | residual ADD | 0.15G | 約 0.03G |
 
-只是指令數，沒算 cache miss。實際數字以選單 `p` 的 per-op profile 為準。
+這張表只算指令數，不含 cache miss。上板後，FC 和 BMM 以外的 op 從 3.42G 降到 0.619G（`OPTIMIZATION_LOG.md` 的 Opt 2）。
 
 ---
 
-## 11. 尚待確認
+## 11. 實作說明
 
-> 2026-12-11：上板量到 requantize 每個輸出 FC 約 43、BMM 約 36 cycles，一筆 inference 共 0.253G，Opt 3 把它搬進 NPU（第 12 節）。
-
-- TFLM arena 裡 FC 的 filter / input tensor 是否都 word 對齊。不對齊時這份流程會複製一份，FFN 那麼大的 tensor 複製成本不小，最好先確認。
-- `g_C` 1 MB 加上 `cbo.inval` 的成本，以及 requantize 一個輸出實際要幾個 cycles。
-- 單次 RUN 最長約 27 萬 cycles（約 4 ms），CPU 停在 blocking 的 CUSTOM-0 上，要上板確認沒有問題。
-- 非 blocking RUN 先不做。`funct3 = 7` 已經給 `READ_CNT` 用了，之後要做的話改用 funct7 區分（例如 RUN 帶 funct7 = 1）。等 requantize 變成主要成本，再讓 software 在 NPU 算下一塊 tile 時 requantize 上一塊。
-
-- 作業要求改 `reference/fully_connected.h`，但 BERT 的 int8 FC 走的是 `reference/integer_ops/fully_connected.h`（`reference/fully_connected.h` 只有 float / uint8），我們改的是後者。**需要跟助教確認。**
-
-`npu_stats` 可以直接回答其中幾項：`copies_a` / `copies_b` 是對齊的問題（BERT 的 FC 應該都是 0），`requant` 和 `cycles − run − requant` 是 software 的成本，`run` 和 `phase` 的差是 AXI latency 和 pipeline 延遲。
+- **FC 改的檔案**：BERT 的 int8 FC 走 `reference/integer_ops/fully_connected.h`（`reference/fully_connected.h` 只有 float / uint8），所以 NPU 的呼叫加在前者。
+- **對齊**：FC 的 filter、input tensor 都是 word 對齊，直接交給 NPU，不用複製。上板時 `npu_stats` 的 `copies_a`、`copies_b` 都是 0。
+- **RUN 是 blocking**：CPU 停在 CUSTOM-0，等 NPU 做完才繼續。
+- **Requantize**：在 CPU 上做時，每個輸出 FC 約 43、BMM 約 36 cycles，一筆 inference 共 0.253G，所以 Opt 3 把它搬進 NPU（第 12 節）。
 
 ---
 
 ## 12. Opt 3：Requantize 在 NPU 做（funct7 = 1）
 
-> 2026-12-11 定案，hardware 端提出。上板量到 CPU requantize 每筆 inference 0.253G，是 NPU RUN（0.137G）的 1.84 倍，所以把 bias、requantize 和 int8 寫回都搬進 NPU。funct7 = 0 的指令（第 2–6 節）完全不變，現在的 `npu_api.cc` 和選單 `a` 的自我測試不用改。RTL 在 `hw-v2`，simulation 通過，完整 SoC post-route WNS = +0.142 ns（tag `opt3`）。driver 已改成用 RUN_Q8（第 12.8 節），host 上用 C model 驗證過，還沒上板。
+> 2026-12-11 定案，hardware 端提出。上板量到 CPU requantize 每筆 inference 0.253G，是 NPU RUN（0.137G）的 1.84 倍，所以把 bias、requantize 和 int8 寫回都搬進 NPU。funct7 = 0 的指令（第 2–6 節）完全不變，現在的 `npu_api.cc` 和選單 `a` 的自我測試不用改。RTL 在 `hw-v2`，simulation 通過，完整 SoC post-route WNS = +0.142 ns（tag `opt3`）。driver 已改成用 RUN_Q8（第 12.8 節），上板五筆 golden 都 PASS（第 13.8 節）。
 
 ### 12.1 指令
 
@@ -875,7 +917,7 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
 | 3 | 80,748 | 讀 γ、β 256 words + 64,000 個元素 + 寫 16,000 words |
 | 合計 | 225,294 | |
 
-- 目前推測：板子上 AXI 每個 burst 多約 50–60 cycles，每組約 24 萬 cycles，17 組約 4M；加上 CPU 每列的 MEAN、RSQRT、`LN_RD_SUM`、`LN_SET_*` 和 cbo，每筆 inference 從 251.5M 降到 10M 以下，總共約 175M。這是原本模型的估計；第 15 節的自訂模型最後一層的兩組只有 1 列，NPU 的部分變成約 15 組 × 24 萬 ≈ 3.6M，每筆 inference 的總數要等 Opt 4 bitstream 加上自訂模型的 profile 再重算。
+- 目前推測：板子上 AXI 每個 burst 多約 50–60 cycles，每組約 24 萬 cycles，17 組約 4M；加上 CPU 每列的 MEAN、RSQRT、`LN_RD_SUM`、`LN_SET_*` 和 cbo，每筆 inference 從 251.5M 降到 10M 以下，總共約 175M。這是原本模型的估計；第 15 節的自訂模型最後一層的兩組只有 1 列，NPU 的部分變成約 15 組 × 24 萬 ≈ 3.6M。上板結果見 14.9。
 - pass 1 讀 in1 和 pass 3 寫 out 都沒有和元素迴圈重疊，各約 16,000 cycles。之後需要再快時可以讓兩者重疊。
 
 ### 14.8 C model 與測試
@@ -990,7 +1032,7 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
 | 精確算法（這一版） | 7.3M（0.112 s）；rows 2.5M | **158.0M（2.43 s）** | **790.1M（12.16 s）** |
 
 - 5 筆全部 PASS：157.9M / 157.8M / 158.0M / 158.1M / 158.3M。
-- rows 剩 2.5M（約 4000 列，每列約 600 cycles）：每列兩個 CFU 指令（讀 sum、寫 mean / rs）、callback 和整數運算，還沒有再拆開量。
+- rows 剩 2.5M（約 4000 列，每列約 600 cycles）：每列兩個 CFU 指令（讀 sum、寫 mean / rs）、callback 和整數運算。
 - setup 0.7M、out 0.6M，是 cbo 約 12 萬條 line 的成本。
 
 ### 14.11 刪掉拖累的部分
@@ -1139,7 +1181,7 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
 - `host_test`：`npu_fc_int8_repeat` 70 個 case，包含輸出和輸入重疊。`run_host_test.sh` 全部 PASS，21 個 mutant 都抓到。
 - RTL simulation（Opt J 的 RTL，M = 256、K = 4、N = 125 兩筆，值包含全部 256 種 int8）：DDR latency 4 和 80 cycles 的結果都正確，沒有寫到範圍外。兩筆一共 69,449 cycles（latency 80），因為 `requant_unit` 一個 cycle 出一個值；算一列的兩個 tile 是 66,780 cycles。
 
-**上板**：尚待上板。
+**上板**：2026-12-20 和 Opt K 一起上板（第 27 節），五筆 golden 都 PASS。
 
 ## 17. v3 Opt A：讀 B、算、寫 C 重疊（`gemm_engine.v`）
 
@@ -1157,7 +1199,7 @@ v2 每個 token 依序做 LOAD_B → COMPUTE → WRITE_C，讀寫的時候 dot a
   - **算**：要等 token t 的 B 讀完、token t − 2 寫回完（C bank 空出來）。每個 token 一樣要等 M 個結果都進 C buffer 才算完。算完的那個 cycle 決定下一個 token，條件都滿足就接著算，中間沒有空的 cycle。
   - **寫**：token t 算完就寫回，一次一個 token。
 - 最後一個 token 的 BRESP 收到才回 response，和 v2 一樣。
-- 資源（目前推測，尚待 synthesis 確認）：B buffer 深度加倍（P = 64 時一個 bank 32 entries，兩個 bank 64），每個 32-bit slot 還是一個 RAMB18；C buffer 的 LUTRAM 從 4 × 256 × 8 變 4 × 512 × 8。
+- 資源：B buffer 深度加倍（P = 64 時一個 bank 32 entries，兩個 bank 64），C buffer 的 LUTRAM 從 4 × 256 × 8 變 4 × 512 × 8。BRAM 數量不變，合成結果見 17.7。
 
 ### 17.3 新的限制：B 和 C 不能重疊
 
@@ -1557,7 +1599,7 @@ V FC：`V[t][f] = requant(Σ_k (x[t][k] + in_off)(W[f][k] + w_off) + bias[f])`�
 
 Opt E 上板的 profile（sample 0）：FC 的 NPU RUN 18.07M，其中 LOAD_A 6.67M。讀 A 的時候 dot array 沒事做。以 FFN up 的 tile（256 × 512，N = 125）來看，pack 之後每個 token 算 128 × 4 = 512 cycles，讀 B 只要 128 個 beat，AXI 每個 token 約有 380 cycles 空著，125 個 token 加起來約 47K cycles，讀下一個 tile 的 32,768 個 beat 夠用。
 
-- 藏得住的：O FC 的第二個 tile、FFN up 的第 2–8 個 tile。目前推測 FC 的 LOAD_A 約少 2M。
+- 藏得住的：O FC 的第二個 tile、FFN up 的第 2–8 個 tile。上板時 FC 的 LOAD_A 從 6.67M 降到 4.83M（23.6）。
 - 藏不住的：Q/K 的 head tile（64 × 512）和 FFN down（64 × 2048）每個 token 讀 B 和算差不多久，AXI 沒有空，prefetch 只是把 LOAD_A 從下一筆 RUN 的開頭移到這一筆 RUN 的最後。N = 1 的 RUN（const_row 的層、最後一層）也一樣。
 - 每個 FC 的第一個 tile 還是要讀（`SET_PF` 只看同一個 FC 裡的下一個 tile）。
 
@@ -1603,7 +1645,7 @@ Opt E 上板的 profile（sample 0）：FC 的 NPU RUN 18.07M，其中 LOAD_A 6.
 
 ### 23.6 上板
 
-2026-12-18，bitstream 是 `hw-v3` `e8efc18`（含 Opt F），firmware 是 `integration-v3` `e79f7aa`（Opt F、Opt G 的 driver）。Opt F 沒有單獨上板，下面是兩個一起的結果。選單 `t` 五筆都 PASS。
+2026-12-18，bitstream 是 `hw-v3` `e8efc18`（含 Opt F），firmware 是 `integration-v3` `e79f7aa`（Opt F、Opt G 的 driver）。下面是 Opt F 和 Opt G 一起的結果。選單 `t` 五筆都 PASS。
 
 | | Opt E | Opt F + G | 差 |
 |---|---|---|---|
@@ -1718,7 +1760,7 @@ OK = dist > margin 而且 −2^16 < fl < 2^16，Q = clamp(fl + zp, −128, 127)
 
 ### 25.4 Hardware
 
-- `ln_engine.v`：元素迴圈做完、FLAGS 對應的 bit 開著時進 `STATE_MQ`，一列 5 個 cycles（讀 S、乘、加 b 和 |p|、3|p| + |b|、比較並寫回），125 列約 625 cycles。18 × 43 bits 的乘法交給合成工具（目前推測 2–3 個 DSP），其他是加法和比較。
+- `ln_engine.v`：元素迴圈做完、FLAGS 對應的 bit 開著時進 `STATE_MQ`，一列 5 個 cycles（讀 S、乘、加 b 和 |p|、3|p| + |b|、比較並寫回），125 列約 625 cycles。18 × 43 bits 的乘法交給合成工具（合成後多 3 個 DSP），其他是加法和比較。
 - Q、OK 存在 128 × 9 bits 的 distributed RAM。`sum_mem` 多一個讀出口（MQ 用），`mean_mem` 的寫入口多一個來源（CPU 只在 IDLE 寫，不會同時發生）。
 - `NPU.v`：funct3 = 5 讀 Q。
 
@@ -1888,4 +1930,4 @@ FFN 是兩個 FC：up（512 → 2048，後面接 ReLU）和 down（2048 → 512�
 - `host_test` 952/952：`FC -> FC` 17 個 case，包含 BERT 的大小、全部是 0、超過 65,536 個、中間插別的 FC 或 LayerNorm、輸入不是記錄的 tensor、權重沒有轉置、開關關掉。
 - `run_host_test.sh`（`NPU_EMU_P=128`）全部 PASS，ASan/UBSan 沒有錯，25 個 mutant 都抓到。
 
-**估計（目前推測）**：用五筆 sample 的實際輸入和 27.3 的公式算，第二個 FC 8 層合計 4.73M → 1.13–1.84M cycles，每筆省 2.9–3.6M。
+**效果**：第二個 FC 8 層合計，原本的算法理想值是 4.73M cycles，跳過 0 之後上板量到 1.42M。
