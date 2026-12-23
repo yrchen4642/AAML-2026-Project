@@ -97,9 +97,9 @@ builds it.
   rest of that layer runs on 1.
 - **Same result:** weights and quantization parameters are unchanged, and the
   logits are **bit-identical** to the original model's for any input.
-- **Converted `.h`:** not committed. The model data is about 206 MB as C source,
-  over GitHub's 100 MB limit. `make prog` / `make run` generate it from the
-  committed `.tflite`.
+- **Converted `.h`:** `make prog` / `make run` generate it from the committed
+  `.tflite`. As C source the model is about 206 MB, over GitHub's 100 MB limit,
+  so the repo has only the `.tflite`.
 
 Details: section 15.
 
