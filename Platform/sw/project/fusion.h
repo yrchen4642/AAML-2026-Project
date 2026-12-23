@@ -13,6 +13,9 @@
 //             the NPU writes the TRANSPOSE output directly (aaml_fusion_fc)
 //   BMM_OUT   BATCH_MATMUL -> TRANSPOSE [0, 2, 1, 3] -> RESHAPE: the NPU writes
 //             the RESHAPE output directly (aaml_fusion_bmm_target)
+//   FC_SP     FULLY_CONNECTED (ReLU) -> FULLY_CONNECTED: not fused, both outputs
+//             are written; the second skips the zeros the first one recorded
+//             in the NPU (v3 Opt K, NPU_README.md section 27)
 //
 // Every intermediate value is rounded to int8 exactly as the TFLM reference
 // kernel does it, with the parameters the kernels computed in their own
@@ -55,6 +58,11 @@ void aaml_fusion_register_mean(const TfLiteNode* node, int32_t input_zp, float i
 void aaml_fusion_register_rsqrt(const TfLiteNode* node, int32_t input_offset,
                                 int32_t output_offset, int32_t multiplier, int shift);
 
+// FULLY_CONNECTED int8 with a constant filter [M][K] (fully_connected.cc): packs
+// the filter for FC_SP when the input can be a ReLU output (input_offset 128).
+void aaml_fusion_register_fc(const int8_t* filter, int M, int K, int32_t filter_offset,
+                             int32_t input_offset);
+
 // Called first thing in each patched kernel's int8 Eval. true: the op is done
 // (it computed its whole chain, or an earlier op of its chain already did);
 // the kernel returns kTfLiteOk. false: run the op as usual.
@@ -74,25 +82,43 @@ bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
 // (TRANSPOSE and RESHAPE then skip). false: write the BMM output as usual.
 bool aaml_fusion_bmm_target(TfLiteContext* context, const TfLiteNode* node, int8_t** out,
                             int* heads);
-void aaml_fusion_bmm_done(const TfLiteNode* node);
+// row0_only: only row 0 of that output was written (ATTN handed over one row
+// per head); the FC that reads it fills or replaces the rest (aaml_fusion_fc).
+void aaml_fusion_bmm_done(const TfLiteNode* node, bool row0_only = false);
 
 // ATTN -> BATCH_MATMUL hand-off: when an ATTN chain's output is read only by
 // a BATCH_MATMUL (first input), ATTN writes it to an internal buffer with rows
 // padded to the NPU's K4 stride instead of to the tensor. The BMM kernel asks
 // for it (non-null: *rows rows, *row_stride bytes apart) and then must call
 // aaml_fusion_staged_release(used): used = false writes the tensor first.
+// *npu_written (if given): true when the NPU wrote all of it (no dirty
+// cache line, the BMM need not clean it).
+// *rows = heads instead of heads * N: every row of a head is the same and only
+// one per head is there (plan_row0); the BMM computes row 0 alone.
 const int8_t* aaml_fusion_staged_input(TfLiteContext* context, const TfLiteNode* node,
-                                       int* row_stride, int* rows);
+                                       int* row_stride, int* rows, bool* npu_written = nullptr);
 void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, bool used);
+
+// v3 Opt F, FC_HEADS -> BATCH_MATMUL (second input) hand-off: the FC ran with
+// npu_fc_int8_vt and left its output transposed in the driver's buffer
+// ([heads * H][N], rows *ld bytes apart) instead of writing the tensor. The
+// BMM kernel asks for it and then must call aaml_fusion_vt_release(used):
+// used = false writes the tensor first.
+const int8_t* aaml_fusion_vt_input(TfLiteContext* context, const TfLiteNode* node, int* ld);
+void aaml_fusion_vt_release(TfLiteContext* context, const TfLiteNode* node, bool used);
 
 // Run-time switch (default true) and counters for the report.
 extern bool aaml_fusion_enabled;
 struct AamlFusionStats {
   uint32_t ln_tail, sqd_mean, attn, fc_heads, bmm_out;   // chains found in the model
   uint32_t ln_npu;                    // residual ADD + LayerNorm on the NPU (Opt 5)
-  uint32_t ln_staged;                 // LN_NPU inputs copied first (overlap out), since reset
+  uint32_t ln_overlap;                // LN_NPU calls whose out overlaps an input, since reset
+  uint32_t ln_lost;                   // of those, pass 3 failed: result invalid, since reset
   uint32_t fused_calls, skipped_ops;  // since the last reset
   uint32_t const_attn;   // 2c: ATTN chains with constant scores (Q, K, QK^T not run)
+  uint32_t row0;         // of those, P x V and the output FC compute one row (plan_row0)
+  uint32_t fc_sp;        // v3 Opt K: FC -> FC pairs whose second FC skips zeros
+  uint32_t vt;           // v3 Opt F: FC_HEADS whose output only feeds a BMM's second input
 };
 extern AamlFusionStats aaml_fusion_stats;
 

@@ -464,7 +464,8 @@ bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
                    const RuntimeShape& lhs_shape,
                    const TfLiteEvalTensor& lhs, const RuntimeShape& rhs_shape,
                    const TfLiteEvalTensor& rhs, TfLiteEvalTensor* output,
-                   const int8_t* staged, int staged_stride, int staged_rows) {
+                   const int8_t* staged, int staged_stride, int staged_rows,
+                   bool staged_npu, const int8_t* vt, int vt_ld) {
   if (data.quantization == nullptr) return false;
   const int n = lhs_shape.DimensionsCount();
   if (n < 2 || rhs_shape.DimensionsCount() != n) return false;
@@ -496,12 +497,21 @@ bool AamlBmmInt8KN(TfLiteContext* context, TfLiteNode* node, const OpData& data,
   const bool to_merged = aaml_fusion_bmm_target(context, node, &merged, &heads) &&
                          heads == batches;
   // ATTN hand-off (fusion.cc): LHS already padded to the NPU's stride.
-  if (staged && (staged_stride != ((K + 3) & ~3) || staged_rows != batches * R)) return false;
-  if (!npu_bmm_int8_kn_batch(x, y, to_merged ? merged : out, batches, R, C, K, q,
+  // One row per head instead of R (plan_row0): all R rows of a head are equal,
+  // and so are the output's, whose one reader takes row 0 (merged layout only).
+  const bool row0 = staged && R > 1 && staged_rows == batches;
+  if (row0 && !to_merged) return false;
+  const int Rn = row0 ? 1 : R;
+  if (staged && (staged_stride != ((K + 3) & ~3) || staged_rows != batches * Rn)) return false;
+  // v3 Opt F hand-off: RHS already transposed ([batches * C][K], rows vt_ld
+  // apart), the tensor was not written.
+  if (vt && vt_ld != ((K + 3) & ~3)) return false;
+  if (!npu_bmm_int8_kn_batch(x, y, to_merged ? merged : out, batches, Rn, C, K, q,
                              to_merged ? (size_t)C : (size_t)R * C,
-                             to_merged ? batches * C : 0, to_merged, staged))
+                             to_merged ? batches * C : 0, to_merged, staged,
+                             staged_npu, vt))
     return false;
-  if (to_merged) aaml_fusion_bmm_done(node);
+  if (to_merged) aaml_fusion_bmm_done(node, row0);
   return true;
 }
 
@@ -556,19 +566,25 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 
   // AAML final project: an ATTN chain may have left LHS in its own padded
   // buffer instead of the tensor (fusion.cc hand-off); release it either way.
-  int staged_stride = 0, staged_rows = 0;
+  // v3 Opt F: likewise RHS may be held transposed (fusion.cc, FC_HEADS).
+  int staged_stride = 0, staged_rows = 0, vt_ld = 0;
+  bool staged_npu = false;
   const int8_t* staged =
       lhs->type == kTfLiteInt8
-          ? aaml_fusion_staged_input(context, node, &staged_stride, &staged_rows)
+          ? aaml_fusion_staged_input(context, node, &staged_stride, &staged_rows, &staged_npu)
           : nullptr;
+  const int8_t* vt =
+      rhs->type == kTfLiteInt8 ? aaml_fusion_vt_input(context, node, &vt_ld) : nullptr;
   if (lhs->type == kTfLiteInt8 && rhs->type == kTfLiteInt8 &&
       output->type == kTfLiteInt8 && !adj_x && !adj_y &&
       AamlBmmInt8KN(context, node, *op_data, orig_lhs_shape, *lhs, orig_rhs_shape, *rhs,
-                    output, staged, staged_stride, staged_rows)) {
+                    output, staged, staged_stride, staged_rows, staged_npu, vt, vt_ld)) {
     if (staged) aaml_fusion_staged_release(context, node, true);
+    if (vt) aaml_fusion_vt_release(context, node, true);
     return kTfLiteOk;
   }
   if (staged) aaml_fusion_staged_release(context, node, false);   // writes LHS
+  if (vt) aaml_fusion_vt_release(context, node, false);           // writes RHS
 
   TfLiteEvalTensor* rhs_tensor = adj_y ? const_cast<TfLiteEvalTensor*>(rhs)
                                        : op_data->rhs_transposed_tensor;

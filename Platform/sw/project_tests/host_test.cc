@@ -15,6 +15,8 @@
 #include "tensorflow/lite/kernels/internal/reference/batch_matmul.h"            // patched
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/fully_connected.h"  // patched
 #include "npu_api.h"
+#include "fast_ops.h"
+#include "tensorflow/lite/kernels/internal/quantization_util.h"
 
 using namespace tflite;
 
@@ -320,6 +322,151 @@ static void test_fc_heads(int N, int K, int M, int H, int in_off, int w_off, boo
   report(ok, true, msg);
 }
 
+// v3 Opt F: npu_fc_int8_vt writes the FC output transposed, vt[m*ld + n] =
+// out[n][m] with ld = round_up(N, 4), against the original loops. Runs twice:
+// the first call fills the bias cache (sums RUNs + the RUN_Q8), the second
+// one only runs the RUN_Q8. w_shift: weights_offset (0 in BERT); buf_off:
+// input / filter byte offsets (not word aligned: not used).
+static const int8_t* g_vt_last = nullptr;
+static int g_vt_ld = 0;
+static void test_fc_vt(int N, int K, int M, int w_off, int buf_off, bool want_used,
+                       int in_offset = 1000) {
+  FullyConnectedParams p = rand_params(w_off == 0);
+  if (w_off != 0) p.weights_offset = w_off;
+  if (in_offset != 1000) p.input_offset = in_offset;
+  Buf8 in((size_t)N * K, buf_off), w((size_t)M * K, buf_off);
+  fill_i8(in.p(), (size_t)N * K);
+  fill_i8(w.p(), (size_t)M * K);
+  std::vector<int32_t> bias(M);
+  for (auto& x : bias) x = rnd(-60000, 60000);
+  const bool with_bias = rnd(0, 3) != 0;
+  const int df[2] = {M, K}, dout[2] = {N, M};
+  RuntimeShape fs(2, df), os(2, dout);
+  std::vector<int8_t> plain((size_t)N * M);
+  orig_fc(p, fs, os, in.p(), w.p(), with_bias ? bias.data() : nullptr, plain.data());
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  npu_fc_vt_cache_reset();             // the buffers here may reuse freed addresses
+  bool ok = true;
+  unsigned long runs[2] = {0, 0};
+  bool used = false;
+  for (int pass = 0; pass < 2 && ok; ++pass) {
+    const NpuOpStats s0 = npu_stats.fc;
+    const int8_t* vt = nullptr;
+    int ld = 0;
+    used = npu_fc_int8_vt(in.p(), w.p(), with_bias ? bias.data() : nullptr, N, K, M, q, &vt,
+                          &ld);
+    const NpuOpStats d = op_delta(s0, npu_stats.fc);
+    runs[pass] = (unsigned long)d.runs;
+    ok = used == want_used;
+    if (!used) {
+      ok = ok && d.runs == 0;
+      break;
+    }
+    ok = ok && ld == ((N + 3) & ~3) && d.q8_runs == 1 && (pass == 0 || d.runs == 1);
+    for (int m = 0; m < M && ok; ++m)
+      for (int n = 0; n < N && ok; ++n) ok = vt[(size_t)m * ld + n] == plain[(size_t)n * M + m];
+    g_vt_last = vt;
+    g_vt_ld = ld;
+  }
+  char msg[200];
+  snprintf(msg, sizeof msg, "FC vt in[%d,%d] W[%d,%d] in_off=%d w_off=%d buf+%d shift=%d -> %s runs=%lu,%lu",
+           N, K, M, K, p.input_offset, p.weights_offset, buf_off, p.output_shift,
+           used ? "npu" : "not used", runs[0], runs[1]);
+  report(ok, true, msg);
+}
+
+// npu_fc_int8_repeat: every input row equals row 0, against the original FC on
+// the full input. All int8 output values appear in the copy step. alias: the
+// output starts at the input's row 0 (the memory planner may overlap them).
+static void test_fc_repeat(int N, int K, int M, int buf_off, bool want_used, bool alias = false) {
+  FullyConnectedParams p = rand_params(rnd(0, 1) == 0);
+  Buf8 in((size_t)N * K, buf_off), w((size_t)M * K, buf_off);
+  fill_i8(in.p(), (size_t)K);
+  for (int n = 1; n < N; ++n) memcpy(in.p() + (size_t)n * K, in.p(), (size_t)K);
+  fill_i8(w.p(), (size_t)M * K);
+  std::vector<int32_t> bias(M);
+  for (auto& x : bias) x = rnd(-60000, 60000);
+  const bool with_bias = rnd(0, 3) != 0;
+  const int df[2] = {M, K}, dout[2] = {N, M};
+  RuntimeShape fs(2, df), os(2, dout);
+  std::vector<int8_t> want((size_t)N * M);
+  orig_fc(p, fs, os, in.p(), w.p(), with_bias ? bias.data() : nullptr, want.data());
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  for (int n = 1; n < N; ++n) memset(in.p() + (size_t)n * K, 0x5a, (size_t)K);  // must not be read
+  OutBuf out((size_t)N * M, rnd(0, 3));
+  Buf8 both((size_t)N * (K > M ? K : M), 0);
+  memcpy(both.p(), in.p(), (size_t)K);
+  const NpuOpStats s0 = npu_stats.fc;
+  const bool used = npu_fc_int8_repeat(alias ? both.p() : in.p(), w.p(),
+                                       with_bias ? bias.data() : nullptr,
+                                       alias ? both.p() : out.p(), N, K, M, q);
+  const NpuOpStats d = op_delta(s0, npu_stats.fc);
+  const std::vector<int8_t> got =
+      alias ? std::vector<int8_t>(both.p(), both.p() + (size_t)N * M) : out.vec();
+  // The copy is always RUN_Q8; row 0 is too unless its shift is positive.
+  const unsigned long copy_runs = (unsigned long)(M + NPU_MAX_M - 1) / NPU_MAX_M;
+  const bool same = got == want;
+  const bool ok = used == want_used && out.guards_ok() &&
+                  (!used || (same && d.fallbacks == 0 &&
+                             (!npu_use_q8 ||
+                              d.q8_runs == (p.output_shift > 0 ? copy_runs : d.runs))));
+  char msg[200];
+  snprintf(msg, sizeof msg,
+           "FC repeat N=%d K=%d M=%d buf+%d alias=%d shift=%d -> %s runs=%lu q8=%lu data %s", N, K,
+           M, buf_off, (int)alias, p.output_shift, used ? "npu" : "not used",
+           (unsigned long)d.runs, (unsigned long)d.q8_runs, !used || same ? "same" : "DIFFERENT");
+  report(ok, true, msg);
+}
+
+// v3 Opt G: an FC with several A tiles sends SET_PF for every tile but the
+// first, so only the first tile is read in LOAD_A (C model counters). The
+// weights are then changed and the FC run again: the C model keeps the copy a
+// prefetch read, so a hit left over from the first call would give old values.
+static void test_fc_pf(int B, int K, int M, int H, bool want_pf) {
+  FullyConnectedParams p = rand_params(true);
+  Buf8 in((size_t)B * K, 0), w((size_t)M * K, 0);
+  fill_i8(in.p(), (size_t)B * K);
+  std::vector<int32_t> bias(M);
+  for (auto& x : bias) x = rnd(-60000, 60000);
+  const int df[2] = {M, K}, dout[2] = {B, M};
+  RuntimeShape fs(2, df), os(2, dout);
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  const int K4 = (K + 3) & ~3;
+  int Mc = std::min(std::min(M, NPU_MAX_M), NPU_A_MAX_ROWS(K));
+  if (H > 0) { Mc = std::min(Mc, H); while (H % Mc != 0) --Mc; }
+  const int tiles = (M + Mc - 1) / Mc;
+  bool ok = true;
+  unsigned long pf[2] = {0, 0}, la[2] = {0, 0};
+  for (int pass = 0; pass < 2 && ok; ++pass) {
+    fill_i8(w.p(), (size_t)M * K);
+    std::vector<int8_t> plain((size_t)B * M), got((size_t)B * M);
+    orig_fc(p, fs, os, in.p(), w.p(), bias.data(), plain.data());
+    const NpuOpStats s0 = npu_stats.fc;
+    const bool used = H > 0 ? npu_fc_int8_heads(in.p(), w.p(), bias.data(), got.data(), B, K, M, H, q)
+                            : npu_fc_int8(in.p(), w.p(), bias.data(), got.data(), B, K, M, q);
+    pf[pass] = npu_stats.fc.prefetches - s0.prefetches;
+    la[pass] = (unsigned long)(npu_stats.fc.cnt[NPU_CNT_LOAD_A] - s0.cnt[NPU_CNT_LOAD_A]);
+    ok = used;
+    if (H > 0) {   // heads layout: out[(m / H) * B * H + b * H + m % H]
+      for (int b = 0; b < B && ok; ++b)
+        for (int m = 0; m < M && ok; ++m)
+          ok = got[(size_t)(m / H) * B * H + (size_t)b * H + m % H] == plain[(size_t)b * M + m];
+    } else {
+      ok = ok && got == plain;
+    }
+    const unsigned long want_n = want_pf ? (unsigned long)(tiles - 1) : 0ul;
+    const unsigned long want_la = (unsigned long)((want_pf ? Mc : M) * K4 / 4 + M);   // + bias words
+    ok = ok && pf[pass] == want_n && la[pass] == want_la;
+  }
+  char msg[200];
+  snprintf(msg, sizeof msg, "FC pf in[%d,%d] W[%d,%d] H=%d tiles=%d prefetches=%lu,%lu load_a=%lu,%lu",
+           B, K, M, K, H, tiles, pf[0], pf[1], la[0], la[1]);
+  report(ok, true, msg);
+}
+
 // npu_bmm_int8_kn: x [R][K] times y [K][C] (y not transposed), against plain loops.
 // ldo > 0: output rows ldo bytes apart; the bytes between rows stay untouched.
 static void test_bmm_kn(int R, int C, int K, int x_off, int y_off, bool want_used, int ldo = 0) {
@@ -364,8 +511,10 @@ static void test_bmm_kn(int R, int C, int K, int x_off, int y_off, bool want_use
 // before the first write.
 // staged: x is handed over already padded (fusion.cc ATTN hand-off) and the
 // x tensor itself holds garbage.
+// yt (v3 Opt F): y is handed over transposed ([batches * C][K4]) and the y
+// tensor itself holds garbage; x is staged too, marked NPU-written.
 static void test_bmm_kn_overlap(int batches, int R, int C, int K, long out_at,
-                                bool staged = false) {
+                                bool staged = false, bool yt = false) {
   FullyConnectedParams p = rand_params(false);
   const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
                       p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
@@ -396,16 +545,62 @@ static void test_bmm_kn_overlap(int batches, int R, int C, int K, long out_at,
   const int K4 = (K + 3) & ~3;
   std::vector<int32_t> pad_store(((size_t)batches * R * K4 + 3) / 4);
   int8_t* xs = (int8_t*)pad_store.data();
-  if (staged) {
+  if (staged || yt) {
     for (int r = 0; r < batches * R; ++r) memcpy(xs + (size_t)r * K4, x + (size_t)r * K, K);
     fill_i8(x, nx);   // the tensor was never written
   }
+  std::vector<int32_t> yt_store(((size_t)batches * C * K4 + 3) / 4);
+  int8_t* yts = (int8_t*)yt_store.data();
+  if (yt) {
+    for (int b = 0; b < batches; ++b)
+      for (int k = 0; k < K; ++k)
+        for (int c = 0; c < C; ++c)
+          yts[((size_t)b * C + c) * K4 + k] = y[(size_t)b * K * C + (size_t)k * C + c];
+    fill_i8(y, ny);
+  }
+  const NpuOpStats s0 = npu_stats.bmm;
   const bool used = npu_bmm_int8_kn_batch(x, y, out, batches, R, C, K, q, (size_t)C,
-                                          batches * C, true, staged ? xs : nullptr);
-  const bool ok = used && std::equal(want.begin(), want.end(), out);
+                                          batches * C, true, (staged || yt) ? xs : nullptr, yt,
+                                          yt ? yts : nullptr);
+  const NpuOpStats d = op_delta(s0, npu_stats.bmm);
+  const bool ok = used && std::equal(want.begin(), want.end(), out) &&
+                  (!yt || d.a_copies == 0) && d.runs == (unsigned long)batches;
   char msg[160];
   snprintf(msg, sizeof msg, "BMM kn %d heads [%d,%d]x[%d,%d] -> [%d][%d] at +%ld over inputs%s",
-           batches, R, K, K, C, R, batches * C, out_at, staged ? ", x staged" : "");
+           batches, R, K, K, C, R, batches * C, out_at,
+           yt ? ", x staged, y^T handed over" : staged ? ", x staged" : "");
+  report(ok, true, msg);
+}
+
+// npu_bmm_int8_kn_batch writing [batches][R][C] in one range (prepared and
+// finished once): nothing outside it is written, against plain loops.
+static void test_bmm_kn_stacked(int batches, int R, int C, int K) {
+  FullyConnectedParams p = rand_params(false);
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  Buf8 x((size_t)batches * R * K, 0), y((size_t)batches * K * C, 0);
+  fill_i8(x.p(), (size_t)batches * R * K);
+  fill_i8(y.p(), (size_t)batches * K * C);
+  std::vector<int8_t> want((size_t)batches * R * C);
+  for (int b = 0; b < batches; ++b)
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < C; ++c) {
+        int32_t acc = 0;
+        for (int k = 0; k < K; ++k)
+          acc += (y.p()[(size_t)b * K * C + (size_t)k * C + c] + q.a_offset) *
+                 (x.p()[(size_t)b * R * K + (size_t)r * K + k] + q.b_offset);
+        int32_t v = MultiplyByQuantizedMultiplier(acc, q.output_multiplier, q.output_shift) +
+                    q.output_offset;
+        v = std::min(std::max(v, q.act_min), q.act_max);
+        want[((size_t)b * R + r) * C + c] = (int8_t)v;
+      }
+  OutBuf out(want.size(), rnd(0, 3));
+  const bool used = npu_bmm_int8_kn_batch(x.p(), y.p(), out.p(), batches, R, C, K, q,
+                                          (size_t)R * C, 0, false);
+  const bool ok = used && out.guards_ok() && out.vec() == want;
+  char msg[160];
+  snprintf(msg, sizeof msg, "BMM kn %d batches [%d,%d]x[%d,%d] -> [%d][%d][%d]", batches, R, K, K,
+           C, batches, R, C);
   report(ok, true, msg);
 }
 
@@ -485,14 +680,151 @@ static void test_requant() {
   report(bad == 0, true, msg);
 }
 
+// v3 Opt E: npu_softmax_rows (NPU_README.md section 21) on the C model against
+// fast_softmax_rows on the LUT-mapped rows (fast_ops_test checks that one
+// against TFLM). Bytes between rows and around the output must not change;
+// rejected shapes must return false without writing anything.
+static void test_softmax(int rows, int C, int stride, bool repeat, float scale, bool want_used,
+                         int x_off = 0, int out_off = 0, bool overlap = false) {
+  SoftmaxParams sp = {};
+  int left_shift;
+  PreprocessSoftmaxScaling(1.0, (double)scale, 5, &sp.input_multiplier, &left_shift);
+  sp.input_left_shift = left_shift;
+  sp.diff_min = -1.0 * CalculateInputRadius(5, left_shift);
+  int8_t lut[256];
+  fill_i8(lut, 256);
+  const int rows_in = repeat ? 1 : rows;
+  const size_t out_n = rows > 0 && C > 0 ? (size_t)(rows - 1) * stride + C : 0;
+  const size_t guard = 64;
+  std::vector<int8_t> buf(guard + out_n + guard + (size_t)rows_in * C + 8 + guard);
+  fill_i8(buf.data(), buf.size());
+  std::vector<int32_t> xw((rows_in * (C > 0 ? C : 1) + 8) / 4 + 2);
+  int8_t* const out = buf.data() + guard + out_off;
+  int8_t* const x = overlap ? out : (int8_t*)xw.data() + x_off;
+  if (!overlap) fill_i8(x, (size_t)rows_in * C);
+  const std::vector<int8_t> before = buf;
+  const NpuOpStats s0 = npu_stats.sm;
+  const bool used = npu_softmax_rows(x, out, rows, C, stride, repeat, lut, fast_softmax_exp0(sp));
+  const NpuOpStats d = op_delta(s0, npu_stats.sm);
+  bool ok = used == want_used && d.calls == 1 && d.fallbacks == (used ? 0u : 1u) && d.run_errors == 0;
+  if (used) {
+    std::vector<int8_t> want = before, v(C);
+    for (int r = 0; r < rows; ++r) {
+      const int8_t* xr = x + (size_t)(repeat ? 0 : r) * C;
+      for (int c = 0; c < C; ++c) v[c] = lut[xr[c] + 128];
+      fast_softmax_rows(sp, v.data(), want.data() + (out - buf.data()) + (size_t)r * stride, 1, C);
+    }
+    ok = ok && buf == want && d.runs == 2;
+  } else {
+    ok = ok && buf == before && d.runs == 0;
+  }
+  char msg[160];
+  snprintf(msg, sizeof msg, "SM  rows %d C %d stride %d %s scale %g x+%d out+%d%s (%s)", rows, C,
+           stride, repeat ? "repeat" : "rows", scale, x_off, out_off, overlap ? " overlap" : "",
+           used ? "npu" : "cpu");
+  report(ok, rows == 1000 || !want_used, msg);
+}
+
 static void print_u64_table(const char* name, uint64_t fc, uint64_t bmm) {
   printf("   %-8s %12llu %12llu\n", name, (unsigned long long)fc, (unsigned long long)bmm);
+}
+
+// ---- v3 Opt K: FC with a ReLU -> FC that skips the zeros ----------------------
+// Up [M][K] with bias chosen so that `zero` % of the outputs are -128, down
+// [D][M]. sparse: the second FC must use RUN_SP; else it must refuse and the
+// dense FC give the same bytes. what: 1 = another call in between, 2 = other
+// input tensor, 3 = filter not packed, 4 = LN_RUN in between.
+static void test_fc_sp(int N, int K, int M, int D, int zero, bool sparse, int what = 0,
+                       int down_in_offset = 128) {
+  npu_sp_reset();
+  Buf8 in((size_t)N * K), w1((size_t)M * K), w2((size_t)D * M), mid((size_t)N * M),
+      out((size_t)N * D + 64);
+  fill_i8(in.p(), (size_t)N * K);
+  fill_i8(w1.p(), (size_t)M * K);
+  fill_i8(w2.p(), (size_t)D * M);
+  std::vector<int32_t> b1(M), b2(D);
+  for (int m = 0; m < M; ++m) b1[m] = rnd(0, 99) < zero ? -(1 << 24) : rnd(-60000, 60000);
+  for (int d = 0; d < D; ++d) b2[d] = rnd(-40000, 40000);
+  const NpuQuant q1 = {0, rnd(-5, 5), -128, 1518500250, -9, -128, 127};
+  const NpuQuant q2 = {0, down_in_offset, rnd(-20, 20), 1718500250, -11, -128, 127};
+  if (what != 3) npu_sp_pack(w2.p(), D, M);
+  const uint32_t r0 = npu_stats.fc.sp_runs, e0 = npu_stats.fc.run_errors;
+  bool ok = npu_fc_int8_cap(in.p(), w1.p(), b1.data(), mid.p(), N, K, M, q1);
+  // the first FC is the plain FC
+  FullyConnectedParams p;
+  const auto params = [&p](const NpuQuant& q) {
+    p.input_offset = q.b_offset; p.weights_offset = q.a_offset; p.output_offset = q.output_offset;
+    p.output_multiplier = q.output_multiplier; p.output_shift = q.output_shift;
+    p.quantized_activation_min = q.act_min; p.quantized_activation_max = q.act_max;
+  };
+  const auto shape = [](int a, int c) { const int32_t d[2] = {a, c}; return RuntimeShape(2, d); };
+  std::vector<int8_t> g1((size_t)N * M), g2((size_t)N * D);
+  params(q1);
+  orig_fc(p, shape(M, K), shape(N, M), in.p(), w1.p(), b1.data(), g1.data());
+  ok = ok && memcmp(g1.data(), mid.p(), g1.size()) == 0;
+  Buf8 other((size_t)N * M);
+  memcpy(other.p(), mid.p(), (size_t)N * M);
+  if (what == 1) {
+    Buf8 t(64);
+    npu_fc_int8(in.p(), w1.p(), b1.data(), t.p(), 1, 4, 4, q1);
+  }
+  if (what == 4) npu_layernorm(NpuLnJob());
+  const int8_t* x = what == 2 ? other.p() : mid.p();
+  memset(out.p(), 0x5a, (size_t)N * D + 64);
+  const bool used = npu_fc_int8_sp(x, w2.p(), b2.data(), out.p(), N, M, D, q2);
+  ok = ok && used == sparse && npu_stats.fc.run_errors == e0 &&
+       (!sparse || npu_stats.fc.sp_runs - r0 == (uint32_t)(D + 127) / 128);
+  if (!used) ok = ok && npu_fc_int8(x, w2.p(), b2.data(), out.p(), N, M, D, q2);
+  params(q2);
+  orig_fc(p, shape(D, M), shape(N, D), mid.p(), w2.p(), b2.data(), g2.data());
+  ok = ok && memcmp(g2.data(), out.p(), g2.size()) == 0;
+  for (int i = 0; i < 64; ++i) ok = ok && out.p()[(size_t)N * D + i] == 0x5a;
+  char msg[128];
+  snprintf(msg, sizeof msg, "FC -> FC N=%d K=%d M=%d D=%d zero=%d%% case %d: %s", N, K, M, D, zero,
+           what, sparse ? "sparse" : "dense");
+  report(ok, true, msg);
 }
 
 int main(int argc, char** argv) {
   g_verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
   npu_reset_stats();
   test_requant();
+
+  // ---- v3 Opt E softmax: BERT shapes, edges, rejected shapes ----------------
+  test_softmax(1000, 125, 128, false, 0.0625f, true);   // QK^T of 8 heads into g_staged
+  test_softmax(1000, 125, 128, true, 0.0625f, true);    // 2c const_row
+  test_softmax(8, 125, 128, false, 0.0625f, true);      // last layer, token 0 only
+  for (int i = 0; i < 40; ++i) {
+    const int C = rnd(1, 128), rows = rnd(1, 40);
+    test_softmax(rows, C, ((C + 3) & ~3) + 4 * rnd(0, 3), rnd(0, 1) == 1,
+                 0.002f * (float)rnd(1, 20000), true);
+  }
+  test_softmax(1024, 128, 128, false, 1.0f, true);
+  test_softmax(4, 0, 128, false, 1.0f, false);          // cols 0
+  test_softmax(4, 129, 132, false, 1.0f, false);        // cols > 128
+  test_softmax(1025, 4, 4, false, 1.0f, false);         // rows > 1024
+  test_softmax(4, 8, 6, false, 1.0f, false);            // stride not a multiple of 4
+  test_softmax(4, 8, 4, false, 1.0f, false);            // stride < cols
+  test_softmax(2, 8, 65536, false, 1.0f, false);        // stride too large
+  test_softmax(4, 8, 8, false, 1.0f, false, 1, 0);      // x not word aligned
+  test_softmax(4, 8, 8, false, 1.0f, false, 0, 2);      // out not word aligned
+  test_softmax(4, 8, 8, false, 1.0f, false, 0, 0, true);   // x and out overlap
+  npu_use_sm = false;
+  test_softmax(4, 8, 8, false, 1.0f, false);            // switched off
+  npu_use_sm = true;
+
+  // ---- one-row FC repeated (plan_row0) ------------------------------------
+  for (int pass = 0; pass < 2; ++pass) {
+    npu_use_q8 = pass == 0;                              // pass 1: RUN + CPU requantize
+    test_fc_repeat(125, 512, 512, 0, true);              // BERT's output FC
+    test_fc_repeat(125, 512, 512, 0, true, true);
+    for (int i = 0; i < 30; ++i)
+      test_fc_repeat(rnd(1, 200), rnd(1, 300), rnd(1, 300), rnd(0, 3), true);
+    test_fc_repeat(512, 8, 512, 0, true);
+    test_fc_repeat(513, 8, 16, 0, false);                // too many rows / columns
+    test_fc_repeat(4, 8, 513, 0, false);
+  }
+  npu_use_q8 = true;
 
   // ---- BERT-Medium (seq 125, hidden 512, 8 heads x 64, FFN 2048) ----------
   // RUNs per call from NPU_README.md section 7.1, first with RUN_Q8 (Opt 3),
@@ -503,10 +835,11 @@ int main(int argc, char** argv) {
   for (int pass = 0; pass < 2; ++pass) {
     npu_use_q8 = pass == 0;
     printf("== BERT-Medium shapes, %s\n", npu_use_q8 ? "RUN_Q8" : "RUN + CPU requantize");
-    Expect qkvo_e; qkvo_e.runs = 4;  qkvo_e.copies_a = 0; qkvo_e.copies_b = 0;
-    Expect up_e;   up_e.runs = 16;   up_e.copies_a = 0;   up_e.copies_b = 0;
-    Expect down_e; down_e.runs = 16; down_e.copies_a = 0; down_e.copies_b = 0;
-    Expect pool_e; pool_e.runs = 4;
+    // v3 Opt D: one tile is 256 rows at K = 512 and 64 rows at K = 2048
+    Expect qkvo_e; qkvo_e.runs = 2;  qkvo_e.copies_a = 0; qkvo_e.copies_b = 0;
+    Expect up_e;   up_e.runs = 8;    up_e.copies_a = 0;   up_e.copies_b = 0;
+    Expect down_e; down_e.runs = 8;  down_e.copies_a = 0; down_e.copies_b = 0;
+    Expect pool_e; pool_e.runs = 2;
     Expect cls_e;  cls_e.runs = 1;
     const NpuOpStats qkvo = test_fc(125, 512, 512, true, true, qkvo_e, 0, 0, true);
     const NpuOpStats up   = test_fc(125, 512, 2048, true, true, up_e, 0, 0, true);
@@ -528,7 +861,7 @@ int main(int argc, char** argv) {
     const uint64_t bmm_runs = 8ull * (sc.runs + ctx.runs);
     printf("== RUNs per inference: FC %llu + BMM %llu = %llu\n", (unsigned long long)fc_runs,
            (unsigned long long)bmm_runs, (unsigned long long)(fc_runs + bmm_runs));
-    report(fc_runs + bmm_runs == 517, false, "RUNs per inference == 517");
+    report(fc_runs + bmm_runs == 323, false, "RUNs per inference == 323");
     static const char* name[NPU_NUM_CNT] = {"LOAD_A", "LOAD_B", "COMPUTE", "WRITE_C"};
     uint64_t fc_sum = 0, bmm_sum = 0;
     printf("== Ideal NPU cycles per inference (C model, P = %d, RUN time only):\n", NPU_EMU_P);
@@ -558,7 +891,7 @@ int main(int argc, char** argv) {
   test_bmm({1, 125, 64}, {8, 64, 125});          // broadcast lhs
   test_bmm({2, 1, 30, 70}, {1, 3, 70, 9});       // broadcast both
 
-  // ---- edges: K % 4, Mc boundaries (Mc = min(256, 65536 / K4)), M > 256 ----
+  // ---- edges: K % 4, Mc boundaries (Mc = min(256, 1024 / ceil(K / 128))), M > 256 ----
   printf("== tile edges (K x M grid, failures only; -v for all)\n");
   const int Ks[] = {1, 2, 3, 4, 5, 7, 64, 125, 127, 128, 255, 256, 257, 509, 512, 513,
                     1023, 1024, 1025, 2047, 2048};
@@ -567,7 +900,7 @@ int main(int argc, char** argv) {
     for (int M : Ms) {
       npu_use_q8 = rnd(0, 3) != 0;   // mostly RUN_Q8, some RUN
       const int K4 = (K + 3) & ~3;
-      const int Mc = std::min(std::min(M, 256), 65536 / K4);
+      const int Mc = std::min(std::min(M, 256), 1024 / ((K + 127) / 128));
       Expect e;
       e.runs = (M + Mc - 1) / Mc;
       e.copies_a = e.copies_b = K4 != K;
@@ -587,7 +920,7 @@ int main(int argc, char** argv) {
     e.copies_a = 0; e.copies_b = 1; test_fc(3, 512, 40, false, true, e, 1, 0, true);
     e.copies_a = 1; e.copies_b = 0; test_fc(3, 512, 40, false, true, e, 0, 2, true);
     e.copies_a = 1; e.copies_b = 1; test_fc(3, 512, 40, false, true, e, 3, 3, true);
-    e.runs = 16;  // FFN down shape, filter misaligned: copied one A tile at a time
+    e.runs = 8;   // FFN down shape, filter misaligned: copied one A tile at a time
     e.copies_a = 1; e.copies_b = 0; test_fc(5, 2048, 512, false, true, e, 0, 1, true);
   }
 
@@ -646,6 +979,85 @@ int main(int argc, char** argv) {
     g_bert_quant = bq;
   }
 
+  // ---- v3 Opt F: FC with the output transposed (fusion.cc, V for probs x V) --
+  printf("== FC transposed (v3 Opt F)\n");
+  {
+    const bool bq = g_bert_quant;
+    g_bert_quant = true;
+    test_fc_vt(125, 512, 512, 0, 0, true);          // BERT V: V^T [512][128]
+    test_fc_vt(125, 512, 512, 0, 0, true, 128);     // input offset extremes
+    test_fc_vt(125, 512, 512, 0, 0, true, -127);
+    test_fc_vt(7, 40, 96, 5, 0, true);              // weights offset != 0: K * w_off term
+    test_fc_vt(9, 64, 384, -127, 0, true, 128);
+    test_fc_vt(256, 512, 256, 0, 0, true);          // 256 rows x 4 chunks = the A buffer
+    test_fc_vt(1, 4, 1, 0, 0, true);
+    test_fc_vt(64, 2048, 512, 0, 0, true);          // K = 2048: 64 x 16 chunks
+    test_fc_vt(257, 64, 32, 0, 0, false);           // more than 256 rows
+    test_fc_vt(65, 2048, 32, 0, 0, false);          // A buffer: 65 x 16 > 1024 chunks
+    test_fc_vt(9, 64, 513, 0, 0, false);            // N > 512 for bias[n]
+    test_fc_vt(9, 42, 64, 0, 0, false);             // K % 4 != 0
+    test_fc_vt(9, 64, 64, 0, 1, false);             // input not word aligned
+    npu_use_vt = false;
+    test_fc_vt(125, 512, 512, 0, 0, false);         // switched off
+    npu_use_vt = true;
+    npu_use_q8 = false;
+    test_fc_vt(125, 512, 512, 0, 0, false);         // RUN_Q8 off
+    npu_use_q8 = true;
+    g_bert_quant = bq;
+  }
+
+  // ---- v3 Opt G: SET_PF for the next A tile -----------------------------------
+  printf("== A prefetch (v3 Opt G)\n");
+  {
+    const bool bq = g_bert_quant;
+    g_bert_quant = true;
+    test_fc_pf(125, 512, 2048, 0, true);            // BERT FFN up: 8 tiles of 256
+    test_fc_pf(125, 2048, 512, 0, true);            // FFN down: 8 tiles of 64
+    test_fc_pf(125, 512, 512, 64, true);            // Q / K heads: 8 tiles of 64
+    test_fc_pf(1, 512, 512, 0, true);               // N = 1
+    test_fc_pf(9, 64, 100, 0, true);                // one tile: no SET_PF
+    test_fc_pf(9, 64, 600, 0, true);                // 3 tiles, the last one shorter
+    npu_use_pf = false;
+    test_fc_pf(125, 512, 2048, 0, false);           // switched off
+    npu_use_pf = true;
+    {
+      const uint32_t p0 = npu_stats.bmm.prefetches;
+      test_bmm_kn_overlap(8, 125, 64, 125, 0, true, true);   // probs x V^T: 7 SET_PF
+      const uint32_t n = npu_stats.bmm.prefetches - p0;
+      char msg[96];
+      snprintf(msg, sizeof msg, "BMM kn 8 batches y^T: %u prefetches", n);
+      report(n == 7, true, msg);
+    }
+    g_bert_quant = bq;
+  }
+
+  // ---- v3 Opt K: the second FC skips the zeros of the first one's ReLU --------
+  printf("== FC -> FC, zeros skipped (v3 Opt K)\n");
+  {
+    test_fc_sp(125, 512, 2048, 512, 90, true);      // BERT FFN
+    test_fc_sp(125, 512, 2048, 512, 50, true);
+    test_fc_sp(1, 512, 2048, 512, 92, true);
+    test_fc_sp(128, 64, 256, 128, 80, true);
+    test_fc_sp(9, 64, 768, 300, 70, true);          // last block of 44 outputs
+    test_fc_sp(9, 64, 512, 4, 100, true);           // everything zero
+    test_fc_sp(125, 512, 2048, 512, 0, false);      // more than 65536 nonzeros
+    test_fc_sp(129, 64, 256, 128, 80, false);       // N > 128
+    test_fc_sp(9, 64, 300, 128, 80, false);         // M % 256 != 0
+    test_fc_sp(9, 64, 512, 130, 80, false);         // D % 4 != 0: not packed
+    test_fc_sp(9, 64, 512, 128, 80, false, 1);      // another FC in between
+    test_fc_sp(9, 64, 512, 128, 80, false, 2);      // not the recorded tensor
+    test_fc_sp(9, 64, 512, 128, 80, false, 3);      // filter not packed
+    test_fc_sp(9, 64, 512, 128, 80, false, 4);      // LayerNorm in between
+    test_fc_sp(9, 64, 512, 128, 80, false, 0, 127); // input offset not 128
+    npu_use_sp = false;
+    test_fc_sp(125, 512, 2048, 512, 90, false);     // switched off
+    npu_use_sp = true;
+    npu_use_q8 = false;
+    test_fc_sp(9, 64, 512, 128, 80, false);         // RUN_Q8 off
+    npu_use_q8 = true;
+    npu_sp_reset();
+  }
+
   // ---- BMM with the second operand [K][C] (attention probs x V) -------------
   printf("== BMM second operand not transposed\n");
   {
@@ -663,6 +1075,10 @@ int main(int argc, char** argv) {
     test_bmm_kn_overlap(3, 17, 9, 21, 900);       // covers the end of x and y
     test_bmm_kn_overlap(8, 125, 64, 125, 63488, true);   // BERT with the ATTN hand-off
     test_bmm_kn_overlap(2, 9, 12, 30, 100, true);        // blocked V^T + tail rows
+    test_bmm_kn_overlap(8, 125, 64, 125, 63488, true, true);   // v3 Opt F: V^T handed over
+    test_bmm_kn_overlap(3, 17, 8, 21, 900, true, true);
+    test_bmm_kn_stacked(3, 17, 9, 21);                   // one out_prepare for 3 batches
+    test_bmm_kn_stacked(8, 125, 64, 125);
     test_bmm_kn(7, 20, 30, 0, 0, true);           // aligned y: 4x4 blocks + K tail
     npu_use_q8 = false;
     test_bmm_kn(6, 20, 30, 0, 1, true);       // RUN + CPU requantize

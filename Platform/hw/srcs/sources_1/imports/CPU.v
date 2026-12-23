@@ -2,7 +2,7 @@
 
 module CPU(
     input         clk,
-(* mark_debug = "true" *)    input         rst_n,
+    input         rst_n,
 
     //---------------------------------------------------
     // I-Cache Bus (256-bit)
@@ -84,19 +84,73 @@ module CPU(
     wire [31:0] cpu_resolve_pc;
     wire [31:0] cpu_resolve_target;
 
+    // v3 Opt J: 2-stage synchronous reset pipeline for Frontend and Backend so
+    // cpu_psr (top of die) no longer has a single-hop cross-die async recovery
+    // path to distant CPU reset pins (-0.027ns @ 90 MHz). Both halves enter and
+    // leave reset on the exact same clock edge (cpu_psr holds rst_n=0 >=16 cyc).
+    (* equivalent_register_removal = "no" *) (* keep = "true" *) reg rst_s1_fe_n = 1'b0;
+    (* equivalent_register_removal = "no" *) (* keep = "true" *) reg rst_s1_be_n = 1'b0;
+    (* equivalent_register_removal = "no" *) (* keep = "true" *) reg rst_fe_n    = 1'b0;
+    (* equivalent_register_removal = "no" *) (* keep = "true" *) reg rst_be_n    = 1'b0;
+    always @(posedge clk) begin
+        rst_s1_fe_n <= rst_n;
+        rst_s1_be_n <= rst_n;
+        rst_fe_n    <= rst_s1_fe_n;
+        rst_be_n    <= rst_s1_be_n;
+    end
+
+    // v3 Opt J: register Backend -> Frontend redirect/invalidate/resolve signals
+    // by 1 cycle to cut the 14.35ns cross-chip WB->EX->Frontend critical paths
+    // (m_icache / m_fetch_ctrl / m_btb / m_inst_buf). While fe_redirect_valid_r
+    // is high (the 1 cycle Frontend is flushing & loading redirect_pc), gate
+    // inst_rdy_i into Backend to 0 so no pre-redirect instruction can be consumed.
+    reg        fe_redirect_valid_r;
+    reg [31:0] fe_redirect_pc_r;
+    reg        fe_invalidate_r;
+    reg        fe_resolve_valid_r;
+    reg        fe_resolve_is_branch_r;
+    reg        fe_resolve_is_jump_r;
+    reg        fe_resolve_taken_r;
+    reg [31:0] fe_resolve_pc_r;
+    reg [31:0] fe_resolve_target_r;
+
+    always @(posedge clk or negedge rst_be_n) begin
+        if (!rst_be_n) begin
+            fe_redirect_valid_r    <= 1'b0;
+            fe_redirect_pc_r       <= 32'd0;
+            fe_invalidate_r        <= 1'b0;
+            fe_resolve_valid_r     <= 1'b0;
+            fe_resolve_is_branch_r <= 1'b0;
+            fe_resolve_is_jump_r   <= 1'b0;
+            fe_resolve_taken_r     <= 1'b0;
+            fe_resolve_pc_r        <= 32'd0;
+            fe_resolve_target_r    <= 32'd0;
+        end else begin
+            fe_redirect_valid_r    <= cpu_redirect_valid;
+            fe_redirect_pc_r       <= cpu_redirect_pc;
+            fe_invalidate_r        <= cpu_invalidate;
+            fe_resolve_valid_r     <= cpu_resolve_valid;
+            fe_resolve_is_branch_r <= cpu_resolve_is_branch;
+            fe_resolve_is_jump_r   <= cpu_resolve_is_jump;
+            fe_resolve_taken_r     <= cpu_resolve_taken;
+            fe_resolve_pc_r        <= cpu_resolve_pc;
+            fe_resolve_target_r    <= cpu_resolve_target;
+        end
+    end
+
     Frontend_top u_Frontend (
         .clk              (clk),
-        .rst_n            (rst_n),
+        .rst_n            (rst_fe_n),
 
-        .redirect_valid_i (cpu_redirect_valid),
-        .redirect_pc_i    (cpu_redirect_pc),
-        .resolve_valid_i  (cpu_resolve_valid),
-        .resolve_is_branch_i(cpu_resolve_is_branch),
-        .resolve_is_jump_i(cpu_resolve_is_jump),
-        .resolve_taken_i  (cpu_resolve_taken),
-        .resolve_pc_i     (cpu_resolve_pc),
-        .resolve_target_i (cpu_resolve_target),
-        .invalidate_i     (cpu_invalidate),
+        .redirect_valid_i (fe_redirect_valid_r),
+        .redirect_pc_i    (fe_redirect_pc_r),
+        .resolve_valid_i  (fe_resolve_valid_r),
+        .resolve_is_branch_i(fe_resolve_is_branch_r),
+        .resolve_is_jump_i(fe_resolve_is_jump_r),
+        .resolve_taken_i  (fe_resolve_taken_r),
+        .resolve_pc_i     (fe_resolve_pc_r),
+        .resolve_target_i (fe_resolve_target_r),
+        .invalidate_i     (fe_invalidate_r),
         .invalid_complete (cpu_invalid_complete),
         
         .req_inst_i       (cpu_req_inst),
@@ -115,9 +169,9 @@ module CPU(
 
     Backend_top u_Backend (
         .clk              (clk),
-        .rst_n            (rst_n),
+        .rst_n            (rst_be_n),
 
-        .inst_rdy_i       (cpu_inst_rdy),
+        .inst_rdy_i       (cpu_inst_rdy & ~fe_redirect_valid_r),
         .inst_pc_i        (cpu_inst_pc),
         .inst_i           (cpu_inst_data),
         .inst_pred_taken_i(cpu_inst_pred_taken),

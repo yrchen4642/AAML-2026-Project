@@ -11,21 +11,40 @@ module SRTDivider (
     output wire DIV_done
 );
 
+    // v3 Opt J: register inputs by 1 cycle to break the 17-level
+    // WB/MEM forwarding -> abs -> DivideLeftShift -> m_DIV_0_Reg timing path.
+    reg        in_start_r;
+    reg [31:0] in_rem_r;
+    reg [31:0] in_div_r;
+    reg [ 2:0] in_ctrl_r;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) in_start_r <= 1'b0;
+        else        in_start_r <= start;
+    end
+    always @(posedge clk) begin
+        if (start) begin
+            in_rem_r  <= remainder;
+            in_div_r  <= divisor;
+            in_ctrl_r <= MUL_DIV_ctrl;
+        end
+    end
+
     // start
     wire unsign;
     wire rem;
-    assign unsign = MUL_DIV_ctrl[0];
-    assign rem = MUL_DIV_ctrl[1];
+    assign unsign = in_ctrl_r[0];
+    assign rem    = in_ctrl_r[1];
 
     wire remainder_sign;
     wire divisor_sign;
-    assign remainder_sign = remainder[31];
-    assign divisor_sign = divisor[31];
+    assign remainder_sign = in_rem_r[31];
+    assign divisor_sign   = in_div_r[31];
 
     wire [31:0] abs_remainder;
     wire [31:0] abs_divisor;
-    assign abs_remainder = remainder_sign & (~unsign) ? -remainder : remainder;
-    assign abs_divisor = divisor_sign & (~unsign) ? -divisor : divisor;
+    assign abs_remainder = remainder_sign & (~unsign) ? -in_rem_r : in_rem_r;
+    assign abs_divisor   = divisor_sign   & (~unsign) ? -in_div_r : in_div_r;
 
     // for normalize
     wire [65:0] r_o [3:0];
@@ -80,8 +99,23 @@ module SRTDivider (
                       (r_r_sign_o[20] ^ r_d_sign_o[20]) & (~r_unsign_o[20]) ? -q_out : q_out; // divide by 0: q = -1
     assign remain = d_zero ? r_r_o[20] : d_one ? 32'b0 : r_r_sign_o[20] & (~r_unsign_o[20]) ? -r_out[31:0] : r_out[31:0]; // divide by 0: r = r_input
 
-    assign DIV_out = r_rem_o[20] ? remain : quotient;
-    assign DIV_done = r_start_o[20];
+    // v3 Opt J: register DIV_out/DIV_done by 1 cycle to break the 23-level
+    // m_DIV_20_Reg -> shift/negate -> EX_result_r -> m_EX_MEM/r_result timing path.
+    wire [31:0] div_out_w = r_rem_o[20] ? remain : quotient;
+    reg         div_done_r;
+    reg  [31:0] div_out_r;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) div_done_r <= 1'b0;
+        else        div_done_r <= r_start_o[20];
+    end
+    always @(posedge clk) begin
+        if (r_start_o[20])
+            div_out_r <= div_out_w;
+    end
+
+    assign DIV_out  = div_out_r;
+    assign DIV_done = div_done_r;
 
     // stage EX0
     DivideLeftShift m_DivideLeftShift(
@@ -96,8 +130,8 @@ module SRTDivider (
     DIV_Reg m_DIV_0_Reg(
         .clk(clk),
         .rst_n(rst_n),
-        .start_i(start),
-        .r_i(remainder),
+        .start_i(in_start_r),
+        .r_i(in_rem_r),
         .d_i(d_o[0]),
         .neg_d_i(-d_o[0]),
         .r_1_i(r_o[0]),

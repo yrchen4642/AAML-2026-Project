@@ -187,7 +187,8 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
   npu_reset_stats();
 #endif
 #ifdef HOST_HAS_FUSION
-  aaml_fusion_stats.fused_calls = aaml_fusion_stats.skipped_ops = aaml_fusion_stats.ln_staged = 0;
+  aaml_fusion_stats.fused_calls = aaml_fusion_stats.skipped_ops = aaml_fusion_stats.ln_overlap =
+      aaml_fusion_stats.ln_lost = 0;
 #endif
   if (interp.Invoke() != kTfLiteOk) {
     printf("invoke %u: Invoke failed after %u ops\n", id, dumper.ops_seen());
@@ -203,19 +204,38 @@ bool invoke(HostInterpreter& interp, OpDumper& dumper, uint32_t id,
           npu_stats.fc.q8_runs + npu_stats.bmm.q8_runs,
           npu_stats.fc.run_errors + npu_stats.bmm.run_errors, npu_stats.fc.a_copies,
           npu_stats.fc.b_copies, npu_stats.bmm.a_copies, npu_stats.bmm.b_copies);
-  fprintf(stderr, "invoke %u npu ln: %u calls %u fallbacks, %u passes, %u errors\n", id,
-          npu_stats.ln.calls, npu_stats.ln.fallbacks, npu_stats.ln.runs, npu_stats.ln.run_errors);
+  fprintf(stderr, "invoke %u npu ln: %u calls %u fallbacks, %u passes, %u errors, MEAN/VAR rows %u by the NPU (%u to the CPU)\n",
+          id, npu_stats.ln.calls, npu_stats.ln.fallbacks, npu_stats.ln.runs, npu_stats.ln.run_errors,
+          npu_stats.ln.mq_rows - npu_stats.ln.mq_cpu_rows, npu_stats.ln.mq_cpu_rows);
+  fprintf(stderr, "invoke %u npu sm: %u calls %u fallbacks, %u runs, %u errors\n", id,
+          npu_stats.sm.calls, npu_stats.sm.fallbacks, npu_stats.sm.runs, npu_stats.sm.run_errors);
+  // v3 Opt G: SET_PF count and the C model's ideal LOAD_A beats (a hit reads no A)
+  fprintf(stderr, "invoke %u npu prefetch: fc %u bmm %u, load_a fc %lu bmm %lu\n", id,
+          npu_stats.fc.prefetches, npu_stats.bmm.prefetches,
+          (unsigned long)npu_stats.fc.cnt[NPU_CNT_LOAD_A], (unsigned long)npu_stats.bmm.cnt[NPU_CNT_LOAD_A]);
+  fprintf(stderr, "invoke %u npu cbo lines (clean/inval): fc %lu/%lu bmm %lu/%lu ln %lu/%lu sm %lu/%lu\n",
+          id, (unsigned long)npu_stats.fc.clean_lines, (unsigned long)npu_stats.fc.inval_lines,
+          (unsigned long)npu_stats.bmm.clean_lines, (unsigned long)npu_stats.bmm.inval_lines,
+          (unsigned long)npu_stats.ln.clean_lines, (unsigned long)npu_stats.ln.inval_lines,
+          (unsigned long)npu_stats.sm.clean_lines, (unsigned long)npu_stats.sm.inval_lines);
+  // v3 Opt K: RUN_SP count; compute = the C model's ideal cycles of every FC RUN
+  fprintf(stderr, "invoke %u npu sparse: %u RUN_SP, fc compute %lu load_b %lu\n", id, npu_stats.fc.sp_runs,
+          (unsigned long)npu_stats.fc.cnt[NPU_CNT_COMPUTE], (unsigned long)npu_stats.fc.cnt[NPU_CNT_LOAD_B]);
 #ifdef HOST_HAS_FUSION
-  fprintf(stderr, "invoke %u ln inputs staged %u\n", id, aaml_fusion_stats.ln_staged);
+  fprintf(stderr, "invoke %u ln out overlaps input %u, lost %u\n", id,
+          aaml_fusion_stats.ln_overlap, aaml_fusion_stats.ln_lost);
+  fprintf(stderr, "invoke %u mean float fallbacks (cumulative) %u\n", id, mean_quant_slow_count());
 #endif
 #endif
 #ifdef HOST_HAS_FUSION
   fprintf(stderr,
-          "invoke %u fusion: chains ln_npu %u ln_tail %u sqd_mean %u attn %u fc_heads %u bmm_out %u const_attn %u, "
+          "invoke %u fusion: chains ln_npu %u ln_tail %u sqd_mean %u attn %u fc_heads %u bmm_out %u const_attn %u row0 %u vt %u fc_sp %u, "
           "fused %u, "
           "skipped ops %u\n",
           id, aaml_fusion_stats.ln_npu, aaml_fusion_stats.ln_tail, aaml_fusion_stats.sqd_mean, aaml_fusion_stats.attn,
           aaml_fusion_stats.fc_heads, aaml_fusion_stats.bmm_out, aaml_fusion_stats.const_attn,
+          aaml_fusion_stats.row0,
+          aaml_fusion_stats.vt, aaml_fusion_stats.fc_sp,
           aaml_fusion_stats.fused_calls, aaml_fusion_stats.skipped_ops);
 #endif
 #ifdef HOST_HAS_PAIR_LUT

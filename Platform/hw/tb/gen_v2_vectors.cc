@@ -107,7 +107,7 @@ static void emit8(const Case& c, const Q8& q) {
   npu_set_mk((int)c.m, (int)c.k);
   npu_set_nl((int)c.n, (int)c.ldc);
   npu_set_ofs(c.ao, c.bo);
-  npu_emu_set_bias(q.bias_on ? (const uint8_t*)bias.data() + q.bias_lo : nullptr);
+  npu_emu_set_bias(q.bias_on ? (const uint8_t*)bias.data() + q.bias_lo : nullptr, 0);
   npu_emu_set_qm(q.mult, q.shift);
   npu_emu_set_qo(q.ofs, q.act);
   const uint32_t status = npu_run_q8();
@@ -183,6 +183,24 @@ int main(int argc, char** argv) {
   ok(125, 64, 125, 125, -20, 7);        // QKᵀ
   ok(64, 125, 125, 64, 128, -1);        // AV
 
+  // 3b. v3 Opt C（P = 128）：a_off = 0、b_off ≠ -128、K > P 時一次算兩列
+  ok(127, 512, 3, 127, 0, 128);         // M 是奇數：最後一列單獨算；b_off = 128
+  ok(255, 257, 2, 255, 0, -127);        // K = 257：每列 3 個 entries，最後一個 1 lane；b_off = -127
+  ok(1, 2048, 2, 1, 0, 5);              // M = 1：只有單獨的一列
+  ok(2, 129, 3, 2, 0, 0);               // K = P + 1
+  ok(256, 256, 3, 256, 0, 17);          // M = 256
+  ok(3, 128, 2, 3, 0, 1);               // K = P：每列只有 1 個 entry，不 pack
+  ok(8, 200, 2, 8, 0, -128);            // b_off = -128：不 pack
+  ok(8, 200, 2, 8, 1, 0);               // a_off ≠ 0：不 pack
+
+  // 3c. v3 Opt D：M·ceil(K/128) ≤ 1024（A 最多 128 KB）
+  ok(64, 2048, 2, 64, -128, 128);       // 剛好 1024，128 KB
+  ok(64, 2048, 2, 64, 0, -127);         // 同上，pack
+  ok(256, 512, 2, 256, 0, 9);           // 1024，pack
+  ok(128, 1024, 2, 128, 3, -3);         // 1024
+  ok(204, 513, 2, 204, 0, 2);           // 1020，每列 5 個 entries，最後一個 1 lane
+  ok(255, 384, 2, 255, 0, 128);         // 765，M 是奇數
+
   // 4. 隨機尺寸
   uint32_t r = 2026;
   auto rnd = [&r](uint32_t mod) {
@@ -193,7 +211,7 @@ int main(int argc, char** argv) {
   };
   for (int i = 0; i < 40; ++i) {
     const uint32_t m    = 1 + rnd(256);
-    uint32_t       kmax = (65536 / m) & ~3u;
+    uint32_t       kmax = (1024 / m) * 128;    // M·ceil(K/128) ≤ 1024
     if (kmax > 2048) kmax = 2048;
     const uint32_t k   = 1 + rnd(kmax);
     const uint32_t n   = 1 + rnd(4);
@@ -206,9 +224,10 @@ int main(int argc, char** argv) {
   ok(257, 1, 1, 257, 0, 0);
   ok(8, 0, 1, 8, 0, 0);
   ok(8, 2049, 1, 8, 0, 0);
-  ok(33, 2048, 1, 33, 0, 0);            // M·K4 = 67584
-  ok(256, 257, 1, 256, 0, 0);           // K4 = 260，M·K4 = 66560
-  ok(255, 257, 1, 255, 0, 0);           // M·K = 65535 沒超過，M·K4 = 66300 超過
+  ok(65, 2048, 1, 65, 0, 0);            // M·ceil(K/128) = 1040
+  ok(256, 513, 1, 256, 0, 0);           // 1280
+  ok(205, 513, 1, 205, 0, 0);           // 1025，M·K4 = 105780 沒超過 128 KB
+  ok(129, 1024, 1, 129, 0, 0);          // 1032
   ok(0x208, 4, 1, 0x208, 0, 0);         // M = 520，低 9 bits 是 8，ldc 也是 520
   ok(8, 4, 0, 8, 0, 0);
   ok(8, 4, 4097, 8, 0, 0);
@@ -265,14 +284,21 @@ int main(int argc, char** argv) {
   //    第一個用 op #17 的 multiplier 和 output offset（實際 shift 是 -9）。
   q8(128, 512, 125, 512, 0, 56, 0, 1, 14, 1649841118u, -11, -3, -128, 127);  // Q/K/V/O、FFN up 的一個 tile
   q8(32, 2048, 125, 512, 0, 3, 0, 1, 14, 0x5F5E1000u, -12, 9, -128, 127);    // FFN down
+  q8(64, 2048, 125, 512, 0, 3, 0, 1, 14, 0x5F5E1000u, -12, 9, -128, 127);    // FFN down，v3 Opt D 的 tile
+  q8(256, 512, 125, 512, 0, 56, 0, 1, 14, 1649841118u, -11, -3, -128, 127);  // Q/K/V/O、FFN up，v3 Opt D 的 tile
   q8(125, 64, 125, 125, -20, 7, 0, 0, 0, 0x7A120000u, -10, -1, -128, 127);   // QKᵀ：每列 125 bytes
   q8(64, 125, 125, 64, 128, -1, 0, 0, 0, 0x4C4B4000u, -12, 4, -128, 127);    // AV
   q8(2, 512, 1, 2, 0, 98, 2, 1, 14, 0x6B8F2A31u, -10, 12, -128, 127);        // classifier：2 bytes
+  // v3 Opt C 的 pack：M 是奇數、C 從不同的 byte 開始、b_off 的兩個極端
+  q8(127, 512, 5, 127, 0, 77, 1, 1, 14, 1649841118u, -11, -3, -128, 127);
+  q8(33, 1984, 3, 35, 0, -127, 2, 1, 14, 0x5F5E1000u, -12, 9, -128, 127);
+  q8(1, 300, 4, 1, 0, 128, 3, 1, 14, 0x6B8F2A31u, -10, 0, -128, 127);
+  q8(256, 129, 2, 256, 0, 0, 0, 0, 0, 0x4CCCCCCDu, -9, 5, -128, 127);
 
   // 8. RUN_Q8 隨機尺寸和參數
   for (int i = 0; i < 40; ++i) {
     const uint32_t m    = 1 + rnd(256);
-    uint32_t       kmax = (65536 / m) & ~3u;
+    uint32_t       kmax = (1024 / m) * 128;    // M·ceil(K/128) ≤ 1024
     if (kmax > 2048) kmax = 2048;
     const uint32_t k     = 1 + rnd(kmax);
     const bool     small = rnd(4) != 0;

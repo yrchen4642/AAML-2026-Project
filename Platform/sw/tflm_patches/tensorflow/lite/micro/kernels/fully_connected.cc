@@ -19,6 +19,8 @@ limitations under the License.
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/reference/fully_connected.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/fully_connected.h"
+#include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
+#include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
 #include "fusion.h"  // AAML final project: FC writes the head-split layout (Platform/sw/project)
@@ -67,6 +69,15 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_OK(context, CalculateOpDataFullyConnected(
                                  context, params->activation, input->type,
                                  input, filter, bias, output, data));
+
+  // AAML final project (v3 Opt K): a constant filter whose input may be a ReLU
+  // output gets a transposed copy for the zero-skipping FC.
+  if (input->type == kTfLiteInt8 && filter->type == kTfLiteInt8 && IsConstantTensor(filter) &&
+      filter->dims->size == 2) {
+    aaml_fusion_register_fc(GetTensorData<int8_t>(filter), filter->dims->data[0],
+                            filter->dims->data[1], -data->filter_zero_point,
+                            -data->input_zero_point);
+  }
 
   micro_context->DeallocateTempTfLiteTensor(input);
   micro_context->DeallocateTempTfLiteTensor(filter);

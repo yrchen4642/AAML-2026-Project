@@ -18,16 +18,20 @@ reg         Sign;
 ALU m_ALU(
     .InA(a),
     .InB(b),
-    .Cin(0),
+    .Cin(1'b0),
     .Oper(Oper),
-    .invA(0),
+    .invA(1'b0),
     .invB(invB),
-    .Sign(1),
+    .Sign(1'b1),
 
     .Out(ALU_out),
     .Ofl(Overflow),
     .Zero(Zero)
 );
+
+// Shared 33-bit signed/unsigned less-than comparator
+wire        cmp_signed = (ALU_ctrl == `ALU_LESS_THAN_SIGNED);
+wire [32:0] cmp_diff   = {cmp_signed ? a[31] : 1'b0, a} - {cmp_signed ? b[31] : 1'b0, b};
 
 always @(*) begin
     Oper=3'b100;
@@ -69,13 +73,9 @@ always @(*) begin
             Oper = 3'b010; // SRA
             out = ALU_out;
         end
-        `ALU_LESS_THAN: begin
-            out = {31'b0, a < b};
-        end
+        `ALU_LESS_THAN,
         `ALU_LESS_THAN_SIGNED: begin
-            Oper = 3'b100; // ADD
-            invB=1; // -B
-            out = {31'b0, $signed(a) < $signed(b)}; // Set result to 1 if less than
+            out = {31'b0, cmp_diff[32]};
         end
         `ALU_NONE: begin
             out = 32'b0;

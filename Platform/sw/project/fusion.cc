@@ -22,6 +22,7 @@
 // =============================================================================
 #include "fusion.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "fast_math.h"
@@ -39,16 +40,19 @@ void aaml_fusion_register_arith(const TfLiteNode*, AamlOpKind, const tflite::Ari
 void aaml_fusion_register_softmax(const TfLiteNode*, const tflite::SoftmaxParams&) {}
 void aaml_fusion_register_mean(const TfLiteNode*, int32_t, float, int32_t, float, int) {}
 void aaml_fusion_register_rsqrt(const TfLiteNode*, int32_t, int32_t, int32_t, int) {}
+void aaml_fusion_register_fc(const int8_t*, int, int, int32_t, int32_t) {}
 bool aaml_fusion_eval(TfLiteContext*, const TfLiteNode*) { return false; }
 bool aaml_fusion_fc(TfLiteContext*, const TfLiteNode*, const tflite::FullyConnectedParams&) {
   return false;
 }
 bool aaml_fusion_bmm_target(TfLiteContext*, const TfLiteNode*, int8_t**, int*) { return false; }
-void aaml_fusion_bmm_done(const TfLiteNode*) {}
-const int8_t* aaml_fusion_staged_input(TfLiteContext*, const TfLiteNode*, int*, int*) {
+void aaml_fusion_bmm_done(const TfLiteNode*, bool) {}
+const int8_t* aaml_fusion_staged_input(TfLiteContext*, const TfLiteNode*, int*, int*, bool*) {
   return nullptr;
 }
 void aaml_fusion_staged_release(TfLiteContext*, const TfLiteNode*, bool) {}
+const int8_t* aaml_fusion_vt_input(TfLiteContext*, const TfLiteNode*, int*) { return nullptr; }
+void aaml_fusion_vt_release(TfLiteContext*, const TfLiteNode*, bool) {}
 #else
 
 extern const uint8_t g_model[];   // generated model_data.c (board and host model)
@@ -96,7 +100,7 @@ int16_t g_reg_of_tensor[kMaxTensors];
 
 // Small scalars live in one struct on purpose: a lone int or bool goes to
 // .sbss, which crt0 does not zero on the board (runtime/linker.ld clears
-// .bss/.bss.*/COMMON only); a struct this size goes to .bss.
+// .bss/.bss.*/COMMON only; main() clears .sbss); a struct this size goes to .bss.
 struct State {
   int num_regs;
   int num_groups;
@@ -105,7 +109,21 @@ struct State {
   // ATTN -> BATCH_MATMUL hand-off: tensor `staged_t` is held in g_staged
   // (rows of staged_c bytes, staged_k4 apart) instead of in the arena.
   bool staged;
+  bool staged_npu;   // the NPU wrote g_staged (v3 Opt E): no dirty line
+  // v3 Opt F: no line of g_staged is in the D-cache (the CPU has not touched
+  // it since the NPU last wrote it), so the softmax skips out_prepare. false
+  // at boot (crt0 zeroed .bss through the cache).
+  bool staged_no_lines;
   int staged_t, staged_rows, staged_c, staged_k4;
+  // v3 Opt F, FC_HEADS -> BATCH_MATMUL hand-off: tensor `vt_t` is held
+  // transposed at vt_p ([vt_heads * vt_head][vt_rows], rows vt_ld apart).
+  bool vt;
+  int vt_t, vt_ld, vt_rows, vt_heads, vt_head;
+  const int8_t* vt_p;
+  // plan_row0: g_staged holds one row per head of staged_total equal rows;
+  // row0: only row 0 of tensor row0_t was written (the FC reading it is next).
+  bool staged_row0, row0;
+  int staged_total, row0_t;
   int pad[2];
 };
 State g_st;
@@ -233,6 +251,12 @@ struct Group {
   // 2c: dead = FC_HEADS whose output only feeds a skipped QK^T (not run);
   //     const_row = ATTN whose scores are constant (one row, then copies)
   bool dead, const_row;
+  // ATTN (const_row) and the BMM_OUT that reads it: P x V and the FC after it
+  // compute one row (plan_row0). ATTN: fc_heads, fc_rows = heads and N too.
+  bool row0;
+  // v3 Opt F: FC_HEADS whose output only a BATCH_MATMUL reads, as its second
+  // input (attention's V): the FC hands it over transposed (npu_fc_int8_vt)
+  bool vt;
 };
 
 Group g_groups[kMaxGroups];
@@ -240,6 +264,7 @@ int8_t g_role[kMaxOps];       // 0 none, 1 head, 2 member, 3 dead (2c)
 constexpr int8_t kRoleDead = 3;
 int16_t g_group_of_op[kMaxOps];
 int16_t g_op_of_out[kMaxTensors];
+int8_t g_fc_sp[kMaxOps];      // v3 Opt K: 1 = record the output, 2 = read that record
 
 struct Graph {
   const tflite::SubGraph* sg;
@@ -755,8 +780,93 @@ void plan_const_attn() {
 #endif
 }
 
+// const_row ATTN (2c) -> BMM_OUT -> FULLY_CONNECTED: all N rows of each head's
+// probabilities are equal, so all N rows of P x V, and then of the FC's output,
+// are equal for any input. ATTN hands over one row per head, the BMM writes
+// row 0 of the RESHAPE output, and the FC computes it and repeats it. Only when
+// that FC is the RESHAPE output's one reader, so nobody sees the other rows.
+void plan_row0() {
+#ifndef AAML_NO_ROW0
+  using namespace tflite;
+  for (int gi = 0; gi < g_st.num_groups; ++gi) {
+    Group& g = g_groups[gi];
+    if (g.kind != kAttn || !g.const_row || !g.to_bmm || rank(g.out) != 4 || dim(g.out, 0) != 1)
+      continue;
+    const int Hn = dim(g.out, 1), N = dim(g.out, 2);
+    if (N < 2) continue;
+    int bmm = -1, fc = -1;
+    for (int j = g.last + 1; j < g_graph.nops && bmm < 0; ++j)
+      if (is_op(j, BuiltinOperator_BATCH_MATMUL, 2) && in_t(j, 0) == g.out) bmm = j;
+    if (bmm < 0 || in_t(bmm, 1) == g.out || g_role[bmm] != 1) continue;
+    Group& b = g_groups[g_group_of_op[bmm]];
+    if (b.kind != kBmmOut || b.fc_heads != Hn || b.fc_rows != N || !private_to(b.out, 1)) continue;
+    for (int j = b.last + 1; j < g_graph.nops && fc < 0; ++j)
+      if (opcode(j) == BuiltinOperator_FULLY_CONNECTED && n_in(j) >= 2 && in_t(j, 0) == b.out) fc = j;
+    if (fc < 0 || g_role[fc] != 0 || n_out(fc) != 1 || in_t(fc, 1) == b.out) continue;
+    const int w = in_t(fc, 1), o = out_t(fc);
+    if (!is_int8(w) || !is_int8(o) || rank(w) != 2 || dim(w, 1) != Hn * b.fc_head ||
+        flat(o) != (long)N * dim(w, 0))
+      continue;
+    g.row0 = b.row0 = true;
+    g.fc_heads = Hn;
+    g.fc_rows = N;
+    aaml_fusion_stats.row0++;
+  }
+#endif
+}
+
+// v3 Opt F: an FC_HEADS output read only by a BATCH_MATMUL as its second
+// input (y of probs x V, no adj_y) is handed over transposed: y^T is the A
+// operand that BMM needs, so neither the FC nor the BMM writes or transposes
+// the tensor. Checked again at run time (aaml_fusion_fc, the BMM kernel).
+void plan_vt() {
+  using namespace tflite;
+  for (int gi = 0; gi < g_st.num_groups; ++gi) {
+    Group& g = g_groups[gi];
+    if (g.kind != kFcHeads || g.dead || !private_to(g.out, 1)) continue;
+    for (int j = g.last + 1; j < g_graph.nops; ++j) {
+      if (n_in(j) < 1) continue;
+      bool reads = false;
+      for (int k = 0; k < n_in(j); ++k) reads = reads || in_t(j, k) == g.out;
+      if (!reads) continue;
+      if (is_op(j, BuiltinOperator_BATCH_MATMUL, 2) && in_t(j, 1) == g.out &&
+          in_t(j, 0) != g.out && g_role[j] != kRoleDead) {
+        const BatchMatMulOptions* o = op_at(j)->builtin_options_as_BatchMatMulOptions();
+        if (o == nullptr || (!o->adj_x() && !o->adj_y())) {
+          g.vt = true;
+          aaml_fusion_stats.vt++;
+        }
+      }
+      break;
+    }
+  }
+}
+
+// v3 Opt K: FULLY_CONNECTED at op i, read by the FULLY_CONNECTED at op i + 1, so
+// nothing can change the tensor or the NPU's record in between. Neither may
+// belong to another group. Whether the values suit it (zero points, a packed
+// filter) is checked at run time: a wrong guess only costs the SP_CAPs.
+void plan_fc_sp() {
+#ifndef AAML_NO_FC_SP
+  using namespace tflite;
+  for (int i = 0; i + 1 < g_graph.nops; ++i) {
+    if (opcode(i) != BuiltinOperator_FULLY_CONNECTED ||
+        opcode(i + 1) != BuiltinOperator_FULLY_CONNECTED || g_role[i] != 0 || g_role[i + 1] != 0 ||
+        g_fc_sp[i] != 0 || n_out(i) != 1 || n_in(i + 1) < 2 || n_out(i + 1) != 1)
+      continue;
+    const int x = out_t(i), w = in_t(i + 1, 1);
+    if (in_t(i + 1, 0) != x || !is_int8(x) || !is_int8(w) || !is_const(w) || rank(w) != 2) continue;
+    if (dim(w, 1) % NPU_SP_TILE != 0 || dim(w, 1) > NPU_MAX_K) continue;
+    g_fc_sp[i] = 1;
+    g_fc_sp[i + 1] = 2;
+    aaml_fusion_stats.fc_sp++;
+  }
+#endif
+}
+
 void build_plan() {
   g_st.planned = true;
+  memset(g_fc_sp, 0, sizeof(g_fc_sp));
   memset(g_role, 0, sizeof(g_role));
   g_st.num_groups = 0;
   for (int t = 0; t < kMaxTensors; ++t) g_op_of_out[t] = -1;
@@ -796,6 +906,9 @@ void build_plan() {
     if (try_bmm_out(op)) { aaml_fusion_stats.bmm_out++; continue; }
   }
   plan_const_attn();
+  plan_row0();
+  plan_vt();
+  plan_fc_sp();
 }
 
 // ---------------------------------------------------------------------------
@@ -990,6 +1103,9 @@ bool run_sqd_mean(TfLiteContext* ctx, const Group& g) {
   for (int v = 0; v < 256; ++v) start[v + 1] = (int16_t)(start[v + 1] + start[v]);
   for (long r = 0; r < R; ++r) order[start[mean[r] + 128]++] = (int16_t)r;
   int32_t lut[256];
+  MeanQuant mq;
+  mean_quant_init(mq, (size_t)C, rm.mean_in_zp, rm.mean_in_scale, rm.mean_out_zp,
+                  rm.mean_out_scale);
   int cur = 1000;
   for (long k = 0; k < R; ++k) {
     const long r = order[k];
@@ -1006,8 +1122,7 @@ bool run_sqd_mean(TfLiteContext* ctx, const Group& g) {
     const int8_t* xr = x + r * C;
     int32_t sum = 0;
     for (int c = 0; c < C; ++c) sum += lut[xr[c] + 128];
-    res[r] = fast_mean_quantize(sum, (size_t)C, rm.mean_in_zp, rm.mean_in_scale, rm.mean_out_zp,
-                                rm.mean_out_scale);
+    res[r] = mean_quant(mq, sum);
   }
   memcpy(eo->data.raw, res, (size_t)R);
   return true;
@@ -1021,13 +1136,13 @@ struct LnRowCtx {
   const Reg* rr;    // RSQRT
   int C;
   int8_t eps, var_pos;
+  MeanQuant q1, q2;         // m1, m2 set up for C
   int16_t rs_of_var[256];   // memo, 1000 = not yet
 };
 
 int8_t ln_mean_of_sum(void* p, int32_t sum) {
   const LnRowCtx& c = *(const LnRowCtx*)p;
-  return fast_mean_quantize(sum, (size_t)c.C, c.m1->mean_in_zp, c.m1->mean_in_scale,
-                            c.m1->mean_out_zp, c.m1->mean_out_scale);
+  return mean_quant(c.q1, sum);
 }
 
 // elementwise.cc RsqrtEvalQuantized (int8), verbatim math.
@@ -1046,10 +1161,10 @@ int32_t ref_rsqrt(const Reg& r, int32_t i) {
   return output < -128 ? -128 : output > 127 ? 127 : output;
 }
 
-bool ln_rs_of_sum(void* p, int32_t sum, int8_t* rs) {
+// RS from the VAR (the second MEAN's int8 output); the NPU computes the VAR
+// itself for most rows (v3 Opt I), ln_rs_of_sum below for the others.
+bool ln_rs_of_var(void* p, int8_t var, int8_t* rs) {
   LnRowCtx& c = *(LnRowCtx*)p;
-  const int8_t var = fast_mean_quantize(sum, (size_t)c.C, c.m2->mean_in_zp, c.m2->mean_in_scale,
-                                        c.m2->mean_out_zp, c.m2->mean_out_scale);
   int16_t& memo = c.rs_of_var[var + 128];
   if (memo == 1000) {
     const int32_t raw = c.var_pos == 1 ? scaled_in(*c.re, 1, var) + scaled_in(*c.re, 2, c.eps)
@@ -1063,12 +1178,17 @@ bool ln_rs_of_sum(void* p, int32_t sum, int8_t* rs) {
   return true;
 }
 
-// pass 3 writes out only after pass 1 has read in1 / in2, so the NPU may read
-// inputs that overlap out in place. Only for a failed pass 3 (out partly
-// written) the overlapping bytes are saved first, to put them back before the
-// ops run on the CPU.
-const int kLnStageBytes = NPU_LN_MAX_ROWS * NPU_LN_MAX_COLS;
-int8_t g_ln_save[2][kLnStageBytes];
+bool ln_rs_of_sum(void* p, int32_t sum, int8_t* rs) {
+  return ln_rs_of_var(p, mean_quant(((LnRowCtx*)p)->q2, sum), rs);
+}
+
+// pass 3 writes out only after pass 1 has read in1 / in2, so the NPU reads
+// inputs that overlap out in place (the memory planner puts out over an ADD
+// input; 6 of BERT's 17). A failed pass 3 (an AXI error, never seen on the
+// board) may have overwritten them: the inputs are not saved first (that
+// copy cost ~2M cycles per inference), so then the result is lost and an
+// error is printed. Without overlap the 11 ops still run on the CPU.
+const long kLnMaxBytes = (long)NPU_LN_MAX_ROWS * NPU_LN_MAX_COLS;
 
 bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
   TfLiteEvalTensor *e1 = T(ctx, g.in1), *e2 = T(ctx, g.in2), *eg = T(ctx, g.gamma),
@@ -1076,7 +1196,7 @@ bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
   if (!e1 || !e2 || !eg || !eb || !eo) return false;
   const int C = eval_last(eo);
   const long n = eval_flat(eo);
-  if (C < 4 || C > NPU_LN_MAX_COLS || n % C != 0 || n > kLnStageBytes) return false;
+  if (C < 4 || C > NPU_LN_MAX_COLS || n % C != 0 || n > kLnMaxBytes) return false;
   const long R = n / C;
   if (eval_flat(e1) != n || eval_flat(e2) != n || eval_flat(eg) != C || eval_flat(eb) != C)
     return false;
@@ -1091,23 +1211,20 @@ bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
   c.C = C;
   c.eps = g.eps_val;
   c.var_pos = g.eps_var_pos;
+  mean_quant_init(c.q1, (size_t)C, c.m1->mean_in_zp, c.m1->mean_in_scale, c.m1->mean_out_zp,
+                  c.m1->mean_out_scale);
+  mean_quant_init(c.q2, (size_t)C, c.m2->mean_in_zp, c.m2->mean_in_scale, c.m2->mean_out_zp,
+                  c.m2->mean_out_scale);
   for (int v = 0; v < 256; ++v) c.rs_of_var[v] = 1000;
 
   int8_t* out = (int8_t*)eo->data.raw;
   const int8_t* in[2] = {(const int8_t*)e1->data.raw, (const int8_t*)e2->data.raw};
-  // overlap of input k with out: [lo[k], lo[k] + len[k])
-  uintptr_t lo[2];
-  size_t len[2];
+  bool overlap = false;
   for (int k = 0; k < 2; ++k) {
     const uintptr_t a = (uintptr_t)in[k], o = (uintptr_t)out;
-    lo[k] = a > o ? a : o;
-    const uintptr_t hi = (a + n < o + n) ? a + n : o + n;
-    len[k] = hi > lo[k] ? hi - lo[k] : 0;
-    if (len[k]) {
-      memcpy(g_ln_save[k], (const void*)lo[k], len[k]);
-      aaml_fusion_stats.ln_staged++;
-    }
+    if (a < o + (uintptr_t)n && o < a + (uintptr_t)n) overlap = true;
   }
+  if (overlap) aaml_fusion_stats.ln_overlap++;
   j.in1 = in[0];
   j.in2 = in[1];
   j.out = out;
@@ -1119,12 +1236,58 @@ bool run_ln_npu(TfLiteContext* ctx, const Group& g) {
   j.mean_of_sum = ln_mean_of_sum;
   j.rs_of_sum = ln_rs_of_sum;
   j.ctx = &c;
+  const MeanQuant* mq[2] = {&c.q1, &c.q2};
+  for (int i = 0; i < 2; ++i) {
+    j.mq_ok[i] = mq[i]->fast;
+    j.mq_k[i] = mq[i]->k;
+    j.mq_b[i] = mq[i]->b;
+    j.mq_zp[i] = mq[i]->out_zp;
+  }
+  j.rs_of_var = ln_rs_of_var;
   const int r = npu_layernorm(j);
   if (r == NPU_LN_OK) return true;
-  if (r == NPU_LN_OUT_BAD)   // out may have overwritten the overlapping inputs
-    for (int k = 0; k < 2; ++k)
-      if (len[k]) memcpy((void*)lo[k], g_ln_save[k], len[k]);
+  if (r == NPU_LN_OUT_BAD && overlap) {
+    // out may have overwritten the inputs: running the ops cannot fix it
+    aaml_fusion_stats.ln_lost++;
+    printf("[NPU] ln ERROR: pass 3 AXI error, out overlaps an input: tensor %d "
+           "(LayerNorm output) is invalid\n", (int)g.out);
+    return true;
+  }
   return false;              // the 11 ops run one by one
+}
+
+// AAML: run_attn's tables depend only on the group's quantization parameters
+// (fixed after Prepare), the constants k1, k2 and the mask row. Each ATTN group
+// keeps its last tables and rebuilds them only when k1, k2 or the mask changes,
+// so the result is the same as rebuilding every time, for any input.
+struct AttnCache {
+  bool used;                         // this slot belongs to a group
+  bool valid;                        // the tables below match k1, k2, c, mask
+  int32_t out;                       // the group's output tensor
+  int8_t k1, k2;
+  int c;                             // length of the mask row
+  int nvals;                         // distinct mask values = tables in luts
+  int8_t mask[kMaxDepth];
+  uint8_t lut_of_col[kMaxDepth];
+  int8_t luts[kMaxMaskValues][256];
+};
+const int kMaxAttnCache = 8;                  // BERT-Medium has 8 ATTN groups
+AttnCache g_attn_cache[kMaxAttnCache + 1];    // zero-filled; the last is scratch
+
+AttnCache& attn_cache_for(int32_t out) {
+  for (int i = 0; i < kMaxAttnCache; ++i) {
+    AttnCache& e = g_attn_cache[i];
+    if (e.used && e.out == out) return e;
+    if (!e.used) {
+      e.used = true;
+      e.valid = false;
+      e.out = out;
+      return e;
+    }
+  }
+  AttnCache& s = g_attn_cache[kMaxAttnCache];  // all slots taken: never reused
+  s.valid = false;
+  return s;
 }
 
 bool run_attn(TfLiteContext* ctx, const Group& g) {
@@ -1142,40 +1305,52 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
   const Reg& r3 = *reg_of(g.m14, kAamlAdd);
   const Reg& rsm = *reg_of(g.out, kAamlSoftmax);
 
-  // MUL by k1 and ADD of k2: int8 -> int8 tables (TFLM's functions).
   const int8_t k1 = *(const int8_t*)ek1->data.raw;
   const int8_t k2 = *(const int8_t*)ek2->data.raw;
-  int8_t f1[256], f3[256];
-  int32_t s_k2 = scaled_in(r3, g.add2_a2_pos == 1 ? 2 : 1, k2);
-  for (int v = -128; v <= 127; ++v) {
-    f1[v + 128] = (int8_t)(g.mul_x_pos == 1 ? ref_mul(r1, v, k1) : ref_mul(r1, k1, v));
-    const int32_t sv = scaled_in(r3, g.add2_a2_pos, v);
-    f3[v + 128] = (int8_t)ref_addlike_out(r3, g.add2_a2_pos == 1 ? sv + s_k2 : s_k2 + sv);
-  }
-  // ADD of the mask: one composite table per distinct mask value.
-  static int8_t mask_l[kMaxDepth];
-  static uint8_t lut_of_col[kMaxDepth];
-  static int8_t luts[kMaxMaskValues][256];
-  int8_t vals[kMaxMaskValues];
-  int nvals = 0;
-  memcpy(mask_l, emk->data.raw, (size_t)C);
-  int32_t t_a1[256];
-  build_scaled(t_a1, r2, g.add_a1_pos);
-  const int mask_pos = g.add_a1_pos == 1 ? 2 : 1;
-  for (int c = 0; c < C; ++c) {
-    int j = 0;
-    while (j < nvals && vals[j] != mask_l[c]) ++j;
-    if (j == nvals) {
-      if (nvals == kMaxMaskValues) return false;   // nothing written yet
-      vals[nvals++] = mask_l[c];
-      const int32_t sm = scaled_in(r2, mask_pos, mask_l[c]);
-      for (int v = 0; v < 256; ++v) {
-        const int32_t a2 = ref_addlike_out(r2, t_a1[f1[v] + 128] + sm);   // a1 + mask, ADD's sum
-        luts[j][v] = f3[a2 + 128];
-      }
+  // AAML: reuse this group's tables while k1, k2 and the mask row are unchanged.
+  AttnCache& e = attn_cache_for(g.out);
+  int8_t* mask_l = e.mask;
+  uint8_t* lut_of_col = e.lut_of_col;
+  int8_t (*luts)[256] = e.luts;
+  int& nvals = e.nvals;
+  const bool hit = e.valid && e.k1 == k1 && e.k2 == k2 && e.c == C &&
+                   memcmp(mask_l, emk->data.raw, (size_t)C) == 0;
+  if (!hit) {
+    e.valid = false;
+    // MUL by k1 and ADD of k2: int8 -> int8 tables (TFLM's functions).
+    int8_t f1[256], f3[256];
+    int32_t s_k2 = scaled_in(r3, g.add2_a2_pos == 1 ? 2 : 1, k2);
+    for (int v = -128; v <= 127; ++v) {
+      f1[v + 128] = (int8_t)(g.mul_x_pos == 1 ? ref_mul(r1, v, k1) : ref_mul(r1, k1, v));
+      const int32_t sv = scaled_in(r3, g.add2_a2_pos, v);
+      f3[v + 128] = (int8_t)ref_addlike_out(r3, g.add2_a2_pos == 1 ? sv + s_k2 : s_k2 + sv);
     }
-    lut_of_col[c] = (uint8_t)j;
-  }
+    // ADD of the mask: one composite table per distinct mask value.
+    int8_t vals[kMaxMaskValues];
+    nvals = 0;
+    memcpy(mask_l, emk->data.raw, (size_t)C);
+    int32_t t_a1[256];
+    build_scaled(t_a1, r2, g.add_a1_pos);
+    const int mask_pos = g.add_a1_pos == 1 ? 2 : 1;
+    for (int c = 0; c < C; ++c) {
+      int j = 0;
+      while (j < nvals && vals[j] != mask_l[c]) ++j;
+      if (j == nvals) {
+        if (nvals == kMaxMaskValues) return false;   // nothing written yet
+        vals[nvals++] = mask_l[c];
+        const int32_t sm = scaled_in(r2, mask_pos, mask_l[c]);
+        for (int v = 0; v < 256; ++v) {
+          const int32_t a2 = ref_addlike_out(r2, t_a1[f1[v] + 128] + sm);   // a1 + mask, ADD's sum
+          luts[j][v] = f3[a2 + 128];
+        }
+      }
+      lut_of_col[c] = (uint8_t)j;
+    }
+    e.k1 = k1;
+    e.k2 = k2;
+    e.c = C;
+    e.valid = true;
+  }  // !hit
 
   tflite::SoftmaxParams sp = {};
   sp.input_multiplier = rsm.sm_mult;
@@ -1190,7 +1365,27 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
   const int K4 = npu_k4(C);
   g_st.staged = false;
   if (g.to_bmm && (long)K4 * rows <= kStagedBytes) {
-    for (long r = 0; r < rows; ++r) {
+    // v3 Opt E: when every column uses the same table the NPU runs the table
+    // and the softmax on all rows (2c: row 0, written to every row). In BERT's
+    // int8 model every mask value gives the same table (the host model's six
+    // random mask shapes, padding included, all run here). Anything else, or
+    // an NPU error, takes the CPU loop, which writes every row again.
+    bool one_table = true;
+    for (int j = 1; j < nvals && one_table; ++j) one_table = memcmp(luts[j], luts[0], 256) == 0;
+    // v3 Opt F: drop every line of g_staged once (its contents do not
+    // matter here); while only the NPU writes it, no line comes back and
+    // the softmax skips out_prepare.
+    if (one_table && !g_st.staged_no_lines) {
+      npu_cache_drop(g_staged, kStagedBytes);
+      g_st.staged_no_lines = true;
+    }
+    // plan_row0: one row per head is enough for the BMM
+    const bool row0 = g.row0 && rows == (long)g.fc_heads * g.fc_rows;
+    const long nr = row0 ? g.fc_heads : rows;
+    const bool on_npu = one_table && npu_softmax_rows(x, g_staged, (int)nr, C, K4, g.const_row,
+                                                      luts[0], fast_softmax_exp0(sp), true);
+    if (!on_npu) g_st.staged_no_lines = false;   // the CPU loop below writes it
+    for (long r = 0; r < nr && !on_npu; ++r) {
       if (g.const_row && r > 0) {    // 2c: every row equals row 0
         memcpy(g_staged + r * K4, g_staged, (size_t)C);
         continue;
@@ -1200,8 +1395,11 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
       if (!fast_softmax_rows(sp, v, g_staged + r * K4, 1, C)) return false;   // cannot fail
     }
     g_st.staged = true;
+    g_st.staged_npu = on_npu;
     g_st.staged_t = g.out;
-    g_st.staged_rows = (int)rows;
+    g_st.staged_rows = (int)nr;
+    g_st.staged_row0 = row0;
+    g_st.staged_total = (int)rows;
     g_st.staged_c = C;
     g_st.staged_k4 = K4;
     return true;
@@ -1227,6 +1425,16 @@ bool run_attn(TfLiteContext* ctx, const Group& g) {
 // ---------------------------------------------------------------------------
 // Registration (from the kernels' Prepare)
 // ---------------------------------------------------------------------------
+void aaml_fusion_register_fc(const int8_t* filter, int M, int K, int32_t filter_offset,
+                             int32_t input_offset) {
+#ifndef AAML_NO_FC_SP
+  if (!kFusionBuilt || filter_offset != 0 || input_offset != 128) return;
+  npu_sp_pack(filter, M, K);          // false: that FC runs dense
+#else
+  (void)filter; (void)M; (void)K; (void)filter_offset; (void)input_offset;
+#endif
+}
+
 void aaml_fusion_register_arith(const TfLiteNode* node, AamlOpKind kind,
                                 const tflite::ArithmeticParams& p) {
   Reg* r = reg_for(node, kind);
@@ -1316,6 +1524,62 @@ bool aaml_fusion_eval(TfLiteContext* context, const TfLiteNode* node) {
   return true;
 }
 
+namespace {
+// plan_row0: the BMM wrote only row 0 of this FC's input. true: output done.
+// false: the input is complete again, the FC runs as usual.
+bool fc_row0(TfLiteContext* context, const TfLiteNode* node,
+             const tflite::FullyConnectedParams& p) {
+  g_st.row0 = false;
+  TfLiteEvalTensor* ein = T(context, node->inputs->data[0]);
+  TfLiteEvalTensor* ew = T(context, node->inputs->data[1]);
+  TfLiteEvalTensor* eb = node->inputs->size > 2 && node->inputs->data[2] >= 0
+                             ? T(context, node->inputs->data[2]) : nullptr;
+  TfLiteEvalTensor* eo = T(context, node->outputs->data[0]);
+  int8_t* in = (int8_t*)ein->data.raw;
+  const int K = eval_last(ein);
+  const long N = eval_flat(ein) / K;
+  if (ew->dims->size == 2 && ew->dims->data[1] == K) {
+    const int M = ew->dims->data[0];
+    const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                        p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+    if (eval_flat(eo) == N * M && (!eb || eval_flat(eb) == M) &&
+        npu_fc_int8_repeat(in, (const int8_t*)ew->data.raw,
+                           eb ? (const int32_t*)eb->data.raw : nullptr, (int8_t*)eo->data.raw,
+                           (int)N, K, M, q)) {
+      aaml_fusion_stats.fused_calls++;
+      return true;
+    }
+  }
+  for (long r = 1; r < N; ++r) memcpy(in + r * K, in, (size_t)K);
+  return false;
+}
+}  // namespace
+
+namespace {
+// FC_SP (v3 Opt K): the two FCs of a pair. false: run the FC as usual.
+bool fc_sp(TfLiteContext* context, const TfLiteNode* node, const tflite::FullyConnectedParams& p,
+           bool second) {
+  TfLiteEvalTensor* ein = T(context, node->inputs->data[0]);
+  TfLiteEvalTensor* ew = T(context, node->inputs->data[1]);
+  TfLiteEvalTensor* eb = node->inputs->size > 2 && node->inputs->data[2] >= 0
+                             ? T(context, node->inputs->data[2]) : nullptr;
+  TfLiteEvalTensor* eo = T(context, node->outputs->data[0]);
+  if (!ein || !ew || !eo || ew->dims == nullptr || ew->dims->size != 2) return false;
+  const int M = ew->dims->data[0], K = ew->dims->data[1];
+  if (M < 1 || K < 1) return false;
+  const long N = eval_flat(ein) / K;
+  if (N < 1 || eval_flat(ein) != N * K || eval_flat(eo) != N * M || (eb && eval_flat(eb) != M))
+    return false;
+  // the first FC only records zeros if its output zero point is -128
+  if (!second && p.output_offset != -128) return false;
+  const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
+                      p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  return (second ? npu_fc_int8_sp : npu_fc_int8_cap)(
+      (const int8_t*)ein->data.raw, (const int8_t*)ew->data.raw,
+      eb ? (const int32_t*)eb->data.raw : nullptr, (int8_t*)eo->data.raw, (int)N, K, M, q);
+}
+}  // namespace
+
 // FC_HEADS: called by the FC kernel's int8 Eval instead of aaml_fusion_eval.
 bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
                     const tflite::FullyConnectedParams& p) {
@@ -1326,7 +1590,10 @@ bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
     return false;
   const int t = node->outputs->data[0];
   if (t < 0 || t >= kMaxTensors) return false;
+  if (g_st.row0 && node->inputs->data[0] == g_st.row0_t) return fc_row0(context, node, p);
   const int op = g_op_of_out[t];
+  if (op >= 0 && g_fc_sp[op] != 0 && aaml_fusion_enabled)
+    return fc_sp(context, node, p, g_fc_sp[op] == 2);
   if (op < 0 || g_role[op] != 1) return false;
   Group& g = g_groups[g_group_of_op[op]];
   if (g.kind != kFcHeads) return false;
@@ -1359,6 +1626,25 @@ bool aaml_fusion_fc(TfLiteContext* context, const TfLiteNode* node,
   if (ib < oe && ob < ie) return false;
   const NpuQuant q = {p.weights_offset, p.input_offset, p.output_offset, p.output_multiplier,
                       p.output_shift, p.quantized_activation_min, p.quantized_activation_max};
+  // v3 Opt F: V for probs x V, handed over transposed (the tensor is written
+  // only if that BMM cannot use it, aaml_fusion_vt_release)
+  if (g_st.vt && g_st.vt_t == g.out) g_st.vt = false;
+  const int8_t* vt = nullptr;
+  int vt_ld = 0;
+  if (g.vt && npu_fc_int8_vt(in, (const int8_t*)ew->data.raw,
+                             eb ? (const int32_t*)eb->data.raw : nullptr, (int)N, K, M, q,
+                             &vt, &vt_ld)) {
+    g_st.vt = true;
+    g_st.vt_t = g.out;
+    g_st.vt_p = vt;
+    g_st.vt_ld = vt_ld;
+    g_st.vt_rows = (int)N;
+    g_st.vt_heads = g.fc_heads;
+    g_st.vt_head = g.fc_head;
+    g.done = true;
+    aaml_fusion_stats.fused_calls++;
+    return true;
+  }
   if (!npu_fc_int8_heads(in, (const int8_t*)ew->data.raw,
                          eb ? (const int32_t*)eb->data.raw : nullptr, out, (int)N, K, M,
                          g.fc_head, q))
@@ -1391,6 +1677,7 @@ bool aaml_fusion_bmm_target(TfLiteContext* context, const TfLiteNode* node, int8
   Group* g = bmm_group(node);
   if (g == nullptr) return false;
   g->done = false;
+  g_st.row0 = false;
   if (!aaml_fusion_enabled || node->inputs == nullptr || node->inputs->size != 2) return false;
   TfLiteEvalTensor* eo = T(context, g->out);
   TfLiteEvalTensor* eb = T(context, node->outputs->data[0]);   // the BMM's own output
@@ -1405,10 +1692,14 @@ bool aaml_fusion_bmm_target(TfLiteContext* context, const TfLiteNode* node, int8
 }
 
 // The BMM wrote the whole RESHAPE output: TRANSPOSE and RESHAPE skip.
-void aaml_fusion_bmm_done(const TfLiteNode* node) {
+void aaml_fusion_bmm_done(const TfLiteNode* node, bool row0_only) {
   Group* g = bmm_group(node);
   if (g == nullptr) return;
   g->done = true;
+  if (row0_only) {
+    g_st.row0 = true;
+    g_st.row0_t = g->out;
+  }
   aaml_fusion_stats.fused_calls++;
 }
 
@@ -1416,12 +1707,13 @@ void aaml_fusion_bmm_done(const TfLiteNode* node) {
 // in the returned buffer, rows *row_stride bytes apart (the tensor was not
 // written). The BMM must call aaml_fusion_staged_release either way.
 const int8_t* aaml_fusion_staged_input(TfLiteContext*, const TfLiteNode* node, int* row_stride,
-                                       int* rows) {
+                                       int* rows, bool* npu_written) {
   if (!g_st.staged || node == nullptr || node->inputs == nullptr || node->inputs->size < 1 ||
       node->inputs->data[0] != g_st.staged_t)
     return nullptr;
   *row_stride = g_st.staged_k4;
   *rows = g_st.staged_rows;
+  if (npu_written) *npu_written = g_st.staged_npu;
   return g_staged;
 }
 
@@ -1433,11 +1725,36 @@ void aaml_fusion_staged_release(TfLiteContext* context, const TfLiteNode* node, 
     return;
   g_st.staged = false;
   if (used) return;
+  g_st.staged_no_lines = false;      // read below
   TfLiteEvalTensor* e = T(context, g_st.staged_t);
   int8_t* dst = (int8_t*)e->data.raw;
-  for (int r = 0; r < g_st.staged_rows; ++r)
-    memcpy(dst + (size_t)r * g_st.staged_c, g_staged + (size_t)r * g_st.staged_k4,
+  for (int r = 0; r < g_st.staged_total; ++r)   // staged_row0: every row equals row 0
+    memcpy(dst + (size_t)r * g_st.staged_c,
+           g_staged + (g_st.staged_row0 ? 0 : (size_t)r * g_st.staged_k4),
            (size_t)g_st.staged_c);
+}
+
+// v3 Opt F hand-off. Non-null: this BMM's second input is held transposed
+// at the returned address ([heads * H][N], rows *ld bytes apart; the tensor
+// [1, heads, N, H] was not written). The BMM must call aaml_fusion_vt_release.
+const int8_t* aaml_fusion_vt_input(TfLiteContext*, const TfLiteNode* node, int* ld) {
+  if (!g_st.vt || node == nullptr || node->inputs == nullptr || node->inputs->size < 2 ||
+      node->inputs->data[1] != g_st.vt_t)
+    return nullptr;
+  *ld = g_st.vt_ld;
+  return g_st.vt_p;
+}
+
+// used = false: write the tensor y[h][n][d] = vt[(h * H + d) * ld + n] first
+// (the NPU wrote vt and dropped its cache lines, so plain reads are fresh).
+void aaml_fusion_vt_release(TfLiteContext* context, const TfLiteNode* node, bool used) {
+  if (!g_st.vt || node == nullptr || node->inputs == nullptr || node->inputs->size < 2 ||
+      node->inputs->data[1] != g_st.vt_t)
+    return;
+  g_st.vt = false;
+  if (used) return;
+  TfLiteEvalTensor* e = T(context, g_st.vt_t);
+  npu_fc_vt_unpack((int8_t*)e->data.raw, g_st.vt_heads, g_st.vt_rows, g_st.vt_head);
 }
 
 #endif  // TFLM_MODEL_ENABLED

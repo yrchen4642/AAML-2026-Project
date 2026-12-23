@@ -87,7 +87,7 @@ wire NPU_start_raw;
 wire [31:0] MUL_DIV_out, bypass_out, csr_rd_data;
 wire [31:0] EX_mem_addr_out, EX_mem_data_wr_out;
 wire [3:0]  EX_mem_mask_out;
-wire        EX_mem_cacheable_out;
+wire        EX_mem_cacheable_out, EX_mem_fast_elig_out;
 
 wire        MEM_reg_wr_en, MEM_mem_rd_en;
 wire [31:0] MEM_result;
@@ -202,7 +202,10 @@ PipelineCtrl m_PipelineCtrl(
     .mem_busy_i     (mem_pending_now_or_soon), .mem_busy_reg_i (mem_busy),
     .mem_writeback_valid_i (mem_writeback_valid),
     .buffer_valid_i (buffer_pending_now_or_soon), .ID_is_mem_op_i (ID_is_mem_op),
-    .mem_confirmed_hit_i (mem_confirmed_hit),
+    // v3 Opt J: tie mem_confirmed_hit_i to 0 to eliminate the 19-level
+    // EX_MEM -> dcache tag compare -> PipelineCtrl -> Frontend Inst_buf CE path
+    // (WNS +0.044ns @ 60 MHz). Costs +1 cycle on back-to-back CPU cache hits only.
+    .mem_confirmed_hit_i (1'b0),
     .ID_load_use_hazard_i (ID_reads_pending_load),
     .ras_redirect_valid_i (ras_predict_valid),
 
@@ -345,7 +348,7 @@ Exec m_EX(
     .is_npu_o         (EX_is_npu_out), .bypass_sel_o     (EX_bypass_sel_out), .bypass_o         (bypass_out),
     .fetch_invalid_o  (EX_fetch_invalid_out),
     .mem_addr_o       (EX_mem_addr_out), .mem_mask_o       (EX_mem_mask_out), .mem_data_wr_o    (EX_mem_data_wr_out),
-    .mem_cacheable_o  (EX_mem_cacheable_out),
+    .mem_cacheable_o  (EX_mem_cacheable_out), .mem_fast_elig_o  (EX_mem_fast_elig_out),
 
     .EX_start_o       (EX_start), .MUL_DIV_start_o  (MUL_DIV_start), .NPU_start_o      (NPU_start_raw),
     .mem_req_o        (mem_req), .MUL_done_i       (MUL_done), .DIV_done_i       (DIV_done),
@@ -389,7 +392,7 @@ wire        MEM_mem_wr_en;
 wire [ 3:0] MEM_mem_ctrl;
 wire [31:0] MEM_mem_addr, MEM_mem_data_wr, MEM_inst, MEM_rb_data;
 wire [ 3:0] MEM_mem_mask;
-wire        MEM_mem_cacheable;
+wire        MEM_mem_cacheable, MEM_mem_fast_elig;
 
 // RAS timing fix: whether decode_rs1 is safe to trust as already-correct in
 // ID's raw (unforwarded) regfile read. Only EX and MEM producers are
@@ -440,7 +443,7 @@ wire        pending_mem_rd_en, pending_mem_wr_en;
 wire [ 3:0] pending_mem_ctrl;
 wire [31:0] pending_mem_addr, pending_mem_data_wr, pending_inst, pending_rb_data;
 wire [ 3:0] pending_mem_mask;
-wire        pending_mem_cacheable;
+wire        pending_mem_cacheable, pending_mem_fast_elig;
 
 // Capture into the buffer only while EX_MEM_Reg can't take the result
 // directly (mem_busy, i.e. op1 still in flight) and the buffer isn't already
@@ -489,7 +492,7 @@ EX_MEM_Reg m_EX_pending(
     .mem_ctrl_i     (EX_mem_ctrl_out), .mem_addr_i     (EX_mem_addr_out),
     .mem_mask_i     (EX_mem_mask_out), .mem_data_wr_i  (EX_mem_data_wr_out),
     .inst_i         (EX_inst_out), .rb_data_i      (EX_fwd_data2),
-    .mem_cacheable_i (EX_mem_cacheable_out),
+    .mem_cacheable_i (EX_mem_cacheable_out), .mem_fast_elig_i (EX_mem_fast_elig_out),
 
     .pc_valid_o  (pending_pc_valid), .is_impl_o   (pending_is_impl),
     .pc_p4_o     (pending_pc_p4), .rd_o        (pending_rd),
@@ -499,7 +502,7 @@ EX_MEM_Reg m_EX_pending(
     .mem_ctrl_o     (pending_mem_ctrl), .mem_addr_o     (pending_mem_addr),
     .mem_mask_o     (pending_mem_mask), .mem_data_wr_o  (pending_mem_data_wr),
     .inst_o         (pending_inst), .rb_data_o      (pending_rb_data),
-    .mem_cacheable_o (pending_mem_cacheable)
+    .mem_cacheable_o (pending_mem_cacheable), .mem_fast_elig_o (pending_mem_fast_elig)
 );
 
 // EX_MEM_Reg's real input: the buffer's held content on a drain cycle
@@ -527,6 +530,7 @@ EX_MEM_Reg m_EX_MEM(
     .inst_i         (buffer_valid ? pending_inst        : EX_inst_out),
     .rb_data_i      (buffer_valid ? pending_rb_data     : EX_fwd_data2),
     .mem_cacheable_i (buffer_valid ? pending_mem_cacheable : EX_mem_cacheable_out),
+    .mem_fast_elig_i (buffer_valid ? pending_mem_fast_elig : EX_mem_fast_elig_out),
 
     .pc_valid_o  (MEM_pc_valid), .is_impl_o   (MEM_is_impl),
     .pc_p4_o     (MEM_pc_p4), .rd_o        (MEM_rd),
@@ -536,7 +540,7 @@ EX_MEM_Reg m_EX_MEM(
     .mem_ctrl_o     (MEM_mem_ctrl), .mem_addr_o     (MEM_mem_addr),
     .mem_mask_o     (MEM_mem_mask), .mem_data_wr_o  (MEM_mem_data_wr),
     .inst_o         (MEM_inst), .rb_data_o      (MEM_rb_data),
-    .mem_cacheable_o (MEM_mem_cacheable)
+    .mem_cacheable_o (MEM_mem_cacheable), .mem_fast_elig_o (MEM_mem_fast_elig)
 );
 
 // NPU dispatch is decoupled from NPU_start_raw by one cycle so NPU always
@@ -591,6 +595,9 @@ wire [31:0] mem_dcache_daddr, mem_dcache_data;
 wire [ 3:0] mem_dcache_mask;
 wire        mem_dcache_req_rd, mem_dcache_req_wr;
 wire        mem_dcache_flush, mem_dcache_invalidate, mem_dcache_writeback, mem_dcache_clean_all;
+wire        mem_dcache_range, mem_dcache_range_wb, mem_dcache_range_inv;   // v3 Opt H
+wire [26:0] mem_dcache_range_lo;
+wire [27:0] mem_dcache_range_hi;
 wire [31:0] mem_writeback_value;
 wire        mem_writeback_valid;
 
@@ -621,7 +628,7 @@ MEM m_MEM (
     .reg_mem_rd_i        (MEM_mem_rd_en), .reg_mem_wr_i        (MEM_mem_wr_en),
     .reg_mem_ctrl_i      (MEM_mem_ctrl), .reg_mem_addr_i      (MEM_mem_addr),
     .reg_mem_data_wr_i   (MEM_mem_data_wr), .reg_mem_mask_i      (MEM_mem_mask),
-    .reg_mem_cacheable_i (MEM_mem_cacheable),
+    .reg_mem_cacheable_i (MEM_mem_cacheable), .reg_mem_fast_elig_i (MEM_mem_fast_elig),
 
     .mem_writeback_value_o (mem_writeback_value), .mem_writeback_valid_o (mem_writeback_valid),
     .mem_hit_o             (mem_hit),
@@ -634,6 +641,9 @@ MEM m_MEM (
     .dcache_req_wr_o     (mem_dcache_req_wr), .dcache_flush_o      (mem_dcache_flush),
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
     .dcache_clean_all_o  (mem_dcache_clean_all), .dcache_clean_done_i (dcache_clean_done),
+    .dcache_range_o      (mem_dcache_range),     .dcache_range_lo_o   (mem_dcache_range_lo),
+    .dcache_range_hi_o   (mem_dcache_range_hi),  .dcache_range_wb_o   (mem_dcache_range_wb),
+    .dcache_range_inv_o  (mem_dcache_range_inv),
     .dcache_resp_data_i  (dcache_in_value_i), .dcache_resp_valid_i (dcache_in_valid_i),
     .dcache_hit_i        (dcache_hit_o),
 
@@ -690,6 +700,9 @@ dcache_pro m_dcache (
     .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (mem_dcache_invalidate),
     .flush_i           (mem_dcache_flush), .writeback_i       (mem_dcache_writeback), .mem_addr          (dbus_rm_addr),
     .clean_all_i       (mem_dcache_clean_all), .clean_done_o      (dcache_clean_done),
+    .range_i           (mem_dcache_range),     .range_lo_i        (mem_dcache_range_lo),
+    .range_hi_i        (mem_dcache_range_hi),  .range_wb_i        (mem_dcache_range_wb),
+    .range_inv_i       (mem_dcache_range_inv),
     .rm_rdy            (dbus_rm_rdy), .rm_data           (dbus_rm_data), .rm_success        (dbus_rm_success),
     .rm_complete       (dbus_rm_complete), .rm_vld            (dbus_rm_vld), .wm_rdy            (dbus_wm_rdy),
     .wm_data           (dbus_wm_data), .wm_vld            (dbus_wm_vld), .wm_success        (dbus_wm_success),

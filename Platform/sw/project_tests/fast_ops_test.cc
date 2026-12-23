@@ -325,6 +325,30 @@ static void test_mean(std::vector<int> d, Q in, Q out, const char* tag = "") {
 }
 
 // expect_used: 1 must be handled, 0 must not, -1 either (then exact if handled).
+// mean_quant vs fast_mean_quantize (the float code) for every sum in
+// [lo, hi], plus a few far outside it.
+static void test_mean_quant(size_t n, int32_t in_zp, float in_s, int32_t out_zp, float out_s,
+                            int32_t lo, int32_t hi, const char* tag) {
+  MeanQuant m;
+  mean_quant_init(m, n, in_zp, in_s, out_zp, out_s);
+  long bad = 0;
+  int32_t first = 0;
+  auto one = [&](int32_t sum) {
+    if (mean_quant(m, sum) != fast_mean_quantize(sum, n, in_zp, in_s, out_zp, out_s)) {
+      if (!bad) first = sum;
+      ++bad;
+    }
+  };
+  for (int32_t sum = lo; sum <= hi; ++sum) one(sum);
+  const int32_t far[] = {INT32_MIN, INT32_MIN + 1, -(1 << 24), (1 << 20) + 1, 1 << 24,
+                         INT32_MAX};
+  for (int32_t sum : far) one(sum);
+  char msg[200];
+  snprintf(msg, sizeof msg, "MEANQ %s n=%zu zp %d/%d scale %g/%g fast=%d: %ld bad (first %d)",
+           tag, n, (int)in_zp, (int)out_zp, in_s, out_s, (int)m.fast, bad, (int)first);
+  report(bad == 0, msg);
+}
+
 static void test_transpose(std::vector<int> d, std::vector<int> perm, int expect_used,
                            const char* tag = "") {
   const int n = (int)d.size();
@@ -478,6 +502,50 @@ int main(int argc, char** argv) {
     bool untouched = true;
     for (int8_t v : out) untouched = untouched && v == 0x55;
     report(!used && untouched, "ADD rank 5 returns false, output untouched");
+  }
+
+  // ---- MEAN quantizer (integer path) ----
+  printf("== MEAN quantizer\n");
+  {
+    const unsigned slow0 = mean_quant_slow_count();
+    long sums = 0;
+    test_mean_quant(512, 0, 0.05f, 0, 0.05f, -65536, 65536, "identity");
+    test_mean_quant(2, 0, 1.0f, 0, 1.0f, -300, 300, "halves n=2");
+    test_mean_quant(2, 1, 1.0f, -3, 1.0f, -300, 300, "halves zp");
+    test_mean_quant(4, -7, 0.5f, 5, 0.25f, -1000, 1000, "quarters");
+    test_mean_quant(125, 3, 0.1f, -2, 0.3f, -16000, 16000, "n=125");
+    test_mean_quant(1, -128, 1e-3f, 0, 1.0f, -128 - 300, 128 + 300, "tiny scale");
+    test_mean_quant(512, 10, 300.f, 0, 1e-3f, -2000, 2000, "huge scale (slow)");
+    sums += 131073 + 601 * 2 + 2001 + 32001 + 857 + 4001;
+    for (int t = 0; t < 120; ++t) {
+      const size_t n = (size_t)(rnd(0, 3) == 0 ? rnd(1, 9) : (rnd(0, 1) ? 512 : rnd(10, 2048)));
+      const int32_t lim = (int32_t)(128 * n);
+      const float in_s = rndlog(1e-4f, 1.f), out_s = in_s * rndlog(0.05f, 20.f);
+      test_mean_quant(n, rnd(-128, 127), in_s, rnd(-128, 127), out_s,
+                      -lim > -(1 << 18) ? -lim : -(1 << 18), lim < (1 << 18) ? lim : (1 << 18),
+                      "rnd");
+      sums += 2 * (lim < (1 << 18) ? lim : (1 << 18)) + 1;
+    }
+    // LayerNorm variance MEANs: scale ratio ~1e3, large bias (seen in the model)
+    test_mean_quant(512, -35, 0.0066556856f, 95, 5.53403916e-05f, -65536, 65536, "var model");
+    test_mean_quant(512, -95, 0.097715117f, -128, 6.52033195e-05f, -65536, 65536, "var model 2");
+    test_mean_quant(512, -125, 1.40893912f, -128, 0.00257768761f, -65536, 65536, "var model 3");
+    sums += 3 * 131073;
+    for (int t = 0; t < 150; ++t) {
+      const size_t n = (size_t)1 << rnd(0, 12);
+      const int32_t lim = (int32_t)(128 * n) < (1 << 18) ? (int32_t)(128 * n) : (1 << 18);
+      const float in_s = rndlog(1e-4f, 2.f), out_s = in_s / rndlog(0.05f, 1e5f);
+      test_mean_quant(n, rnd(-128, 127), in_s, rnd(-128, 127), out_s, -lim, lim, "pow2");
+      sums += 2 * lim + 1;
+    }
+    // heavy cancellation: q2 and bias large (ulp up to ~1), q3 small, so one
+    // ulp of q2 or q3 (ties to even) moves the output
+    for (int t = 0; t < 60; ++t) {
+      const float in_s = rndlog(1e-3f, 1.f), out_s = in_s / rndlog(1e3f, 3e6f);
+      test_mean_quant(512, rnd(-128, 127), in_s, rnd(-128, 127), out_s, -65536, 65536, "cancel");
+      sums += 131073;
+    }
+    printf("   %ld sums, %u took the float code\n", sums, mean_quant_slow_count() - slow0);
   }
 
   // ---- TRANSPOSE ----

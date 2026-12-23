@@ -8,9 +8,13 @@
 //   - AXI protocol：VALID 之後訊號不變、不跨 4 KiB、WLAST 位置、RUN 以外沒有 request
 //   - 每次 RUN 讀的 beats 剛好 M·K4/4 + N·K4/4、寫的 beats 剛好 N·M，位址都在 A/B/C 的範圍內
 //   - C 的每一列之間（ldc > M）和前後的 words 不能被動到
-//   - READ_CNT：每次 RUN 前後讀 4 個 phase counter，要等於 tb 從 gemm_engine 的 state 自己數的值；
+//   - READ_CNT：每次 RUN 前後讀 4 個 phase counter，要等於 tb 從 gemm_engine 的 phase_o 自己數的值；
 //     4 個 phase 加起來 + 固定的 overhead = RUN 的 latency；COMPUTE 每個 token 剛好 M·E + dot_array latency + 2；
 //     PARAM_ERR 的 RUN 不能動到 counter
+// v3 Opt A（讀 B、算、寫 C 重疊）另外檢查：
+//   - gemm_engine 裡讀、算、寫的順序：token t 讀完才算、算完才寫；token t 的 B 要等 t-2 算完才讀，
+//     t 要等 t-2 寫回完才算（B、C 都是兩個 bank）；phase_o 每個 cycle 最多一個
+//   - AXI 出錯時寫了幾個 token 會看時間，C 只檢查實際寫了的那幾列，其他位置不能被動到
 // Opt 3（funct7 = 1 的 SET_BIAS/SET_QM/SET_QO/RUN_Q8）另外檢查：
 //   - int8 的 C 和 tb 自己照 gemmlowp 寫的 requantize（64-bit 算、除法向 0 截斷）bit-exact，也和 C model 測資一樣
 //   - WSTRB 寫 byte：C 前後、列和列之間同一個 word 裡的其他 bytes 不能被動到，RUN 的 WSTRB 一定是 1111
@@ -132,17 +136,18 @@ module NPU_tb;
     localparam RQ_LAT = 6;
 
     // RUN 的 latency（NPU 收到 NPU_start 的 edge 到 tb 看到 NPU_done 的 edge）減掉 4 個 phase 的 cycles：
-    // NPU 收 RUN、送 cmd 給 gemm_engine、RESP、NPU_done 各 1 個 cycle
-    localparam RUN_OVH = 4;
+    // NPU 收 RUN、STATE_CHECK、送 cmd 給 gemm_engine、RESP、NPU_done 各 1 個 cycle
+    localparam RUN_OVH = 5;
 
-    // memory 配置：A 在 +0x0_0000 附近（最多 64 KB），B 在 +0x2_0000（最多 256 KB），
-    // C 在 +0x6_0000 之後（BERT 的 FFN up：125 × 2048 words = 1 MB）。
+    // memory 配置：A 在 +0x0_1000 之後（v3 Opt D 最多 128 KB），bias 在 +0x2_4000，B 在 +0x2_8000（最多 256 KB），
+    // C 在 +0x7_0000 之後（BERT 的 FFN up：125 × 2048 words = 1 MB）。rand_addr 最多再加 0x1EFC。
     localparam [31:0] BASE      = 32'h8000_0000;
     localparam        MEM_WORDS = 524288;         // 2 MiB
     localparam [31:0] A_AREA    = BASE + 32'h0000_1000;
-    localparam [31:0] B_AREA    = BASE + 32'h0002_0000;
-    localparam [31:0] C_AREA    = BASE + 32'h0006_0000;
-    localparam [31:0] BIAS_AREA = BASE + 32'h0001_8000;   // RUN_Q8 的 bias，最多 1 KB
+    localparam [31:0] B_AREA    = BASE + 32'h0002_8000;
+    localparam [31:0] C_AREA    = BASE + 32'h0007_0000;
+    localparam [31:0] BIAS_AREA = BASE + 32'h0002_4000;   // RUN_Q8 的 bias，最多 2 KB（v3 Opt F 的 bias[n] 到 N = 512）
+    localparam [31:0] PF_AREA   = BASE + 32'h0018_0000;   // v3 Opt G：4 個 A tile，每個最多 128 KB
 
     integer seed;
     integer failures;
@@ -192,6 +197,19 @@ module NPU_tb;
     reg         cur_q8;
     reg  [31:0] cur_bias;       // bias 的 address，0 = 沒有 bias
     integer     cur_bias_sh;    // bias[m] = xorshift >>> cur_bias_sh
+    reg  [31:0] cur_bias_rs2;   // SET_BIAS 的 rs2（v3 Opt F）：0 = bias[m]，1 = bias[n]
+    // v3 Opt G：cur_pf_on = 1 時 issue_run 另外送 SET_PF(cur_pf_addr, cur_pf_m)，RUN 之後清成 0
+    reg         cur_pf_on;
+    reg  [31:0] cur_pf_addr;
+    reg  [31:0] cur_pf_m;
+    // tb 自己記的另一個 A bank：參數合法的 RUN 收到時清掉，RUN 成功而且有 prefetch 時記下那個 tile
+    reg         tb_have_v;
+    reg  [31:0] tb_have_a;
+    reg  [31:0] tb_have_m;
+    reg  [31:0] tb_have_k;
+    reg         run_hit;        // 這次 RUN 的 A 已經在另一個 bank（不讀 A）
+    integer     run_pf_beats;   // 這次 RUN prefetch 讀的 beats
+    reg         keep_a;         // 1：fill_operands 不動 A（A 已經放好，可能已經被 prefetch）
     reg  [31:0] cur_mult;
     reg  [31:0] cur_shift;
     reg  [31:0] cur_qofs;
@@ -209,6 +227,8 @@ module NPU_tb;
     integer stall_mode;
     integer fault_rd_pos;       // 這次 RUN 的第幾個 R beat 回 SLVERR，-1 = 不注入
     integer fault_wr_burst;     // 這次 RUN 的第幾個 B response 回 SLVERR，-1 = 不注入
+    reg     fault_addr_on;      // v3 Opt G：讀 fault_rd_addr 的 beat 回 SLVERR
+    reg [31:0] fault_rd_addr;
     integer rd_beat_cnt;
     integer b_resp_cnt;
     integer ar_count;
@@ -303,8 +323,9 @@ module NPU_tb;
                     ar_hi = ARADDR + 4 * (ARLEN + 1);
                     if (!((ar_lo >= cur_a && ar_hi <= cur_a + cur_m * cur_k4) ||
                           (ar_lo >= cur_b && ar_hi <= cur_b + cur_n * cur_k4) ||
-                          (cur_q8 && cur_bias != 32'd0 && ar_lo >= cur_bias && ar_hi <= cur_bias + 4 * cur_m)))
-                        proto_fail("read burst outside A, B and bias");
+                          (cur_q8 && cur_bias != 32'd0 && ar_lo >= cur_bias && ar_hi <= cur_bias + 4 * bias_words(0)) ||
+                          (cur_pf_on && cur_pf_addr != 32'd0 && ar_lo >= cur_pf_addr && ar_hi <= cur_pf_addr + cur_pf_m * cur_k4)))
+                        proto_fail("read burst outside A, B, bias and the prefetch tile");
                 end
                 r_active  = 1'b1;
                 r_addr    = ARADDR;
@@ -405,7 +426,8 @@ module NPU_tb;
                 end
                 RDATA = in_range(r_addr + 4 * r_idx) ? mem[widx(r_addr + 4 * r_idx)] : 32'hDEAD_BEEF;
                 RLAST = (r_idx == r_len - 1);
-                if (fault_rd_pos >= 0 && rd_beat_cnt == fault_rd_pos)
+                if ((fault_rd_pos >= 0 && rd_beat_cnt == fault_rd_pos) ||
+                    (fault_addr_on && r_addr + 4 * r_idx == fault_rd_addr))
                     RRESP = 2'b10;                                  // SLVERR
                 else
                     RRESP = in_range(r_addr + 4 * r_idx) ? 2'b00 : 2'b11;   // DECERR
@@ -454,9 +476,45 @@ module NPU_tb;
     // start 只拉一個 cycle，之後把 rs1/rs2/funct 改成亂數，確認 NPU 自己存下需要的值。
     // gap = done 之後多等幾個 cycle 再回來；gap >= 2 時順便確認沒有第二個 NPU_done。
     // funct7 只有 bit 0 有意義：funct3 = 0、1、2、4 用 f7，funct3 = 3、5、6、7 兩種都一樣，所以 bit 0 也給亂數。
-    // funct7[1] = 1 是 Opt 5 的 LN 指令（tb/ln_tb.v 測），這裡 funct3 = 0–6 一律給 0；funct3 = 7 不管 funct7 都是 READ_CNT。
+    // funct7[1] = 1 是 Opt 5 的 LN 指令（tb/ln_tb.v 測），funct7[2] = 1 是 v3 Opt E 的 softmax 指令（tb/sm_tb.v 測），
+    // 這裡 funct3 = 0–6 兩個 bit 都給 0；funct3 = 7 不管 funct7 都是 READ_CNT。
+    // funct7[3] = 1 是 v3 Opt G 的 SET_PF（cpu_pf 送），這裡也給 0。
     task cpu_op7;
         input         f7;
+        input  [ 3:0] f3;
+        input  [31:0] a;
+        input  [31:0] b;
+        output [31:0] result;
+        reg    [31:0] f7v;
+        begin
+            f7v = $random(seed);
+            if (f3[2:0] == 3'd0 || f3[2:0] == 3'd1 || f3[2:0] == 3'd2 || f3[2:0] == 3'd4)
+                f7v[0] = f7;
+            if (f3[2:0] != 3'd7) begin
+                f7v[1] = 1'b0;
+                f7v[2] = 1'b0;                 // v3 Opt E：bit 2 = 1 是 softmax 的指令
+                f7v[3] = 1'b0;
+            end
+            cpu_opx(f7v, f3, a, b, result);
+        end
+    endtask
+
+    // v3 Opt G：funct7[3] = 1 的指令，其他 bits 都給亂數（NPU 只看 bit 3）
+    task cpu_pf;
+        input  [ 3:0] f3;
+        input  [31:0] a;
+        input  [31:0] b;
+        output [31:0] result;
+        reg    [31:0] f7v;
+        begin
+            f7v    = $random(seed);
+            f7v[3] = 1'b1;
+            cpu_opx(f7v, f3, a, b, result);
+        end
+    endtask
+
+    task cpu_opx;
+        input  [31:0] f7v;
         input  [ 3:0] f3;
         input  [31:0] a;
         input  [31:0] b;
@@ -466,11 +524,7 @@ module NPU_tb;
         integer gap;
         begin
             funct3_i   = f3;
-            funct7_i   = $random(seed);
-            if (f3[2:0] == 3'd0 || f3[2:0] == 3'd1 || f3[2:0] == 3'd2 || f3[2:0] == 3'd4)
-                funct7_i[0] = f7;
-            if (f3[2:0] != 3'd7)
-                funct7_i[1] = 1'b0;
+            funct7_i   = f7v;
             rs1_i      = a;
             rs2_i      = b;
             NPU_start  = 1'b1;
@@ -489,7 +543,7 @@ module NPU_tb;
                 timeout = timeout + 1;
             end
             if (timeout >= 3000000) begin
-                $display("FAIL: funct7[0]=%0d funct3=%0d never returned NPU_done", f7, f3);
+                $display("FAIL: funct7=%h funct3=%0d never returned NPU_done", f7v, f3);
                 failures = failures + 1;
             end
             result = done_value;
@@ -497,7 +551,7 @@ module NPU_tb;
             gap = $unsigned($random(seed)) % 4;
             repeat (gap) @(negedge clk);
             if (gap >= 2 && done_cnt != before + 1) begin
-                $display("FAIL: funct7[0]=%0d funct3=%0d returned %0d NPU_done pulses", f7, f3, done_cnt - before);
+                $display("FAIL: funct7=%h funct3=%0d returned %0d NPU_done pulses", f7v, f3, done_cnt - before);
                 failures = failures + 1;
             end
             ops = ops + 1;
@@ -528,24 +582,51 @@ module NPU_tb;
     endtask
 
     // ---------------- phase cycle counters ----------------
-    // ref_cnt 是 tb 從 gemm_engine 的 state 自己數的：A_START/A_RUN（加上 BIAS_START/BIAS_RUN）、B_START/B_RUN、
-    // COMPUTE、C_START/C_RUN。
+    // ref_cnt 是 tb 從 gemm_engine 的 phase_o 自己數的（v3 之後 phase 由讀、算、寫的進度決定，定義見 gemm_engine.v），
+    // 確認 NPU.v 的 counter 和 READ_CNT 接對；phase 的定義由 check_cnts 的總和和 COMPUTE 檢查。
     reg [31:0] ref_cnt  [0:3];
     reg [31:0] cnt_pre  [0:3];
     reg [31:0] cnt_post [0:3];
     integer    tb_p;            // gemm_engine 的 P
-    integer    dot_lat;         // dot_array 從 valid_i 到 result_valid_o：4 + log2(P)/2
+    integer    dot_lat;         // dot_array 從 valid_i 到 result_valid_o：5 + log2(P)/2（v3 Opt C 多 1 個 cycle）
     integer    cnt_reads;
+    integer    n_pack_runs;     // v3 Opt C：一次算兩列的 RUN 數
 
     always @(posedge clk) begin
         if (rst_n) begin
-            case (dut.u_gemm_engine.state_r)
-                4'd1, 4'd2, 4'd9, 4'd10: ref_cnt[0] <= ref_cnt[0] + 32'd1;
-                4'd3, 4'd4: ref_cnt[1] <= ref_cnt[1] + 32'd1;
-                4'd5:       ref_cnt[2] <= ref_cnt[2] + 32'd1;
-                4'd6, 4'd7: ref_cnt[3] <= ref_cnt[3] + 32'd1;
-                default: ;
-            endcase
+            if (dut.u_gemm_engine.phase_o[0]) ref_cnt[0] <= ref_cnt[0] + 32'd1;
+            if (dut.u_gemm_engine.phase_o[1]) ref_cnt[1] <= ref_cnt[1] + 32'd1;
+            if (dut.u_gemm_engine.phase_o[2]) ref_cnt[2] <= ref_cnt[2] + 32'd1;
+            if (dut.u_gemm_engine.phase_o[3]) ref_cnt[3] <= ref_cnt[3] + 32'd1;
+            if (dut.u_gemm_engine.phase_o[0] + dut.u_gemm_engine.phase_o[1] +
+                dut.u_gemm_engine.phase_o[2] + dut.u_gemm_engine.phase_o[3] > 1) begin
+                $display("FAIL t=%0t: gemm_engine phase_o = %b", $time, dut.u_gemm_engine.phase_o);
+                failures = failures + 1;
+            end
+        end
+    end
+
+    // v3：讀、算、寫的順序（ld_n_r、cp_n_r、wr_n_r 是各自完成的 token 數，也是正在做的 token）
+    always @(posedge clk) begin
+        if (rst_n) begin
+            if (dut.u_gemm_engine.b_wr_en && dut.u_gemm_engine.cp_busy_r &&
+                dut.u_gemm_engine.ld_n_r == dut.u_gemm_engine.cp_n_r + 13'd2) begin
+                $display("FAIL t=%0t: B bank of token %0d overwritten while it is computed", $time, dut.u_gemm_engine.cp_n_r);
+                failures = failures + 1;
+            end
+            if ((|dut.u_gemm_engine.c_lane_we) && dut.u_gemm_engine.wr_busy_r &&
+                dut.u_gemm_engine.cp_n_r == dut.u_gemm_engine.wr_n_r + 13'd2) begin
+                $display("FAIL t=%0t: C bank of token %0d overwritten while it is written back", $time, dut.u_gemm_engine.wr_n_r);
+                failures = failures + 1;
+            end
+            if (dut.u_gemm_engine.issue && dut.u_gemm_engine.ld_n_r <= dut.u_gemm_engine.cp_n_r) begin
+                $display("FAIL t=%0t: token %0d computed before its B is loaded", $time, dut.u_gemm_engine.cp_n_r);
+                failures = failures + 1;
+            end
+            if (dut.u_gemm_engine.wr_busy_r && dut.u_gemm_engine.cp_n_r <= dut.u_gemm_engine.wr_n_r) begin
+                $display("FAIL t=%0t: token %0d written back before it is computed", $time, dut.u_gemm_engine.wr_n_r);
+                failures = failures + 1;
+            end
         end
     end
 
@@ -576,29 +657,41 @@ module NPU_tb;
     endtask
 
     // RUN 前後的差。PARAM_ERR：4 個都不變。其他：加起來 + RUN_OVH = latency。
-    // status 0：COMPUTE 剛好 N·(M·E + dot_lat + 2)（RUN_Q8 再加 RQ_LAT），其他 3 個不能少於理想的 beats 數。
+    // status 0：COMPUTE 剛好 N·(M·E + dot_lat + 2)（RUN_Q8 再加 RQ_LAT）；LOAD_A 不能少於 beats 數；
+    // v3 Opt C 的 pack（a_off = 0、b_off ≠ -128、K > P）：M 換成 ceil(M/2)，最後一組是兩列時第二個結果晚 1 個 cycle。
+    // LOAD_B、WRITE_C 在 v3 會和 COMPUTE 重疊，只檢查藏不掉的部分：第一個 token 的 B、最後一個 token 的寫回。
+    // bias 的 words：bias[m] 是 M 個，bias[n] 是 N 個
+    function integer bias_words;
+        input integer dummy;
+        begin
+            bias_words = (cur_bias_rs2 == 32'd1) ? cur_n : cur_m;
+        end
+    endfunction
+
     function integer bias_beats;
         input integer dummy;
         begin
-            bias_beats = (cur_q8 && cur_bias != 32'd0) ? cur_m : 0;
+            bias_beats = (cur_q8 && cur_bias != 32'd0) ? bias_words(0) : 0;
         end
     endfunction
 
     // WRITE_C 的 W beats：RUN 是 N·M；RUN_Q8 每個 token 寫 ceil(((C + n·ldc) mod 4 + M) / 4) 個 words
+    function integer row_beats;
+        input integer n;
+        reg [31:0] row;
+        begin
+            row       = cur_c + n * cur_ldc;
+            row_beats = cur_q8 ? (row[1:0] + cur_m + 3) / 4 : cur_m;
+        end
+    endfunction
+
     function integer wr_beats;
         input integer dummy;
         integer n;
-        reg [31:0] row;
         begin
-            if (cur_q8) begin
-                wr_beats = 0;
-                for (n = 0; n < cur_n; n = n + 1) begin
-                    row      = cur_c + n * cur_ldc;
-                    wr_beats = wr_beats + (row[1:0] + cur_m + 3) / 4;
-                end
-            end else begin
-                wr_beats = cur_n * cur_m;
-            end
+            wr_beats = 0;
+            for (n = 0; n < cur_n; n = n + 1)
+                wr_beats = wr_beats + row_beats(n);
         end
     endfunction
 
@@ -615,6 +708,9 @@ module NPU_tb;
         input integer lat;
         integer k4;
         integer e;
+        integer pk;
+        integer rows;
+        integer cp_exp;
         begin
             d_la = cnt_post[0] - cnt_pre[0];
             d_lb = cnt_post[1] - cnt_pre[1];
@@ -633,13 +729,18 @@ module NPU_tb;
                 end
                 if (status == 32'd0) begin
                     k4 = (k + 3) / 4 * 4;
-                    e  = (k + tb_p - 1) / tb_p;
-                    if (d_cp != n * (m * e + dot_lat + 2 + (cur_q8 ? RQ_LAT : 0))) begin
-                        $display("FAIL M=%0d K=%0d N=%0d q8=%0d: COMPUTE %0d cycles, expected %0d",
-                                 m, k, n, cur_q8, d_cp, n * (m * e + dot_lat + 2 + (cur_q8 ? RQ_LAT : 0)));
+                    e      = (k + tb_p - 1) / tb_p;
+                    pk     = (cur_ao == 0) && (cur_bo != -128) && (k > tb_p);
+                    rows   = pk ? (m + 1) / 2 : m;
+                    cp_exp = n * (rows * e + dot_lat + 2 + (cur_q8 ? RQ_LAT : 0) + ((pk && m % 2 == 0) ? 1 : 0));
+                    if (pk)
+                        n_pack_runs = n_pack_runs + 1;
+                    if (d_cp != cp_exp) begin
+                        $display("FAIL M=%0d K=%0d N=%0d q8=%0d pack=%0d: COMPUTE %0d cycles, expected %0d",
+                                 m, k, n, cur_q8, pk, d_cp, cp_exp);
                         failures = failures + 1;
                     end
-                    if (d_la < m * k4 / 4 + bias_beats(0) || d_lb < n * k4 / 4 || d_wc < wr_beats(0)) begin
+                    if (d_la < (run_hit ? 0 : m * k4 / 4) + bias_beats(0) || d_lb < k4 / 4 || d_wc < row_beats(n - 1)) begin
                         $display("FAIL M=%0d K=%0d N=%0d: LOAD_A %0d LOAD_B %0d WRITE_C %0d below the beat counts",
                                  m, k, n, d_la, d_lb, d_wc);
                         failures = failures + 1;
@@ -703,7 +804,7 @@ module NPU_tb;
         end
     endfunction
 
-    // A、B（RUN_Q8 有 bias 時再接 M 個 bias words），C 的範圍填 sentinel
+    // A、B（RUN_Q8 有 bias 時再接 M 或 N 個 bias words），C 的範圍填 sentinel
     task fill_operands;
         input [31:0] data_seed;
         integer i;
@@ -714,7 +815,7 @@ module NPU_tb;
         reg [31:0] wv;
         begin
             xs = data_seed;
-            for (i = 0; i < cur_m * cur_k4 / 4; i = i + 1) begin
+            for (i = 0; i < (keep_a ? 0 : cur_m * cur_k4 / 4); i = i + 1) begin
                 xs_byte(b0);
                 xs_byte(b1);
                 xs_byte(b2);
@@ -729,7 +830,7 @@ module NPU_tb;
                 mem[widx(cur_b) + i] = {b3, b2, b1, b0};
             end
             if (cur_q8 && cur_bias != 32'd0) begin
-                for (i = 0; i < cur_m; i = i + 1) begin
+                for (i = 0; i < bias_words(0); i = i + 1) begin
                     xs_word(wv);
                     mem[widx(cur_bias) + i] = $signed(wv) >>> cur_bias_sh;
                 end
@@ -801,9 +902,10 @@ module NPU_tb;
     endfunction
 
     function [31:0] bias_of;
+        input integer n;
         input integer m;
         begin
-            bias_of = (cur_bias != 32'd0) ? mem[widx(cur_bias) + m] : 32'd0;
+            bias_of = (cur_bias != 32'd0) ? mem[widx(cur_bias) + ((cur_bias_rs2 == 32'd1) ? n : m)] : 32'd0;
         end
     endfunction
 
@@ -845,7 +947,7 @@ module NPU_tb;
                     n = (o >= 0) ? o / cur_ldc : -1;
                     m = (o >= 0) ? o % cur_ldc : 0;
                     if (o >= 0 && o < c_bytes(0) && m < cur_m && n < rows_written) begin
-                        exp = from_file ? exp_c[n * cur_m + m][7:0] : ref_q8(ref_c(n, m), bias_of(m));
+                        exp = from_file ? exp_c[n * cur_m + m][7:0] : ref_q8(ref_c(n, m), bias_of(n, m));
                         if (got[8 * l +: 8] !== exp) begin
                             if (errs < 5)
                                 $display("FAIL q8 M=%0d K=%0d N=%0d ldc=%0d C=+%0d C[%0d][%0d]: got %0d expected %0d",
@@ -922,12 +1024,16 @@ module NPU_tb;
         output [31:0] status;
         integer order;
         integer nsets;
+        integer pf_pos;
         integer i;
         reg [31:0] r;
         begin
-            nsets = (cur_q8 || ($random(seed) & 3) == 0) ? 9 : 6;
-            order = $unsigned($random(seed)) % nsets;
+            nsets  = (cur_q8 || ($random(seed) & 3) == 0) ? 9 : 6;
+            order  = $unsigned($random(seed)) % nsets;
+            pf_pos = $unsigned($random(seed)) % (nsets + 1);   // v3 Opt G：SET_PF 插在第幾個 SET 前面
             for (i = 0; i < nsets; i = i + 1) begin
+                if (i == pf_pos)
+                    pf_ops;
                 case ((order + i) % nsets)
                     0: begin cpu_op(F3_SET_A,   a_addr, $random(seed), r); expect_eq("SET_A rd",   r, 0); end
                     1: begin cpu_op(F3_SET_B,   b_addr, $random(seed), r); expect_eq("SET_B rd",   r, 0); end
@@ -936,7 +1042,7 @@ module NPU_tb;
                     4: begin cpu_op(F3_SET_NL,  n, ldc,                r); expect_eq("SET_NL rd",  r, 0); end
                     5: begin cpu_op(F3_SET_OFS, ao, bo,                r); expect_eq("SET_OFS rd", r, 0); end
                     6: begin
-                        cpu_op7(1'b1, F3_SET_BIAS, cur_q8 ? cur_bias : $random(seed), $random(seed), r);
+                        cpu_op7(1'b1, F3_SET_BIAS, cur_q8 ? cur_bias : $random(seed), cur_q8 ? cur_bias_rs2 : $random(seed), r);
                         expect_eq("SET_BIAS rd", r, 0);
                     end
                     7: begin
@@ -949,6 +1055,10 @@ module NPU_tb;
                     end
                 endcase
             end
+            if (pf_pos == nsets)
+                pf_ops;
+            run_hit      = tb_have_v && (a_addr == tb_have_a) && (m == tb_have_m) && (k == tb_have_k);
+            run_pf_beats = (cur_pf_on && cur_pf_addr != 32'd0) ? cur_pf_m * ((k + 3) / 4) : 0;
             read_cnts(1'b0);
             rd_beat_cnt = 0;
             b_resp_cnt  = 0;
@@ -961,6 +1071,34 @@ module NPU_tb;
             runs = runs + 1;
             read_cnts(1'b1);
             check_cnts(m, k, n, status, run_lat);
+            if (status != 32'd2) begin
+                tb_have_v = (status == 32'd0) && cur_pf_on && (cur_pf_addr != 32'd0);
+                tb_have_a = cur_pf_addr;
+                tb_have_m = cur_pf_m;
+                tb_have_k = k;
+            end
+            cur_pf_on = 1'b0;                                   // SET_PF 只給這一筆 RUN
+        end
+    endtask
+
+    // v3 Opt G：cur_pf_on = 1 時送 SET_PF；1/4 的機率另外送一個 funct7[3] = 1、funct3 = 3–6 的指令（不做事、rd = 0），
+    // 或亂數的 SP_CAP（v3 Opt K，funct3 = 1：下一筆 RUN 的結果、beats、cycles 都不能變）。RUN_SP 由 sp_tb 測
+    task pf_ops;
+        reg [31:0] r;
+        reg [ 3:0] f3;
+        begin
+            if (cur_pf_on) begin
+                cpu_pf(4'd0, cur_pf_addr, cur_pf_m, r);
+                expect_eq("SET_PF rd", r, 0);
+            end
+            if (($random(seed) & 3) == 0) begin
+                f3 = 4'd2 + $unsigned($random(seed)) % 5;
+                if (f3 == 4'd2)
+                    cpu_pf(4'd1, ($random(seed) & 1) ? 1 + ($unsigned($random(seed)) % 8) : $random(seed), $random(seed), r);
+                else
+                    cpu_pf(f3, $random(seed), $random(seed), r);
+                expect_eq("funct7[3] funct3 1, 3-6 rd", r, 0);
+            end
         end
     endtask
 
@@ -989,19 +1127,22 @@ module NPU_tb;
     endtask
 
     // 一次正常的 RUN（cur_* 已設定、資料已填好）：status 0、beats 數、C bit-exact、其他 words 沒被動。
+    // v3 Opt G：A 在另一個 bank 時不讀 A；有 prefetch 時多讀 prefetch 的 tile
     task run_and_check;
         input from_file;
         reg [31:0] st;
         integer w0;
+        integer exp_rd;
         begin
             w0         = w_count;
             addr_check = 1'b1;
             issue_run(cur_a, cur_b, cur_c, cur_m, cur_k, cur_n, cur_ldc, cur_ao, cur_bo, st);
             addr_check = 1'b0;
             expect_eq(cur_q8 ? "RUN_Q8 status" : "RUN status", st, 0);
-            if (rd_beat_cnt != (cur_m + cur_n) * cur_k4 / 4 + bias_beats(0)) begin
-                $display("FAIL M=%0d K=%0d N=%0d q8=%0d: read %0d beats, expected %0d",
-                         cur_m, cur_k, cur_n, cur_q8, rd_beat_cnt, (cur_m + cur_n) * cur_k4 / 4 + bias_beats(0));
+            exp_rd = ((run_hit ? 0 : cur_m) + cur_n) * cur_k4 / 4 + bias_beats(0) + run_pf_beats;
+            if (rd_beat_cnt != exp_rd) begin
+                $display("FAIL M=%0d K=%0d N=%0d q8=%0d hit=%0d prefetch=%0d: read %0d beats, expected %0d",
+                         cur_m, cur_k, cur_n, cur_q8, run_hit, run_pf_beats, rd_beat_cnt, exp_rd);
                 failures = failures + 1;
             end
             if (w_count - w0 != wr_beats(0)) begin
@@ -1040,9 +1181,10 @@ module NPU_tb;
         input [15:0] lo;
         input [15:0] hi;
         begin
-            cur_q8      = 1'b1;
-            cur_bias    = bias_on ? BIAS_AREA : 32'd0;
-            cur_bias_sh = $unsigned($random(seed)) % 32;
+            cur_q8       = 1'b1;
+            cur_bias     = bias_on ? BIAS_AREA : 32'd0;
+            cur_bias_sh  = $unsigned($random(seed)) % 32;
+            cur_bias_rs2 = 32'd0;
             cur_mult    = mult;
             cur_shift   = shift;
             cur_qofs    = ofs;
@@ -1139,7 +1281,7 @@ module NPU_tb;
         end
     endtask
 
-    // 隨機的合法 shape：M·K4 ≤ 65536，N ≤ 4，ldc 多半接近 M，偶爾 4096
+    // 隨機的合法 shape：M·ceil(K/128) ≤ 1024，N ≤ 4，ldc 多半接近 M，偶爾 4096
     integer rm;
     integer rk;
     integer rn;
@@ -1150,7 +1292,7 @@ module NPU_tb;
         integer kmax;
         begin
             rm   = ($unsigned($random(seed)) % 256) + 1;
-            kmax = 65536 / rm / 4 * 4;
+            kmax = 1024 / rm * 128;
             if (kmax > 2048)
                 kmax = 2048;
             rk   = ($unsigned($random(seed)) % kmax) + 1;
@@ -1221,8 +1363,9 @@ module NPU_tb;
                         code = $fscanf(fd, "%h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h\n",
                                        v_m, v_k, v_n, v_ldc, v_ao, v_bo, v_alo, v_blo, v_clo, v_seed, v_status,
                                        v_bon, v_bilo, v_bsh, v_mult, v_shift, v_qofs, v_act);
-                        cur_q8      = 1'b1;
-                        cur_bias_sh = v_bsh;
+                        cur_q8       = 1'b1;
+                        cur_bias_sh  = v_bsh;
+                        cur_bias_rs2 = 32'd0;
                         cur_mult    = v_mult;
                         cur_shift   = v_shift;
                         cur_qofs    = v_qofs;
@@ -1278,6 +1421,73 @@ module NPU_tb;
     reg [31:0] st;
     reg [31:0] r;
 
+    // v3 Opt G：PF_AREA 裡 4 個 tile 的 M（K 一樣），tile j 在 PF_AREA + j·128 KB
+    integer    pf_k;
+    integer    pf_k4;
+    integer    pf_e;
+    integer    pf_ms [0:3];
+    integer    pf_steps;
+    integer    pf_cur;
+    integer    pf_next;
+    integer    pf_hits;
+    integer    j;
+
+    function [31:0] tile_addr;
+        input integer idx;
+        begin
+            tile_addr = PF_AREA + idx * 32'h0002_0000;
+        end
+    endfunction
+
+    // 一個 tile 的 A：rows 列、每列 k4 bytes，xorshift 亂數
+    task fill_tile;
+        input [31:0]  addr;
+        input integer rows_n;
+        input integer k4;
+        input [31:0]  data_seed;
+        integer w;
+        reg [31:0] wv;
+        begin
+            xs = data_seed;
+            for (w = 0; w < rows_n * k4 / 4; w = w + 1) begin
+                xs_word(wv);
+                mem[widx(addr) + w] = wv;
+            end
+        end
+    endtask
+
+    // tile idx 當這次的 A（資料已經在 memory），換 B、bias、C 的 sentinel 再 RUN；
+    // pf_idx ≥ 0 時同時 prefetch tile pf_idx。cur_q8 和 requantize 參數由呼叫的人設。
+    task tile_run;
+        input integer idx;
+        input integer pf_idx;
+        input integer n;
+        input integer ldc_extra;
+        input integer ao;
+        input integer bo;
+        begin
+            set_shape(tile_addr(idx), B_AREA, C_AREA, pf_ms[idx], pf_k, n, pf_ms[idx] + ldc_extra, ao, bo);
+            keep_a = 1'b1;
+            fill_operands($random(seed));
+            keep_a = 1'b0;
+            cur_pf_on   = (pf_idx >= 0);
+            cur_pf_addr = (pf_idx >= 0) ? tile_addr(pf_idx) : 32'd0;
+            cur_pf_m    = (pf_idx >= 0) ? pf_ms[pf_idx] : 0;
+            run_and_check(1'b0);
+        end
+    endtask
+
+    task expect_hit;
+        input [8*40-1:0] what;
+        input            exp;
+        begin
+            if (run_hit !== exp) begin
+                $display("FAIL %0s: tb expects hit = %0d", what, exp);
+                failures = failures + 1;
+            end
+        end
+    endtask
+
     initial begin
         clk            = 1'b0;
         rst_n          = 1'b0;
@@ -1313,6 +1523,18 @@ module NPU_tb;
         stall_mode     = 0;
         fault_rd_pos   = -1;
         fault_wr_burst = -1;
+        fault_addr_on  = 1'b0;
+        fault_rd_addr  = 32'd0;
+        cur_pf_on      = 1'b0;
+        cur_pf_addr    = 32'd0;
+        cur_pf_m       = 32'd0;
+        tb_have_v      = 1'b0;
+        tb_have_a      = 32'd0;
+        tb_have_m      = 32'd0;
+        tb_have_k      = 32'd0;
+        run_hit        = 1'b0;
+        run_pf_beats   = 0;
+        keep_a         = 1'b0;
         rd_beat_cnt    = 0;
         b_resp_cnt     = 0;
         ar_count       = 0;
@@ -1334,6 +1556,7 @@ module NPU_tb;
         cur_q8         = 1'b0;
         cur_bias       = 32'd0;
         cur_bias_sh    = 0;
+        cur_bias_rs2   = 32'd0;
         cur_mult       = 32'd0;
         cur_shift      = 32'd0;
         cur_qofs       = 32'd0;
@@ -1341,6 +1564,7 @@ module NPU_tb;
         w_strb_hold    = 4'd0;
         done_t         = 0;
         cnt_reads      = 0;
+        n_pack_runs    = 0;
         for (i = 0; i < 4; i = i + 1)
             ref_cnt[i] = 32'd0;
         for (i = 0; i < MEM_WORDS; i = i + 1)
@@ -1351,7 +1575,7 @@ module NPU_tb;
         @(negedge clk);
 
         tb_p    = dut.u_gemm_engine.P;
-        dot_lat = 4 + $clog2(tb_p) / 2;
+        dot_lat = 5 + $clog2(tb_p) / 2;
         $display("NOTE: gemm_engine P = %0d, dot_array latency %0d", tb_p, dot_lat);
 
         // 0. reset 之後 4 個 counter 都是 0
@@ -1368,9 +1592,14 @@ module NPU_tb;
         good_run(A_AREA, B_AREA, C_AREA, 6, 33, 3, 6, 128, 128);
         good_run(A_AREA, B_AREA, C_AREA, 2, 95, 2, 9, -128, -128);
 
-        // 2. 邊界：M·K4 剛好 65536、A buffer 最壞的排法、M = 256、K = 2048、ldc = 4096、跨 4 KiB
+        // 2. 邊界：M·ceil(K/128) 剛好 1024（v3 Opt D）、A buffer 最壞的排法、M = 256、K = 2048、ldc = 4096、跨 4 KiB
         good_run(A_AREA - 32'h10, B_AREA - 32'h10, C_AREA - 32'h10, 256, 256, 2, 256, -128, 128);
         good_run(A_AREA, B_AREA, C_AREA, 32, 2048, 2, 32, 128, -128);
+        good_run(A_AREA, B_AREA, C_AREA, 64, 2048, 2, 64, 128, -128);
+        good_run(A_AREA, B_AREA, C_AREA, 64, 2048, 3, 64, 0, 7);           // pack，1024 個 entries 全用到
+        good_run(A_AREA - 32'h4, B_AREA, C_AREA, 256, 512, 2, 256, 0, -127);
+        good_run(A_AREA, B_AREA, C_AREA, 204, 513, 2, 204, 0, 3);          // 每列 5 個 entries，1020 個
+        good_run(A_AREA, B_AREA, C_AREA, 255, 384, 2, 255, 0, 128);        // M 是奇數，765 個
         good_run(A_AREA, B_AREA, C_AREA, 252, 257, 2, 252, 7, -3);
         good_run(A_AREA - 32'h4, B_AREA - 32'h4, C_AREA - 32'h4, 1, 2048, 3, 1, -128, -128);
         good_run(A_AREA, B_AREA, C_AREA, 256, 1, 3, 4096, 128, 128);
@@ -1383,6 +1612,20 @@ module NPU_tb;
             good_run(rand_addr(A_AREA), rand_addr(B_AREA), rand_addr(C_AREA), rm, rk, rn, rldc, rao, rbo);
         end
 
+        // 3b. v3 的重疊：算比讀 B 短很多（等 B）、寫回比算長（stall 時等 C bank）、和 BERT FC 一樣的比例；
+        //     N = 5、6 讓兩個 bank 各輪到好幾次。RUN 和 RUN_Q8 都跑，全速與隨機 stall。
+        for (i = 0; i < 4; i = i + 1) begin
+            stall_mode = i % 2;
+            good_run(A_AREA, B_AREA, C_AREA, 1, 2048, 5, 1, 3, -7);
+            good_run(A_AREA, B_AREA, C_AREA, 256, 4, 5, 256, -5, 9);
+            good_run(A_AREA, B_AREA, C_AREA, 64, 512, 6, 64, -128, 128);
+            q8_params(1'b1, 32'h4000_0000, -7, 5, -128, 127);
+            good_q8(C_AREA + 1, 1, 2048, 5, 3, 3, -7);
+            good_q8(C_AREA + 3, 255, 3, 5, 257, -5, 9);
+            good_q8(C_AREA + 2, 64, 512, 6, 64, -128, 128);
+            cur_q8 = 1'b0;
+        end
+
         // 4. C model 的測資：bit-exact 的 C 和 status 2 的判斷
         if ($value$plusargs("vectors=%s", vec_path))
             run_vectors;
@@ -1391,7 +1634,9 @@ module NPU_tb;
 
         // 5. 參數不合法（tb 自己再測幾個 C model 測資沒有的組合）
         stall_mode = 0;
-        bad_param_run(A_AREA, B_AREA, C_AREA, 64, 1025, 1, 64, 0, 0, 2);       // M·K4 = 65792
+        bad_param_run(A_AREA, B_AREA, C_AREA, 129, 1024, 1, 129, 0, 0, 2);     // M·ceil(K/128) = 1032
+        bad_param_run(A_AREA, B_AREA, C_AREA, 205, 513, 1, 205, 0, 0, 2);      // 1025，M·K4 = 105780 沒超過 128 KB
+        bad_param_run(A_AREA, B_AREA, C_AREA, 65, 2048, 1, 65, 0, 0, 2);       // 1040
         bad_param_run(A_AREA, B_AREA, C_AREA, 8, 4, 1, 32'h8000_0000, 0, 0, 2);
         bad_param_run(A_AREA, B_AREA, C_AREA, 8, 4, 32'hFFFF_FFFF, 8, 0, 0, 2);
         bad_param_run(A_AREA, B_AREA, C_AREA, 8, 4, 1, 8, 32'hFFFF_FF7F, 0, 2); // -129
@@ -1408,19 +1653,20 @@ module NPU_tb;
                 0: begin fault_rd_pos = 0;   rows = 0; end      // LOAD_A 第一個 beat
                 1: begin fault_rd_pos = 599; rows = 0; end      // LOAD_A 最後一個 beat
                 2: begin fault_rd_pos = 600; rows = 0; end      // token 0 的 B 第一個 beat
-                3: begin fault_rd_pos = 644; rows = 2; end      // token 2 的 B 最後一個 beat
-                4: begin fault_wr_burst = 0; rows = 1; end      // token 0 的 BRESP
+                3: begin fault_rd_pos = 644; rows = 1; end      // token 2 的 B 最後一個 beat（token 0 算完才讀，這時 token 0 在寫）
+                4: begin fault_wr_burst = 0; rows = 1; end      // token 0 的 BRESP（這時 token 1 在算、token 2 在讀）
                 default: begin fault_wr_burst = 2; rows = 3; end // 最後一個 token 的 BRESP
             endcase
             ar0 = ar_count;
             aw0 = aw_count;
             issue_run(cur_a, cur_b, cur_c, cur_m, cur_k, cur_n, cur_ldc, cur_ao, cur_bo, st);
             expect_eq("RUN status with AXI error", st, 1);
-            if (aw_count - aw0 != rows) begin
+            // case 3：出錯前 token 1 也可能已經算完開始寫（看讀 B 的 latency），所以允許多一個 token
+            if (aw_count - aw0 < rows || aw_count - aw0 > rows + (t == 3 ? 1 : 0)) begin
                 $display("FAIL: AXI error case %0d issued %0d AW, expected %0d", t, aw_count - aw0, rows);
                 failures = failures + 1;
             end
-            check_c(rows, 1'b0);
+            check_c(aw_count - aw0, 1'b0);
             fault_rd_pos   = -1;
             fault_wr_burst = -1;
             run_and_check(1'b0);                                // 錯誤之後下一次 RUN 要正常
@@ -1483,7 +1729,7 @@ module NPU_tb;
                     ($unsigned($random(seed)) % 7) - 3, ($unsigned($random(seed)) % 7) - 3);
         end
 
-        // 邊界：從 byte 3 開始的 M = 256（65 words、C buffer 的 byte 位置到 258）、M·K4 = 65536、
+        // 邊界：從 byte 3 開始的 M = 256（65 words、C buffer 的 byte 位置到 258）、M·ceil(K/128) = 1024、
         //       A buffer 最壞的排法、K = 2048、ldc = 4096、一列跨 4 KiB、ldc = 1
         stall_mode = 0;
         q8_params(1'b1, 32'h7FFF_FFFF, -9, -7, -128, 127);
@@ -1494,6 +1740,8 @@ module NPU_tb;
         good_q8(C_AREA + 1, 252, 257, 2, 252, 1, 1);
         q8_params(1'b1, 32'h5555_5555, -13, 3, -128, 127);
         good_q8(C_AREA + 2, 32, 2048, 2, 32, 1, -1);
+        good_q8(C_AREA + 1, 64, 2048, 2, 64, 0, -3);
+        good_q8(C_AREA + 3, 256, 512, 2, 256, 0, 5);
         q8_params(1'b1, 32'h7FFF_FFFF, -7, 0, -128, 127);
         good_q8(C_AREA + 2, 256, 1, 3, 4096, 3, 3);
         stall_mode = 1;
@@ -1523,6 +1771,50 @@ module NPU_tb;
             cur_bias_sh = 0;
             good_q8(C_AREA + i, 17, 64, 2, 19, 128, 128);
         end
+
+        // 10b. v3 Opt F：bias[n]（SET_BIAS rs2 = 1）。BERT 的 V FC 換成 A = token、B = 權重列（輸出 V^T，
+        //      列和列差 128 bytes，pack），小尺寸、N = 512、bias 跨 4 KiB，全速與隨機 stall
+        stall_mode = 0;
+        q8_params(1'b1, 32'h5555_5555, -13, 3, -128, 127);
+        cur_bias_rs2 = 32'd1;
+        good_q8(C_AREA, 125, 512, 512, 128, 0, 0);
+        for (i = 0; i < 16; i = i + 1) begin
+            stall_mode = i % 2;
+            rk = ($unsigned($random(seed)) % 300) + 1;
+            rm = ($unsigned($random(seed)) % 20) + 1;
+            random_q8(rk);
+            q8_params(i % 4 != 3, cur_mult, cur_shift, cur_qofs, cur_act[15:0], cur_act[31:16]);
+            cur_bias_rs2 = 32'd1;
+            if (i % 2 == 1)
+                cur_bias = BIAS_AREA + 32'h0F00 + 4 * ($unsigned($random(seed)) % 64);
+            good_q8(C_AREA + (i % 4), rm, rk, (i % 5 == 0) ? 512 - i : ($unsigned($random(seed)) % 9) + 1,
+                    rm + ($unsigned($random(seed)) % 4), (i % 3 == 0) ? 0 : ($unsigned($random(seed)) % 7) - 3,
+                    ($unsigned($random(seed)) % 7) - 3);
+        end
+        stall_mode = 1;
+        q8_params(1'b1, 32'h7FFF_FFFF, -7, 0, -128, 127);
+        cur_bias_rs2 = 32'd1;
+        good_q8(C_AREA + 1, 1, 4, 512, 1, 0, 0);
+        stall_mode = 0;
+        // rs2 不是 0、1，或 bias[n] 時 N > 512：status 2（有沒有 bias 都檢查）
+        q8_params(1'b1, 32'h4000_0000, -8, 0, -128, 127);
+        cur_bias_rs2 = 32'd1;
+        bad_param_run(A_AREA, B_AREA, C_AREA + 1, 8, 4, 513, 9, 0, 0, 2);
+        q8_params(1'b0, 32'h4000_0000, -8, 0, -128, 127);
+        cur_bias_rs2 = 32'd1;
+        bad_param_run(A_AREA, B_AREA, C_AREA + 1, 8, 4, 513, 9, 0, 0, 2);
+        q8_params(1'b1, 32'h4000_0000, -8, 0, -128, 127);
+        cur_bias_rs2 = 32'd2;
+        bad_param_run(A_AREA, B_AREA, C_AREA + 1, 8, 4, 2, 9, 0, 0, 2);
+        cur_bias_rs2 = 32'h8000_0001;
+        bad_param_run(A_AREA, B_AREA, C_AREA + 1, 8, 4, 2, 9, 0, 0, 2);
+        q8_params(1'b0, 32'h4000_0000, -8, 0, -128, 127);
+        cur_bias_rs2 = 32'd3;
+        bad_param_run(A_AREA, B_AREA, C_AREA + 1, 8, 4, 2, 9, 0, 0, 2);
+        q8_params(1'b1, 32'h4000_0000, -8, 0, -128, 127);
+        cur_bias_rs2 = 32'd0;
+        good_q8(C_AREA + 2, 8, 4, 600, 9, 0, 0);                      // bias[m] 時 N 可以 > 512
+        q8_params(1'b0, 32'h4000_0000, -8, 0, -128, 127);
 
         // 11. 隨機尺寸、隨機位址（C 任何 byte、bias 常常跨 4 KiB），RUN_Q8 和 RUN 交錯
         for (i = 0; i < 60; i = i + 1) begin
@@ -1584,18 +1876,18 @@ module NPU_tb;
                 0: begin fault_rd_pos = 0;   rows = 0; end      // bias 第一個 beat
                 1: begin fault_rd_pos = 39;  rows = 0; end      // bias 最後一個 beat
                 2: begin fault_rd_pos = 40;  rows = 0; end      // LOAD_A 第一個 beat
-                3: begin fault_rd_pos = 684; rows = 2; end      // token 2 的 B 最後一個 beat
+                3: begin fault_rd_pos = 684; rows = 1; end      // token 2 的 B 最後一個 beat
                 4: begin fault_wr_burst = 0; rows = 1; end      // token 0 的 BRESP
                 default: begin fault_wr_burst = 2; rows = 3; end // 最後一個 token 的 BRESP
             endcase
             aw0 = aw_count;
             issue_run(cur_a, cur_b, cur_c, cur_m, cur_k, cur_n, cur_ldc, cur_ao, cur_bo, st);
             expect_eq("RUN_Q8 status with AXI error", st, 1);
-            if (aw_count - aw0 != rows) begin
+            if (aw_count - aw0 < rows || aw_count - aw0 > rows + (t == 3 ? 1 : 0)) begin
                 $display("FAIL: RUN_Q8 AXI error case %0d issued %0d AW, expected %0d", t, aw_count - aw0, rows);
                 failures = failures + 1;
             end
-            check_c(rows, 1'b0);
+            check_c(aw_count - aw0, 1'b0);
             fault_rd_pos   = -1;
             fault_wr_burst = -1;
             run_and_check(1'b0);                                // 錯誤之後下一次 RUN_Q8 要正常
@@ -1634,9 +1926,158 @@ module NPU_tb;
         for (i = 0; i < 4; i = i + 1)
             good_run(A_AREA, B_AREA, C_AREA, 13, 37, 3, 20, -9, 11);
 
+        // 15. v3 Opt G：SET_PF 和 A prefetch。讀的 beats 數由 tb 自己記的另一個 bank 決定（run_and_check 檢查），
+        //     hit 時 C 只能從 prefetch 進來的 A 算出來。
+        //   a) 4 個 tile（K 一樣、M 隨機），隨機挑一串 RUN，每次 prefetch 下一個（可以是同一個 tile）：
+        //      第二個以後都 hit；K = 2048 時有一個 tile 是 M·ceil(K/128) = 1024；RUN、RUN_Q8（有時有 bias）交錯，
+        //      pack 和不 pack 都有，N = 1 的 RUN 幾乎沒有時間 prefetch，一半有 AXI stall
+        pf_hits = 0;
+        for (t = 0; t < 12; t = t + 1) begin
+            stall_mode = t % 2;
+            pf_k  = (t == 0) ? 2048 : (t == 1) ? 128 : (t == 2) ? 129 : ($unsigned($random(seed)) % 2048) + 1;
+            pf_k4 = (pf_k + 3) / 4 * 4;
+            pf_e  = (pf_k + 127) / 128;
+            for (j = 0; j < 4; j = j + 1) begin
+                rows      = (1024 / pf_e > 256) ? 256 : 1024 / pf_e;
+                pf_ms[j]  = (j == 1) ? rows : ($unsigned($random(seed)) % rows) + 1;
+                fill_tile(tile_addr(j), pf_ms[j], pf_k4, $random(seed));
+            end
+            pf_steps = 3 + $unsigned($random(seed)) % 4;
+            pf_cur   = $unsigned($random(seed)) % 4;
+            for (i = 0; i < pf_steps; i = i + 1) begin
+                pf_next = (i + 1 < pf_steps) ? $unsigned($random(seed)) % 4 : -1;
+                if (($random(seed) & 1) == 0) begin
+                    cur_q8 = 1'b0;
+                end else begin
+                    random_q8(pf_k);
+                end
+                if (($random(seed) & 1) == 0)
+                    tile_run(pf_cur, pf_next, (t == 3) ? 1 : 1 + $unsigned($random(seed)) % 6,
+                             $unsigned($random(seed)) % 4, 0, ($unsigned($random(seed)) % 256) - 127);
+                else
+                    tile_run(pf_cur, pf_next, (t == 3) ? 1 : 1 + $unsigned($random(seed)) % 6,
+                             $unsigned($random(seed)) % 4, ($unsigned($random(seed)) % 257) - 128,
+                             ($unsigned($random(seed)) % 257) - 128);
+                expect_hit("prefetch chain", i > 0);
+                if (run_hit)
+                    pf_hits = pf_hits + 1;
+                pf_cur = pf_next;
+            end
+        end
+        cur_q8 = 1'b0;
+
+        //   b) prefetch 的 tile 和下一筆 RUN 的 A 不一樣（M、K、address 其中一個不同）：照原本讀 A；
+        //      這筆 RUN 也把記錄清掉，所以之後改了那個 tile 的內容再用它，C 要是新的值
+        stall_mode = 0;
+        pf_k  = 200;
+        pf_k4 = 200;
+        for (t = 0; t < 4; t = t + 1) begin
+            pf_ms[0] = 30;
+            pf_ms[1] = 30;
+            fill_tile(tile_addr(0), 30, pf_k4, $random(seed));
+            fill_tile(tile_addr(1), 30, pf_k4, $random(seed));
+            tile_run(0, 1, 3, 2, -3, 7);
+            case (t)
+                0: begin                                        // M 不同
+                    pf_ms[1] = 29;
+                    tile_run(1, -1, 3, 2, -3, 7);
+                    pf_ms[1] = 30;
+                end
+                1: begin                                        // K 不同（address、M 一樣）
+                    pf_k  = 196;
+                    pf_k4 = 196;
+                    tile_run(1, -1, 3, 2, -3, 7);
+                    pf_k  = 200;
+                    pf_k4 = 200;
+                end
+                2: begin                                        // address 不同
+                    set_shape(tile_addr(1) + 200, B_AREA, C_AREA, 30, 200, 3, 32, -3, 7);
+                    keep_a = 1'b1;
+                    fill_operands($random(seed));
+                    keep_a = 1'b0;
+                    run_and_check(1'b0);
+                end
+                default: begin                                  // 對照：一樣就 hit
+                    tile_run(1, -1, 3, 2, -3, 7);
+                    expect_hit("prefetch same tile", 1'b1);
+                end
+            endcase
+            if (t < 3) begin
+                expect_hit("prefetch mismatch", 1'b0);
+                fill_tile(tile_addr(1), 30, pf_k4, $random(seed));
+                tile_run(1, -1, 3, 2, -3, 7);
+                expect_hit("prefetch record cleared", 1'b0);
+            end
+        end
+
+        //   c) 參數不合法的 RUN（status 2）不動記錄，但 SET_PF 被它用掉：
+        //      之後的 RUN 還是 hit，而且沒有再 prefetch（run_and_check 檢查讀的 beats 和 address）
+        tile_run(0, 1, 2, 0, 0, 5);
+        cur_pf_on   = 1'b1;
+        cur_pf_addr = tile_addr(2);
+        cur_pf_m    = 30;
+        bad_param_run(A_AREA, B_AREA, C_AREA, 8, 0, 1, 8, 0, 0, 2);        // K = 0
+        tile_run(1, -1, 2, 0, 0, 5);
+        expect_hit("prefetch kept across PARAM_ERR", 1'b1);
+
+        //      prefetch 的參數不合法：status 2、沒有 AXI；rs1 = 0 時不看 rs2
+        for (t = 0; t < 7; t = t + 1) begin
+            cur_pf_on = 1'b1;
+            case (t)
+                0: begin cur_pf_addr = tile_addr(2);     cur_pf_m = 0;            end
+                1: begin cur_pf_addr = tile_addr(2);     cur_pf_m = 257;          end
+                2: begin cur_pf_addr = tile_addr(2) + 1; cur_pf_m = 8;            end
+                3: begin cur_pf_addr = tile_addr(2) + 2; cur_pf_m = 8;            end
+                4: begin cur_pf_addr = tile_addr(2);     cur_pf_m = 65;           end   // 65·16 > 1024
+                5: begin cur_pf_addr = tile_addr(2);     cur_pf_m = 32'h8000_0001; end
+                default: begin cur_pf_addr = 32'hFFFF_FFFF; cur_pf_m = 1;          end
+            endcase
+            bad_param_run(A_AREA, B_AREA, C_AREA, 8, (t == 4) ? 2048 : 4, 1, 8, 0, 0, 2);
+        end
+        cur_pf_on   = 1'b1;                                     // rs1 = 0：不 prefetch，rs2 不管
+        cur_pf_addr = 32'd0;
+        cur_pf_m    = 32'hFFFF_FFFF;
+        good_run(A_AREA, B_AREA, C_AREA, 13, 37, 3, 20, -9, 11);
+        expect_eq("tb prefetch record after rs1 = 0", tb_have_v, 0);
+        cur_pf_on   = 1'b1;                                     // 剛好 M·ceil(K/128) = 1024 的 prefetch（K = 2048、M = 64）
+        cur_pf_addr = tile_addr(2);
+        cur_pf_m    = 64;
+        good_run(A_AREA, B_AREA, C_AREA, 3, 2048, 2, 3, 0, 9);
+        expect_eq("tb prefetch record after M·E = 1024", tb_have_v, 1);
+
+        //   d) AXI 錯誤：prefetch 讀到 SLVERR（tile 的第一個、中間、最後一個 beat），或最後一個 token 的 BRESP 錯：
+        //      status 1、寫出去的 token 是對的；之後同一個 tile 不能 hit
+        for (t = 0; t < 8; t = t + 1) begin
+            stall_mode = t % 2;
+            pf_k     = 60;
+            pf_k4    = 60;
+            pf_ms[1] = 40;
+            fill_tile(tile_addr(1), 40, 60, $random(seed));
+            set_shape(A_AREA, B_AREA, C_AREA + 32'h1000, 40, 60, 3, 48, -128, 5);
+            fill_operands($random(seed));
+            cur_pf_on   = 1'b1;
+            cur_pf_addr = tile_addr(1);
+            cur_pf_m    = 40;
+            case (t / 2)
+                0: begin fault_addr_on = 1'b1; fault_rd_addr = tile_addr(1);              end
+                1: begin fault_addr_on = 1'b1; fault_rd_addr = tile_addr(1) + 4 * 300;    end
+                2: begin fault_addr_on = 1'b1; fault_rd_addr = tile_addr(1) + 4 * 599;    end
+                default: fault_wr_burst = 2;
+            endcase
+            ar0 = ar_count;
+            aw0 = aw_count;
+            issue_run(cur_a, cur_b, cur_c, cur_m, cur_k, cur_n, cur_ldc, cur_ao, cur_bo, st);
+            expect_eq("RUN status with a prefetch AXI error", st, 1);
+            check_c(aw_count - aw0, 1'b0);
+            fault_addr_on  = 1'b0;
+            fault_wr_burst = -1;
+            tile_run(1, -1, 3, 8, -128, 5);
+            expect_hit("after a prefetch AXI error", 1'b0);
+        end
+
         if (failures == 0)
-            $display("PASS (%0d RUNs incl. %0d + %0d RUN and %0d + %0d RUN_Q8 C model cases, %0d CUSTOM-0 instructions incl. %0d READ_CNT, %0d AR / %0d AW bursts)",
-                     runs, vec_ok, vec_bad, vec8_ok, vec8_bad, ops, cnt_reads, ar_count, aw_count);
+            $display("PASS (%0d RUNs incl. %0d + %0d RUN and %0d + %0d RUN_Q8 C model cases, %0d of them packed, %0d prefetch hits, %0d CUSTOM-0 instructions incl. %0d READ_CNT, %0d AR / %0d AW bursts)",
+                     runs, vec_ok, vec_bad, vec8_ok, vec8_bad, n_pack_runs, pf_hits, ops, cnt_reads, ar_count, aw_count);
         else
             $display("FAIL: %0d errors in %0d RUNs", failures, runs);
 

@@ -6,8 +6,11 @@
 // 輸出格式（數字都是 hex）：
 //   LN rows cols flags in1_lo in2_lo out_lo gamma_lo beta_lo seed status
 //   Q 63 個量化參數（LN_SET 的 rs2 原值，op 0–6 在外層，field 0–8 在內層）
+//   MQ 8 個 words（v3 Opt I：LN_SET idx 8–15 的值）
 //   status = 0 時接著：
-//     rows 行 mean rs（LN_SET_MEAN、LN_SET_RS 的值，int8 的 bytes）
+//     rows 行 mean rs q1 q2（mean、rs 是 int8 的 bytes：MEAN 在 pass 1 之後的值、LN_SET_RS 的值；
+//       q1、q2 是 pass 1、pass 2 之後 LN_RD_Q 的值，FLAGS bit 1、bit 2 沒開時是 0。
+//       FLAGS bit 1 開著時 tb 只對 q1 的 OK = 0 的列送 LN_SET_MEAN，其他列的 MEAN 是 NPU 寫的）
 //     rows 行 pass 1 的 S[r]
 //     rows 行 pass 2 的 S[r]
 //     rows·cols/4 行 out 的 words
@@ -101,11 +104,14 @@ struct Case {
   uint32_t lo[5];       // in1、in2、out、gamma、beta
   Cfg      cfg;
   bool     rand_means;  // 0：mean 照 pass 1 的 S 算（像 CPU），1：隨機
+  uint32_t mq[8];       // v3 Opt I：LN_SET idx 8–15
 };
 
 static FILE*    out;
 static uint32_t case_no = 0;
 static int      n_ok = 0, n_bad = 0;
+static int      n_mq = 0;                   // v3 Opt I：開了量化器的 case
+static long     n_mq_rows = 0, n_mq_not_ok = 0;
 
 // word aligned 的 buffer，前後各多 4 words，lo 加在起點
 struct Buf {
@@ -136,13 +142,20 @@ static void emit(const Case& c) {
   npu_ln_set(NPU_LN_FLAGS, (int32_t)c.flags);
   for (int op = 0; op < NPU_LN_NUM_OPS; ++op)
     for (int f = 0; f < NPU_LN_NUM_FIELDS; ++f) npu_ln_set(NPU_LN_Q(op, f), c.cfg.q[op][f]);
+  for (int i = 0; i < 8; ++i) npu_ln_set(NPU_LN_MQ_K_LO(0) + (uint32_t)i, (int32_t)c.mq[i]);
 
-  std::vector<int32_t> s1(R), s2(R);
-  std::vector<int8_t>  mean(R), rs(R);
+  std::vector<int32_t>  s1(R), s2(R);
+  std::vector<int8_t>   mean(R), rs(R);
+  std::vector<uint32_t> q1(R, 0), q2(R, 0);
   uint32_t status = npu_ln_run(1);
   if (status == NPU_STATUS_OK) {
     for (uint32_t r = 0; r < R; ++r) {
       s1[r] = npu_ln_rd_sum((int)r);
+      if (c.flags & NPU_LN_FLAG_MQ_MEAN) q1[r] = npu_ln_rd_q((int)r);
+      if (q1[r] & 0x100u) {               // NPU 寫了 MEAN
+        mean[r] = (int8_t)q1[r];
+        continue;
+      }
       const long m = std::lround((double)s1[r] / (double)C);
       mean[r] = (int8_t)(c.rand_means ? (int32_t)(ps_next() & 0xFF) : (m < -128 ? -128 : (m > 127 ? 127 : m)));
       npu_ln_set_mean((int)r, mean[r]);
@@ -150,6 +163,7 @@ static void emit(const Case& c) {
     if (npu_ln_run(2) != NPU_STATUS_OK) { fprintf(stderr, "pass 2 rejected\n"); status = 99; }
     for (uint32_t r = 0; r < R; ++r) {
       s2[r] = npu_ln_rd_sum((int)r);
+      if (c.flags & NPU_LN_FLAG_MQ_VAR) q2[r] = npu_ln_rd_q((int)r);
       rs[r] = (int8_t)(ps_next() & 0xFF);
       npu_ln_set_rs((int)r, rs[r]);
     }
@@ -163,9 +177,20 @@ static void emit(const Case& c) {
   fprintf(out, "Q");
   for (int op = 0; op < NPU_LN_NUM_OPS; ++op)
     for (int f = 0; f < NPU_LN_NUM_FIELDS; ++f) fprintf(out, " %x", (uint32_t)c.cfg.q[op][f]);
+  fprintf(out, "\nMQ");
+  for (int i = 0; i < 8; ++i) fprintf(out, " %x", c.mq[i]);
   fprintf(out, "\n");
   if (status == NPU_STATUS_OK) {
-    for (uint32_t r = 0; r < R; ++r) fprintf(out, "%02x %02x\n", (uint8_t)mean[r], (uint8_t)rs[r]);
+    for (uint32_t r = 0; r < R; ++r)
+      fprintf(out, "%02x %02x %03x %03x\n", (uint8_t)mean[r], (uint8_t)rs[r], q1[r], q2[r]);
+    if (c.flags & (NPU_LN_FLAG_MQ_MEAN | NPU_LN_FLAG_MQ_VAR)) {
+      for (uint32_t r = 0; r < R; ++r) {
+        n_mq_rows += (c.flags & NPU_LN_FLAG_MQ_MEAN ? 1 : 0) + (c.flags & NPU_LN_FLAG_MQ_VAR ? 1 : 0);
+        n_mq_not_ok += ((c.flags & NPU_LN_FLAG_MQ_MEAN) && !(q1[r] & 0x100u) ? 1 : 0) +
+                       ((c.flags & NPU_LN_FLAG_MQ_VAR) && !(q2[r] & 0x100u) ? 1 : 0);
+      }
+      ++n_mq;
+    }
     for (uint32_t r = 0; r < R; ++r) fprintf(out, "%08x\n", (uint32_t)s1[r]);
     for (uint32_t r = 0; r < R; ++r) fprintf(out, "%08x\n", (uint32_t)s2[r]);
     const uint32_t* ow = (const uint32_t*)outb.at(0);
@@ -184,7 +209,30 @@ static Case mk(uint32_t rows, uint32_t cols, uint32_t flags, const Cfg& cfg, boo
   for (int i = 0; i < 5; ++i) c.lo[i] = 0;
   c.cfg = cfg;
   c.rand_means = rand_means;
+  for (int i = 0; i < 8; ++i) c.mq[i] = 0;
   return c;
+}
+
+// v3 Opt I：第 i 個量化器（0 MEAN、1 VAR）的 k、b、zero point，打開 FLAGS 的 bit
+static void set_mq(Case& c, int i, int64_t k, int64_t b, int32_t zp, bool garbage = false) {
+  c.mq[4 * i + 0] = (uint32_t)k;
+  c.mq[4 * i + 1] = ((uint32_t)((uint64_t)k >> 32) & 0x7FFu) | (garbage ? (ps_next() & 0xFFFFF800u) : 0u);
+  c.mq[4 * i + 2] = (uint32_t)b;
+  c.mq[4 * i + 3] = ((uint32_t)((uint64_t)b >> 32) & 0x1FFFFFu) | (garbage ? (ps_next() & 0xFFE00000u) : 0u);
+  c.flags |= i == 0 ? NPU_LN_FLAG_MQ_MEAN : NPU_LN_FLAG_MQ_VAR;
+  c.flags |= (uint32_t)(uint8_t)(int8_t)zp << (i == 0 ? 8 : 16);
+}
+// k、b 照 mean_quant_init 算（driver 送的就是這個）
+static void set_mq_scales(Case& c, int i, int n, int32_t in_zp, float in_scale, int32_t out_zp, float out_scale) {
+  const float scale = in_scale / out_scale;
+  const float bias = -in_zp * scale;
+  const double kq = (double)scale / (double)n * 4294967296.0;
+  const double bq = (double)bias * 4294967296.0;
+  set_mq(c, i, (int64_t)(kq + (kq >= 0 ? 0.5 : -0.5)), (int64_t)(bq + (bq >= 0 ? 0.5 : -0.5)), out_zp);
+}
+static int64_t rnd_bits(int bits) {   // signed, bits 寬
+  const uint64_t v = (uint64_t)ps_next() << 32 | ps_next();
+  return (int64_t)(v << (64 - bits)) >> (64 - bits);
 }
 
 // ---------------- 陳彥儒的 host model 測資 ----------------
@@ -369,7 +417,8 @@ static bool emit_gold(const std::string& dir) {
   for (int op = 0; op < NPU_LN_NUM_OPS; ++op)
     for (int f = 0; f < NPU_LN_NUM_FIELDS; ++f) fprintf(out, " %x", (uint32_t)cfg.q[op][f]);
   fprintf(out, "\n");
-  for (uint32_t r = 0; r < R; ++r) fprintf(out, "%02x %02x\n", (uint8_t)mean[r], (uint8_t)rs[r]);
+  fprintf(out, "MQ 0 0 0 0 0 0 0 0\n");
+  for (uint32_t r = 0; r < R; ++r) fprintf(out, "%02x %02x 000 000\n", (uint8_t)mean[r], (uint8_t)rs[r]);
   for (uint32_t r = 0; r < R; ++r) fprintf(out, "%08x\n", (uint32_t)s1[r]);
   for (uint32_t r = 0; r < R; ++r) fprintf(out, "%08x\n", (uint32_t)s2[r]);
   put_words(o);
@@ -457,11 +506,44 @@ int main(int argc, char** argv) {
     emit(mk(5, 20, 1, cfg));
   }
 
+  // v3 Opt I：pass 1、2 最後 NPU 量化每一列
+  {
+    // BERT 大小：MEAN of x（in scale = out scale）、VAR 讓結果大約落在 int8
+    Case c = mk(125, 512, 1, kBert);
+    set_mq_scales(c, 0, 512, -7, 0.05f, -7, 0.05f);
+    set_mq_scales(c, 1, 512, 0, 1.0f, 3, 1.0f);
+    emit(c);
+    c = mk(128, 64, 1, rand_cfg());
+    set_mq_scales(c, 0, 64, 10, 0.02f, 10, 0.02f);
+    set_mq(c, 1, (int64_t)1 << 31, (int64_t)prnd(-100, 100) << 32, prnd(-128, 127));   // 一半的 sum 是 tie
+    emit(c);
+  }
+  for (int i = 0; i < 30; ++i) {
+    const uint32_t R = (uint32_t)prnd(1, 8), C = 4 * (uint32_t)prnd(1, 24);
+    Case c = mk(R, C, (uint32_t)prnd(0, 3) != 0, rand_cfg());
+    const int mode = i % 6;
+    for (int q = 0; q < 2; ++q) {
+      if (q == 1 && mode == 5) break;                    // 只開 MEAN
+      if (q == 0 && mode == 4) continue;                 // 只開 VAR
+      const int32_t zp = prnd(-128, 127);
+      switch (mode) {
+        case 0: set_mq(c, q, ((int64_t)1 << 32) / (int64_t)C, rnd_bits(40), zp); break;  // 平均
+        case 1: set_mq(c, q, (int64_t)1 << 31, (int64_t)prnd(-3, 3) << 31, zp); break;   // tie
+        case 2: set_mq(c, q, prnd(0, 1) ? ((int64_t)1 << 42) - 1 : -((int64_t)1 << 42),
+                       prnd(0, 1) ? ((int64_t)1 << 52) - 1 : -((int64_t)1 << 52), zp); break;  // 極值
+        case 3: set_mq(c, q, rnd_bits(43), rnd_bits(53), zp, true); break;  // 亂數，高位亂填
+        default: set_mq(c, q, rnd_bits(36), rnd_bits(44), zp); break;
+      }
+    }
+    emit(c);
+  }
+
   // 陳彥儒的 host model 測資
   for (int i = 2; i < argc; ++i) emit_gold(argv[i]);
 
   fclose(out);
-  printf("gen_ln_vectors: %d accepted cases, %d rejected cases", n_ok, n_bad);
+  printf("gen_ln_vectors: %d accepted cases, %d rejected cases, %d with the row quantizer (%ld of %ld rows not OK)",
+         n_ok, n_bad, n_mq, n_mq_not_ok, n_mq_rows);
   if (argc > 2) printf(", %d host model cases (C model %s TFLM)", n_gold, gold_err ? "DIFFERS FROM" : "matches");
   printf("\n");
   return gold_err ? 1 : 0;

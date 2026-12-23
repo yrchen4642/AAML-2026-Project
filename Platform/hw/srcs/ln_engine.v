@@ -12,6 +12,11 @@
 //           最後把 X 的 R·C bytes 寫到 out
 // e = r·C + c。MEAN、RS 是 CPU 用 LN_SET_MEAN、LN_SET_RS 寫的 int8，S 用 LN_RD_SUM 讀。
 //
+// v3 Opt I（NPU_README.md 第 25 節）：FLAGS bit 1（pass 1）或 bit 2（pass 2）是 1 時，元素迴圈做完再把每一列的 S
+// 量化成 int8（MEAN 或 VAR，常數由 LN_SET idx 8–15 和 FLAGS 的 zero point 給），算法和 fast_ops.cc mean_quant 的
+// Q32 判斷一樣：v = S·k + b，離四捨五入的邊界夠遠才算得出來（OK = 1）。Q、OK 用 LN_RD_Q 讀，
+// pass 1 的 OK 列同時寫進 MEAN，OK = 0 的列留給 CPU。
+//
 // 一個 cycle 處理一個元素：issue 讀 X（和 MEAN、RS、gamma、beta），下一個 cycle 送進該 pass 的運算，
 // 結果回來時寫回 X 同一個 byte（pass 1、3）或加進這一列的和（pass 1、2）。
 // 同一個元素一定先讀後寫，所以 X 可以原地更新。
@@ -35,8 +40,17 @@ module ln_engine (
     input      [ 6:0]   row_i,
     input      [ 7:0]   row_val_i,
     output     [31:0]   sum_o,          // S[row_i]，組合邏輯
+    output     [ 8:0]   q_o,            // {OK[row_i], Q[row_i]}，組合邏輯（v3 Opt I）
 
     output              params_ok_o,
+
+    // v3 Opt K：FC 的時候 X buffer 借給 sparse_unit 放非 0 的值（這時 ln_engine 一定是 idle）
+    input               ext_we_i,
+    input      [15:0]   ext_waddr_i,    // byte
+    input      [ 7:0]   ext_wdata_i,
+    input               ext_sel_i,      // 讀 address 用 ext_raddr_i
+    input      [13:0]   ext_raddr_i,    // word，下一個 cycle 的 ext_rdata_o
+    output     [31:0]   ext_rdata_o,
 
     // internal command interface
     input               cmd_valid_i,
@@ -82,6 +96,7 @@ module ln_engine (
     localparam STATE_W_START    = 4'd9;     // pass 3：X → out，一次最多 1024 words
     localparam STATE_W_RUN      = 4'd10;
     localparam STATE_RESP       = 4'd11;    // 等 pipeline 清空才回 response
+    localparam STATE_MQ         = 4'd12;    // v3 Opt I：pass 1、2 最後，每一列的 S 量化
 
     localparam ERR_OK    = 2'b00;
     localparam ERR_READ  = 2'b10;
@@ -101,8 +116,15 @@ module ln_engine (
     reg [31:0]          rows_r;
     reg [31:0]          cols_r;
     /* verilator lint_off UNUSEDSIGNAL */
-    reg [31:0]          flags_r;            // 只用 bit 0
+    reg [31:0]          flags_r;            // bit 0 ADD；v3 Opt I：bit 1、2 MEAN、VAR 的量化，[15:8]、[23:16] 它們的 zero point
     /* verilator lint_on UNUSEDSIGNAL */
+
+    // v3 Opt I：idx 8–11 是 MEAN（pass 1）、12–15 是 VAR（pass 2）的 k_lo、k_hi、b_lo、b_hi。
+    // k 取 {k_hi[10:0], k_lo}（43 bits），b 取 {b_hi[20:0], b_lo}（53 bits），都是 signed，其他 bits 不看
+    reg [31:0]          mq_k_lo_r [0:1];
+    reg [10:0]          mq_k_hi_r [0:1];
+    reg [31:0]          mq_b_lo_r [0:1];
+    reg [20:0]          mq_b_hi_r [0:1];
 
     // 量化參數：op 0 ADD、1 SQD、2 MUL_A、3 MUL_B、4 MUL_C、5 SUB、6 ADD_E
     // field 0 in1_off、1 in2_off、2 out_off、3/4 in1 mult/shift、5/6 in2 mult/shift、7/8 out mult/shift
@@ -115,22 +137,41 @@ module ln_engine (
     reg [30:0]          mask_r [0:20];
     reg [62:0]          perr_r;             // bit op·9 + field：這個 field 最後一次 SET 的值不合法
 
-    wire        q_sel   = (set_idx_i[31:7] == 25'd0) && (set_idx_i[6:4] != 3'd0) && (set_idx_i[3:0] <= 4'd8);
-    wire [ 2:0] q_op    = set_idx_i[6:4] - 3'd1;
-    wire [ 3:0] q_field = set_idx_i[3:0];
+    // v3 Opt J：LN_SET 輸入先打一拍再解碼與做範圍檢查，切斷 CPU/npu_rs2_r → ln_engine/perr_r 跨晶片路徑。
+    // CPU / tb 在 NPU_done 之後至少間隔 2 個 clock edge 才送下一條指令，對外 latency 不變。
+    reg        sv_r;
+    reg [31:0] sidx_r;
+    reg [31:0] sval_r;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            sv_r <= 1'b0;
+        else
+            sv_r <= set_valid_i;
+    end
+
+    always @(posedge clk) begin
+        if (set_valid_i) begin
+            sidx_r <= set_idx_i;
+            sval_r <= set_val_i;
+        end
+    end
+
+    wire        q_sel   = (sidx_r[31:7] == 25'd0) && (sidx_r[6:4] != 3'd0) && (sidx_r[3:0] <= 4'd8);
+    wire [ 2:0] q_op    = sidx_r[6:4] - 3'd1;
+    wire [ 3:0] q_field = sidx_r[3:0];
     wire [ 5:0] q_bit   = {3'd0, q_op} * 6'd9 + {2'd0, q_field};
     /* verilator lint_off UNUSEDSIGNAL */
     wire [ 4:0] q_slot  = {2'd0, q_op} * 5'd3 + ((q_field == 4'd3 || q_field == 4'd4) ? 5'd0 :
                                                 (q_field == 4'd5 || q_field == 4'd6) ? 5'd1 : 5'd2);
-    wire [31:0] neg_val = 32'd0 - set_val_i;            // -shift
+    wire [31:0] neg_val = 32'd0 - sval_r;            // -shift
     /* verilator lint_on UNUSEDSIGNAL */
 
-    wire        sv = set_valid_i;
-    wire signed [31:0] sval = set_val_i;
-    wire        in_off_ok  = (sval >= -32'sd128) && (sval <= 32'sd128);
-    wire        out_off_ok = (sval >= -32'sd128) && (sval <= 32'sd127);
-    wire        mult_ok    = !set_val_i[31];
-    wire        shift_ok   = (sval >= -32'sd31) && (sval <= 32'sd0);
+    wire        sv         = sv_r;
+    wire        out_off_ok = (sval_r[31:7] == {25{sval_r[7]}});                         // [-128, 127]
+    wire        in_off_ok  = out_off_ok || (sval_r == 32'd128);                         // [-128, 128]
+    wire        mult_ok    = !sval_r[31];                                               // [0, 2^31 - 1]
+    wire        shift_ok   = (sval_r == 32'd0) || ((&sval_r[31:5]) && (|sval_r[4:0]));  // [-31, 0]
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -143,17 +184,32 @@ module ln_engine (
             cols_r       <= 32'd0;
             flags_r      <= 32'd0;
             perr_r       <= 63'd0;
+            mq_k_lo_r[0] <= 32'd0;
+            mq_k_lo_r[1] <= 32'd0;
+            mq_k_hi_r[0] <= 11'd0;
+            mq_k_hi_r[1] <= 11'd0;
+            mq_b_lo_r[0] <= 32'd0;
+            mq_b_lo_r[1] <= 32'd0;
+            mq_b_hi_r[0] <= 21'd0;
+            mq_b_hi_r[1] <= 21'd0;
         end else if (sv) begin
-            if (set_idx_i[31:3] == 29'd0) begin
-                case (set_idx_i[2:0])
-                    3'd0: in1_addr_r   <= set_val_i;
-                    3'd1: in2_addr_r   <= set_val_i;
-                    3'd2: out_addr_r   <= set_val_i;
-                    3'd3: gamma_addr_r <= set_val_i;
-                    3'd4: beta_addr_r  <= set_val_i;
-                    3'd5: rows_r       <= set_val_i;
-                    3'd6: cols_r       <= set_val_i;
-                    default: flags_r   <= set_val_i;
+            if (sidx_r[31:3] == 29'd1) begin
+                case (sidx_r[1:0])
+                    2'd0:    mq_k_lo_r[sidx_r[2]] <= sval_r;
+                    2'd1:    mq_k_hi_r[sidx_r[2]] <= sval_r[10:0];
+                    2'd2:    mq_b_lo_r[sidx_r[2]] <= sval_r;
+                    default: mq_b_hi_r[sidx_r[2]] <= sval_r[20:0];
+                endcase
+            end else if (sidx_r[31:3] == 29'd0) begin
+                case (sidx_r[2:0])
+                    3'd0: in1_addr_r   <= sval_r;
+                    3'd1: in2_addr_r   <= sval_r;
+                    3'd2: out_addr_r   <= sval_r;
+                    3'd3: gamma_addr_r <= sval_r;
+                    3'd4: beta_addr_r  <= sval_r;
+                    3'd5: rows_r       <= sval_r;
+                    3'd6: cols_r       <= sval_r;
+                    default: flags_r   <= sval_r;
                 endcase
             end else if (q_sel) begin
                 case (q_field)
@@ -170,10 +226,10 @@ module ln_engine (
     always @(posedge clk) begin
         if (sv && q_sel) begin
             case (q_field)
-                4'd0:             off1_r[q_op] <= set_val_i[8:0];
-                4'd1:             off2_r[q_op] <= set_val_i[8:0];
-                4'd2:             offo_r[q_op] <= set_val_i[7:0];
-                4'd3, 4'd5, 4'd7: mult_r[q_slot] <= set_val_i[30:0];
+                4'd0:             off1_r[q_op] <= sval_r[8:0];
+                4'd1:             off2_r[q_op] <= sval_r[8:0];
+                4'd2:             offo_r[q_op] <= sval_r[7:0];
+                4'd3, 4'd5, 4'd7: mult_r[q_slot] <= sval_r[30:0];
                 default: begin
                     rsh_r[q_slot]  <= neg_val[4:0];
                     mask_r[q_slot] <= ~(31'h7FFF_FFFF << neg_val[4:0]);
@@ -210,6 +266,8 @@ module ln_engine (
     reg [8:0]           c_last_r;           // C - 1
     reg [16:0]          n_r;                // R·C，1–65536
     reg [ 7:0]          cw_r;               // C / 4，gamma、beta 的 words
+    reg                 mq_en_r;            // v3 Opt I：這個 pass 最後做量化
+    reg                 mq_sel_r;           // 0：MEAN（pass 1），1：VAR（pass 2）
 
     /* verilator lint_off UNUSEDSIGNAL */
     wire [17:0] n_calc = rows_r[7:0] * {cols_r[9:2], 2'b00};
@@ -228,6 +286,7 @@ module ln_engine (
     wire in_w_start    = (state_r == STATE_W_START);
     wire in_w_run      = (state_r == STATE_W_RUN);
     wire in_resp       = (state_r == STATE_RESP);
+    wire in_mq         = (state_r == STATE_MQ);
 
     wire cmd_fire = cmd_valid_i && in_idle;
     wire pass1    = (pass_r == 2'd1);
@@ -257,7 +316,7 @@ module ln_engine (
         .rst_n         (rst_n),
         .start_i       (rd_start),
         .addr_i        (rd_addr),
-        .k_i           (rd_bytes),
+        .k_i           ({1'b0, rd_bytes}),
         .busy_o        (),
         .done_o        (eng_done),
         .err_o         (eng_err),
@@ -360,9 +419,16 @@ module ln_engine (
     (* ram_style = "distributed" *) reg [7:0]  rs_mem   [0:127];
     (* ram_style = "distributed" *) reg [17:0] sum_mem  [0:127];   // |S| ≤ 512·128
 
+    // v3 Opt I：pass 1 的量化結果 OK 時寫進 MEAN（CPU 只在 IDLE 寫，不會同時發生）
+    wire       mq_mean_we;
+    wire [7:0] mq_q;
+    reg  [6:0] mq_row_r;
+
     always @(posedge clk) begin
         if (mean_we_i)
             mean_mem[row_i] <= row_val_i;
+        else if (mq_mean_we)
+            mean_mem[mq_row_r] <= mq_q;
         if (rs_we_i)
             rs_mem[row_i] <= row_val_i;
     end
@@ -418,15 +484,15 @@ module ln_engine (
     wire [ 7:0] wb_q;
     wire        x_we_word = in_x_run && beat_v_r;
     wire        x_we_byte = wb_v && in_loop && !pass2;
-    wire [13:0] x_wr_addr = x_we_word ? ld_cnt_r[13:0] : wb_e_r[15:2];
-    wire [ 3:0] x_lane_we = x_we_word ? 4'b1111 : (x_we_byte ? (4'b0001 << wb_e_r[1:0]) : 4'b0000);
-    wire [31:0] x_wr_data = x_we_word ? beat_d_r : {4{wb_q}};
+    wire [13:0] x_wr_addr = ext_we_i ? ext_waddr_i[15:2] : (x_we_word ? ld_cnt_r[13:0] : wb_e_r[15:2]);
+    wire [ 3:0] x_lane_we = ext_we_i ? (4'b0001 << ext_waddr_i[1:0]) : x_we_word ? 4'b1111 : (x_we_byte ? (4'b0001 << wb_e_r[1:0]) : 4'b0000);
+    wire [31:0] x_wr_data = ext_we_i ? {4{ext_wdata_i}} : x_we_word ? beat_d_r : {4{wb_q}};
 
     reg  [13:0] rd_idx_r;           // 寫回 out 時，X 的讀出口上正放著的 word
     wire        wdata_ready;
     wire        w_fire    = in_w_run && wdata_ready;
     wire        in_w      = in_w_start || in_w_run;
-    wire [13:0] x_rd_addr = in_w ? (w_fire ? rd_idx_r + 14'd1 : rd_idx_r) : e_r[15:2];
+    wire [13:0] x_rd_addr = ext_sel_i ? ext_raddr_i : in_w ? (w_fire ? rd_idx_r + 14'd1 : rd_idx_r) : e_r[15:2];
     wire [31:0] x_word;
 
     generate
@@ -443,6 +509,8 @@ module ln_engine (
             assign x_word[8*gl +: 8] = x_rd_r;
         end
     endgenerate
+
+    assign ext_rdata_o = x_word;
 
     wire [7:0] x_b = x_word[8*lane_d1 +: 8];
 
@@ -535,6 +603,80 @@ module ln_engine (
         end
     end
 
+    // ---------------- v3 Opt I：每一列 S 的量化 ----------------
+    // fast_ops.cc mean_quant 的 Q32 判斷，margin 比它緊（證明在 npu_emu.cc npu_emu_ln_mq，|S| ≤ 2^16）：
+    //   p = S·k，t = p + b + 2^31，fl = t >> 32，frac = t 的低 32 bits，dist = frac 到最近的 2^32 倍數的距離
+    //   margin = ((3|p| + |b|) >> 23) + 2^16
+    //   OK = dist > margin 而且 -2^16 < fl < 2^16，Q = clamp(fl + zp, -128, 127)（OK = 0 時 Q = 0）
+    // 一列 5 個 cycles：0 讀 S、1 乘、2 加 b 和 |p|、3 3|p| + |b|、4 比較並寫 Q、OK（pass 1 OK 時寫 MEAN）
+    (* ram_style = "distributed" *) reg [8:0] q_mem [0:127];    // {OK, Q}
+
+    reg  [ 2:0]         mq_ph_r;
+    reg  signed [17:0]  mq_s_r;
+    reg  signed [60:0]  mq_p_r;
+    reg  signed [61:0]  mq_t_r;
+    reg  [59:0]         mq_ap_r;
+    /* verilator lint_off UNUSEDSIGNAL */
+    reg  [61:0]         mq_sum_r;           // 3|p| + |b| < 2^62，只用 [61:23]
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    wire signed [42:0]  mq_k  = {mq_k_hi_r[mq_sel_r], mq_k_lo_r[mq_sel_r]};
+    wire signed [52:0]  mq_b  = {mq_b_hi_r[mq_sel_r], mq_b_lo_r[mq_sel_r]};
+    wire [52:0]         mq_ab = mq_b[52] ? (53'd0 - mq_b) : mq_b;     // |b| ≤ 2^52
+    wire signed [7:0]   mq_zp = mq_sel_r ? flags_r[23:16] : flags_r[15:8];
+    wire [ 6:0]         mq_last = rows_r[6:0] - 7'd1;                  // R = 128 時是 127
+
+    wire signed [29:0]  mq_fl   = mq_t_r[61:32];
+    wire [31:0]         mq_frac = mq_t_r[31:0];
+    wire [31:0]         mq_dist = mq_frac[31] ? (32'd0 - mq_frac) : mq_frac;
+    wire [39:0]         mq_margin = {1'b0, mq_sum_r[61:23]} + 40'h1_0000;
+    wire                mq_fl_ok  = (mq_fl > -30'sd65536) && (mq_fl < 30'sd65536);
+    wire                mq_ok     = ({8'd0, mq_dist} > mq_margin) && mq_fl_ok;
+    wire signed [17:0]  mq_v      = mq_fl[17:0] + {{10{mq_zp[7]}}, mq_zp};
+    assign mq_q = (mq_v < -18'sd128) ? 8'h80 : ((mq_v > 18'sd127) ? 8'h7F : mq_v[7:0]);
+
+    wire mq_wr = in_mq && (mq_ph_r == 3'd4);
+    assign mq_mean_we = mq_wr && !mq_sel_r && mq_ok;
+
+    always @(posedge clk) begin
+        if (mq_wr)
+            q_mem[mq_row_r] <= {mq_ok, mq_ok ? mq_q : 8'd0};       // OK = 0 時 Q = 0
+    end
+
+    assign q_o = q_mem[row_i];
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            mq_row_r <= 7'd0;
+            mq_ph_r  <= 3'd0;
+            mq_s_r   <= 18'sd0;
+            mq_p_r   <= 61'sd0;
+            mq_t_r   <= 62'sd0;
+            mq_ap_r  <= 60'd0;
+            mq_sum_r <= 62'd0;
+        end else if (!in_mq) begin
+            mq_row_r <= 7'd0;
+            mq_ph_r  <= 3'd0;
+        end else begin
+            case (mq_ph_r)
+                3'd0: mq_s_r <= sum_mem[mq_row_r];
+                3'd1: mq_p_r <= mq_s_r * mq_k;
+                3'd2: begin
+                    mq_t_r  <= {mq_p_r[60], mq_p_r} + {{9{mq_b[52]}}, mq_b} + 62'd2147483648;
+                    mq_ap_r <= mq_p_r[60] ? (60'd0 - mq_p_r[59:0]) : mq_p_r[59:0];
+                end
+                3'd3: mq_sum_r <= {1'b0, mq_ap_r, 1'b0} + {2'd0, mq_ap_r} + {9'd0, mq_ab};
+                default: ;
+            endcase
+            if (mq_ph_r == 3'd4) begin
+                mq_ph_r  <= 3'd0;
+                mq_row_r <= mq_row_r + 7'd1;
+            end else begin
+                mq_ph_r  <= mq_ph_r + 3'd1;
+            end
+        end
+    end
+
     // ---------------- AXI write（pass 3 最後：X → out） ----------------
     reg  [14:0] w_rem_r;            // 還沒發出的 words，最多 16384
     reg  [31:0] w_addr_r;
@@ -596,6 +738,8 @@ module ln_engine (
             c_last_r        <= 9'd0;
             n_r             <= 17'd0;
             cw_r            <= 8'd0;
+            mq_en_r         <= 1'b0;
+            mq_sel_r        <= 1'b0;
             w_rem_r         <= 15'd0;
             w_addr_r        <= 32'd0;
             eng_done_seen_r <= 1'b0;
@@ -609,6 +753,8 @@ module ln_engine (
                         c_last_r  <= c_m1[8:0];
                         n_r       <= n_calc[16:0];
                         cw_r      <= cols_r[9:2];
+                        mq_en_r   <= (cmd_pass_i == 2'd1) ? flags_r[1] : ((cmd_pass_i == 2'd2) ? flags_r[2] : 1'b0);
+                        mq_sel_r  <= (cmd_pass_i == 2'd2);
                         rsp_err_o <= ERR_OK;
                         case (cmd_pass_i)
                             2'd1:    state_r <= STATE_X_START;
@@ -649,9 +795,14 @@ module ln_engine (
                             w_addr_r <= out_addr_r;
                             state_r  <= STATE_W_START;
                         end else begin
-                            state_r  <= STATE_RESP;
+                            state_r  <= mq_en_r ? STATE_MQ : STATE_RESP;
                         end
                     end
+                end
+
+                STATE_MQ: begin
+                    if (mq_wr && (mq_row_r == mq_last))
+                        state_r <= STATE_RESP;
                 end
 
                 STATE_W_START: begin

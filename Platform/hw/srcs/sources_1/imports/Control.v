@@ -152,7 +152,8 @@ wire is_impl_w =((inst&`INST_ADDI_MASK) == `INST_ADDI)   ||
                 ((inst&`INST_CBO_FLUSH_MASK) == `INST_CBO_FLUSH) ||
                 ((inst&`INST_CBO_INVAL_MASK) == `INST_CBO_INVAL) || 
                 ((inst&`INST_CBO_CLEAN_MASK) == `INST_CBO_CLEAN) || 
-                ((inst&`INST_CBO_ZERO_MASK) == `INST_CBO_ZERO) ;
+                ((inst&`INST_CBO_ZERO_MASK) == `INST_CBO_ZERO) ||
+                ((inst&`INST_CBO_RANGE_MASK) == `INST_CBO_RANGE) ;
 
 wire reg_wr_en_w = ((inst&`INST_ADDI_MASK) == `INST_ADDI)    ||
                     ((inst&`INST_SLTI_MASK) == `INST_SLTI)   ||
@@ -266,6 +267,7 @@ wire is_lsu_w = ((inst&`INST_LB_MASK) == `INST_LB)   ||
                 ((inst&`INST_CBO_INVAL_MASK) == `INST_CBO_INVAL) || 
                 ((inst&`INST_CBO_CLEAN_MASK) == `INST_CBO_CLEAN) || 
                 ((inst&`INST_CBO_ZERO_MASK) == `INST_CBO_ZERO) ||
+                ((inst&`INST_CBO_RANGE_MASK) == `INST_CBO_RANGE) ||
                 // fence.i
                 ((inst&`INST_IFENCE_MASK) == `INST_IFENCE);
 
@@ -354,6 +356,7 @@ always @(*) begin
         else if ((inst&`INST_CBO_CLEAN_MASK) == `INST_CBO_CLEAN) mem_ctrl_r = 4'b1011; // cbo.clean
         else if ((inst&`INST_CBO_ZERO_MASK) == `INST_CBO_ZERO)   mem_ctrl_r = 4'b1111; // cbo.zero
         else if ((inst&`INST_IFENCE_MASK) == `INST_IFENCE)       mem_ctrl_r = 4'b0110; // fence.i
+        else if ((inst&`INST_CBO_RANGE_MASK) == `INST_CBO_RANGE) mem_ctrl_r = 4'b1110; // cbo range (v3 Opt H)
         else mem_ctrl_r = 4'b0000;                                         // undefined
     end
 
