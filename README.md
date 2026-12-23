@@ -52,9 +52,9 @@ shared AXI master, and only one engine runs at a time.
 5. **CPU changes.** One new instruction cleans or invalidates a whole address
    range of the D-cache. Pipelining the critical paths of the CPU and the NPU
    raised the clock from 60 to 90 MHz.
-6. **Software.** Chains of int8 ops run as one step, FC and BMM write directly in
-   the layout the next op needs, and work that cannot change the logits is
-   skipped (see [Additional Comment](#additional-comment)).
+6. **Software.** One driver runs FC and BMM as a weight tile times all tokens,
+   chains of int8 ops run as one step in the layout the next op needs, and
+   work that cannot change the logits is skipped (see [Additional Comment](#additional-comment)).
 
 ## Results by version
 
@@ -81,7 +81,53 @@ version), [NPU_README.md](Platform/sw/project/NPU_README.md) (instruction set,
 hardware, driver) and [BASELINE_LAB2.md](BASELINE_LAB2.md) (Lab 2 baseline,
 87.8 s per inference; in English).
 
-## Software optimizations (attention and CPU ops)
+## Software optimizations
+### NPU driver (`Platform/sw/project/npu_api.cc`)
+
+- **One kernel for FC and BMM.** Both run as one weight matrix times many
+  vectors: `C[n][m] = Σ_k (A[m][k] + a_off)(B[n][k] + b_off)`. A tile of A is
+  loaded once and used by all 125 tokens. This cut the NPU runs per inference
+  from 941,081 (v1, one token per run) to 323 (section 7).
+- **Tiling and padding.** The driver splits M to fit the A buffer
+  (`Mc = min(M, 256, floor(1024 / ceil(K / 128)))`) and copies operands whose K
+  is not a multiple of 4 into padded buffers.
+- **Cache coherence.** The D-cache is write-back and the NPU reads and writes
+  DDR directly. Before a run the driver cleans the inputs and the partial
+  cache lines at both ends of the output, and invalidates the rest of the
+  output. Weights in `.rodata` are never cleaned. After the run, only the
+  partial lines are invalidated again (section 6).
+- **Checks and fallback.** Shapes and quantization parameters are checked
+  before every call. If the NPU cannot run an op, or returns an error, the op
+  runs on the CPU with the same result. `npu_print_stats()` reports calls,
+  runs, fallbacks, errors and cycles per op type.
+
+### Op fusion and CPU ops (`fusion.cc`, `fast_ops.cc`)
+
+- **Bit-exact CPU kernels.** Table-based int8 ADD, SUB, MUL,
+  SQUARED_DIFFERENCE, MEAN, softmax and block TRANSPOSE. The ops other than FC
+  and BMM went from 3.42G to 0.619G cycles per inference (52.6 s to 9.5 s at
+  65 MHz; section 10).
+- **Op fusion.** Chains of int8 ops run as one step, and the intermediate
+  tensors are never written:
+  - FC writes Q, K and V directly in the head layout, so RESHAPE and TRANSPOSE
+    are skipped.
+  - The attention BMM writes directly in the layout after TRANSPOSE and
+    RESHAPE.
+  - Softmax writes its output in the layout the next BMM reads.
+
+  On the same Opt 3 bitstream this cut 782.55M to 469.4M cycles per inference
+  (−40.0%, 12.04 s to 7.22 s; section 13).
+- **Residual ADD + LayerNorm on the NPU.** The driver runs the 11 ops of each
+  residual ADD and LayerNorm as one `ln_engine` call (three passes). The CPU
+  computes only one RSQRT per row. Together with the `ln_engine` hardware this
+  cut 421M to 167.5M cycles per inference (section 14.9).
+- **Integer LayerNorm mean and less cache work.** The row MEAN is computed in
+  integer math with the same result as TFLM's float code. Cache cleans and
+  invalidates that are not needed were removed. On the same v3 bitstream this
+  cut 84M to 67M cycles per inference (−20%, 1.40 s to 1.12 s at 60 MHz;
+  sections 14.10 and 14.11).
+
+### Attention and CPU ops
 
 - **Constant-score attention.** See
   [Attention layers with constant scores](#attention-layers-with-constant-scores).
