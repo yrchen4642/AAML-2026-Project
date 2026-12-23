@@ -11,7 +11,7 @@ described in [Additional Comment](#additional-comment).
 
 | Item | Result |
 |---|---|
-| Latency | **0.190 s** per inference (17.11M cycles, average of samples 1-4) |
+| Latency | **0.198 s** per inference (17.79M cycles, average of the 5 public samples) |
 | 5 public samples | 988 ms in total, including the first run (227 ms) |
 | Golden test | 5/5 PASS |
 | Clock | 90 MHz |
@@ -65,17 +65,16 @@ post-route numbers of the full SoC.
 |---|---|---|---|---|---|---|---|
 | v1 | First NPU: one token per run, 4 MACs per cycle | 65 | 98.0 s | +0.331 | 29,325 | 19.5 | 12 |
 | v2 | 64 lanes; requantize, ADD and LayerNorm in the NPU; op fusion; custom model; constant-score attention | 65 | 1.87 s | +0.151 | 35,856 | 75 | 124 |
-| v3 Opt C | 128 lanes, overlapped read / compute / write, two weights per DSP | 60 | 1.02 s | +0.537 | 41,778 | 83 | 178 |
-| v3 Opt E | A tiles up to 128 KB, attention softmax in the NPU | 60 | 0.637 s | +0.245 | 44,881 | 83 | 198 |
-| v3 Opt G | Prefetch of the next A tile | 60 | 0.498 s | +0.228 | 46,411 | 115 | 199 |
-| v3 Opt I | D-cache range instruction, LayerNorm mean and variance in the NPU | 60 | 0.419 s | +0.044 | 47,799 | 115 | 202 |
-| v3 Opt J | 4 outstanding AXI bursts, 90 MHz | 90 | 0.270 s | +0.182 | 46,801 | 115 | 202 |
-| **v3 Opt K** | Zero skipping, `TANH` and attention tables, one-row P*V and output FC | 90 | **0.190 s** | +0.162 | 48,423 | 124.5 | 202 |
+| v3 Opt C | 128 lanes, overlapped read / compute / write, two weights per DSP | 60 | 1.03 s | +0.537 | 41,778 | 83 | 178 |
+| v3 Opt E | A tiles up to 128 KB, attention softmax in the NPU | 60 | 0.641 s | +0.245 | 44,881 | 83 | 198 |
+| v3 Opt G | Prefetch of the next A tile | 60 | 0.505 s | +0.228 | 46,411 | 115 | 199 |
+| v3 Opt I | D-cache range instruction, LayerNorm mean and variance in the NPU | 60 | 0.426 s | +0.044 | 47,799 | 115 | 202 |
+| v3 Opt J | 4 outstanding AXI bursts, 90 MHz | 90 | 0.275 s | +0.182 | 46,801 | 115 | 202 |
+| **v3 Opt K** | Zero skipping, `TANH` and attention tables, one-row P*V and output FC | 90 | **0.198 s** | +0.162 | 48,423 | 124.5 | 202 |
 
 - The firmware also changed between rows, so the speedup of a row is not from
   the hardware alone.
-- Time is sample 0 for v1, the average of samples 0-4 for v2, and the average of
-  samples 1-4 for v3.
+- Time is sample 0 for v1 and the average of the 5 public samples for v2 and v3.
 
 More details (in Chinese): [OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md) (every
 version), [NPU_README.md](Platform/sw/project/NPU_README.md) (instruction set,
