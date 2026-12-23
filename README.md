@@ -82,6 +82,35 @@ version), [NPU_README.md](Platform/sw/project/NPU_README.md) (instruction set,
 hardware, driver) and [BASELINE_LAB2.md](BASELINE_LAB2.md) (Lab 2 baseline,
 87.8 s per inference; in English).
 
+## Software optimizations (attention and CPU ops)
+
+- **Constant-score attention.** See
+  [Attention layers with constant scores](#attention-layers-with-constant-scores).
+  On v2 it cut 167.5M to 121.35M cycles per inference (−27.6%).
+- **`TANH` table.** Built in `Prepare` with the stock reference function;
+  `Eval` only looks each element up. −0.50M cycles per inference.
+- **Attention table cache.** Each attention layer keeps its 256-entry score
+  table (`run_attn` in `Platform/sw/project/fusion.cc`) and rebuilds it only
+  when its constants or mask row change. −1.03M cycles per inference after
+  the first.
+
+All three are bit-identical to the TFLM reference for any input.
+
+## Verification
+
+- **Host** (`Platform/sw/project_tests/`): `host_model/` runs the same TFLM
+  code on x86 with a C model of the NPU, 5 samples in seconds.
+  `compare_random.sh` checks 400 random inputs against the original model on
+  stock TFLM (bit-identical logits), `dump_diff.py` finds the first op whose
+  output differs, and `run_host_test.sh` runs the unit, ASan and mutant tests.
+- **Board:** `project_tests/board/run_board.py` programs the board, runs menu
+  `t` and records cycles and PASS/FAIL.
+- **Branches:** `hw-vN` and `sw-vN` merge into `integration-vN`, pass both
+  checks, then merge into `main` (tags `v1`–`v3`). `baseline-lab2` holds the
+  Lab 2 baseline.
+- **Final check:** a clean clone of `main` (tag `v3`) with a rebuilt bitstream
+  and firmware gave 5/5 PASS, 987 ms for the 5 samples, WNS +0.162 ns.
+
 ## Additional Comment
 
 Section numbers below refer to
