@@ -367,6 +367,14 @@ make -C project_tests/host_model golden
 - `reference/batch_matmul.h`：`batch_matmul::NpuSlice<T>` 一般版本回傳 false，`int8_t` 特化版呼叫 `npu_bmm_int8`。成功就跳過原本的 j / i / k 迴圈，broadcast 仍由原本的外層迴圈處理。
 - `reference/integer_ops/fully_connected.h`：int8 `FullyConnected` 算完 `batches / output_depth / accum_depth` 之後呼叫 `npu_fc_int8`，成功就 `return`。
 
+`Prepare` 裡多做的事（目前版本）。都在原本的 TFLM `Prepare` 之後做，只看模型，不看輸入：
+
+- `ADD`、`SUB`、`MUL`、`SQUARED_DIFFERENCE`、`RSQRT`、`MEAN`、`SOFTMAX`：把算好的量化參數（offset、multiplier、shift、activation 範圍）登記給 `fusion.cc`（`aaml_fusion_register_*`，第 13.3 節）。
+- `TANH`（`tflm_patches/tensorflow/lite/micro/kernels/tanh.cc`）：用原本的 `reference_integer_ops::Tanh` 和同一組參數，把 256 種 int8 輸入各算一次存成表，`Eval` 只查表，所以對任何輸入都和 reference 一樣。
+- `FULLY_CONNECTED`：filter 是常數 int8、zero point 是 0，而且輸入 zero point 是 −128 時，用 `npu_sp_pack`（`npu_api.cc`）建一份轉置的 filter（第 27.5 節）。
+- 沒有預先排列其他權重，沒有多建 tensor，`BATCH_MATMUL` 的 `Prepare` 沒有改。
+- 融合計畫（哪些 op 合在一起，包含第 16 節的常數分數檢查）在第一次 `Eval` 才建，時間算在第一次 inference 裡。
+
 在 `project.mk` 用 `APP_DEFINES += ...` 設定，只會影響 `app/`、`project/` 的程式：
 
 | 選項 | 作用 | 交作業時 |
@@ -1139,7 +1147,7 @@ RTL simulation（memory model 每個 burst 3 cycles latency），R = 125、C = 5
 - `host_test`：`npu_fc_int8_repeat` 70 個 case，包含輸出和輸入重疊。`run_host_test.sh` 全部 PASS，21 個 mutant 都抓到。
 - RTL simulation（Opt J 的 RTL，M = 256、K = 4、N = 125 兩筆，值包含全部 256 種 int8）：DDR latency 4 和 80 cycles 的結果都正確，沒有寫到範圍外。兩筆一共 69,449 cycles（latency 80），因為 `requant_unit` 一個 cycle 出一個值；算一列的兩個 tile 是 66,780 cycles。
 
-**上板**：尚待上板。
+**上板**：2026-12-20 和 Opt K 一起上板（第 27 節），五筆 golden 都 PASS，沒有單獨量。
 
 ## 17. v3 Opt A：讀 B、算、寫 C 重疊（`gemm_engine.v`）
 
